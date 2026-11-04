@@ -1,0 +1,127 @@
+"""NVIDIA NIM client — teachers for distillation data and Boosted mode.
+
+The NIM API key normally lives in opencode's own credential store
+(``~/.local/share/opencode/opencode.db`` → ``credential`` → integration
+``nvidia``). We read it read-only; nothing here writes secrets anywhere.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Sequence
+
+DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1"
+OPENCODE_DB = os.path.join(
+    os.path.expanduser("~"), ".local", "share", "opencode", "opencode.db"
+)
+
+
+class NimError(Exception):
+    pass
+
+
+def mask_key(key: str) -> str:
+    """Mask a secret for display. Never show full keys anywhere."""
+    if not key:
+        return ""
+    if len(key) <= 8:
+        return "…"
+    return key[:9] + "…"
+
+
+def key_from_opencode_db(db_path: str = OPENCODE_DB) -> Optional[str]:
+    """Read the NVIDIA NIM api key from opencode's credential store (read-only)."""
+    if not os.path.exists(db_path):
+        return None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            row = con.execute(
+                "SELECT value FROM credential WHERE integration_id = 'nvidia' AND active = 1"
+            ).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    if not row or not row[0]:
+        return None
+    raw = row[0]
+    try:
+        data = json.loads(raw)
+        key = data.get("key")
+        return key or None
+    except (json.JSONDecodeError, AttributeError):
+        return raw if raw.startswith("nvapi-") else None
+
+
+@dataclass
+class NimClient:
+    """Minimal, dependency-free NIM chat client with retry/backoff."""
+
+    api_key: str
+    base_url: str = DEFAULT_BASE_URL
+    timeout: float = 60.0
+    max_retries: int = 3
+
+    def _request(self, path: str, payload: Optional[dict] = None) -> dict:
+        url = f"{self.base_url.rstrip('/')}{path}"
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        method = "POST" if data is not None else "GET"
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method=method,
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        )
+        last_error: Optional[Exception] = None
+        for attempt in range(self.max_retries):
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                last_error = e
+                if e.code not in (429, 500, 502, 503, 504):
+                    raise NimError(f"HTTP {e.code}: {e.read()[:300]!r}") from e
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+                last_error = e
+            if attempt + 1 < self.max_retries:
+                time.sleep(1.5 * (attempt + 1))
+        raise NimError(f"NIM request failed after {self.max_retries} attempts: {last_error}")
+
+    def list_models(self) -> List[str]:
+        data = self._request("/models")
+        return sorted(m.get("id", "") for m in data.get("data", []) if m.get("id"))
+
+    def chat(
+        self,
+        model: str,
+        messages: Sequence[Dict[str, str]],
+        *,
+        max_tokens: int = 512,
+        temperature: float = 0.6,
+        top_p: float = 0.95,
+        stop: Optional[Sequence[str]] = None,
+    ) -> str:
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": list(messages),
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+        }
+        if stop:
+            payload["stop"] = list(stop)
+        data = self._request("/chat/completions", payload)
+        choices = data.get("choices") or []
+        if not choices:
+            raise NimError("NIM returned no choices")
+        return (choices[0].get("message") or {}).get("content", "") or ""

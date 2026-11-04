@@ -1,0 +1,329 @@
+"""Kislap Console — local web UI for credentials and connectivity tests.
+
+Binds 127.0.0.1 only. Serves a small HTML page plus a JSON API:
+
+    GET  /api/status          -> configured credentials (names/lengths only)
+    POST /api/credential      -> {"name": str, "value": str}
+    POST /api/delete          -> {"name": str}
+    POST /api/test            -> {"name": "nim"|"kaggle"|"huggingface"}
+    POST /api/import_nim      -> pull the NIM key from opencode's credential store
+"""
+from __future__ import annotations
+
+import base64
+import json
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, Optional, Tuple
+
+from kislap import nim
+from kislap.console.vault import Vault
+
+MAX_BODY = 64 * 1024
+KAGGLE_TEST_URL = "https://www.kaggle.com/api/v1/datasets/list?page=1&pageSize=1"
+HF_WHOAMI_URL = "https://huggingface.co/api/whoami-v2"
+
+INDEX_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kislap Console</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 760px;
+         padding: 0 1rem; background:#101418; color:#e8eaed; }
+  h1 { font-size: 1.35rem; }
+  h2 { font-size: 1.05rem; margin-top: 0; }
+  .card { background:#171c22; border:1px solid #263039; border-radius:10px;
+          padding:1rem 1.2rem; margin:1rem 0; }
+  label { display:block; font-weight:600; margin-bottom:.3rem; }
+  input { width:100%; padding:.5rem; border-radius:8px; border:1px solid #33404a;
+          background:#0d1116; color:#e8eaed; box-sizing:border-box; }
+  button { margin:.6rem .4rem 0 0; padding:.5rem .9rem; border-radius:8px; border:0;
+           background:#2d7ff9; color:#fff; font-weight:600; cursor:pointer; }
+  button.ghost { background:#22303c; }
+  .muted { color:#9fb0be; font-size:.85rem; }
+  .ok { color:#41d97b; } .bad { color:#ff6b6b; }
+  code { background:#0d1116; padding:.1rem .3rem; border-radius:4px; }
+  pre { background:#0d1116; padding:.7rem; border-radius:8px; overflow:auto; }
+</style>
+</head>
+<body>
+<h1>🌩️ Kislap Console</h1>
+<p class="muted">Local-only credential vault (127.0.0.1). Values are stored at
+<code>~/.kislap/vault.json</code> with 0600 permissions and never logged.</p>
+<div class="card">
+  <h2>NVIDIA NIM</h2>
+  <p class="muted">Auto-import from opencode's credential store, or paste a key.</p>
+  <button onclick="importNim()">Import from opencode</button>
+  <button class="ghost" onclick="testCred('nim')">Test</button>
+  <input id="nim" placeholder="nvapi-…" type="password">
+  <button onclick="save('nvidia_nim_key','nim')">Save NIM key</button>
+  <div id="nim-out" class="muted"></div>
+</div>
+<div class="card">
+  <h2>Kaggle</h2>
+  <p class="muted">Paste a <code>KGAT_…</code> token, or the contents of
+  <code>kaggle.json</code>.</p>
+  <input id="kaggle" placeholder="KGAT_…  (or kaggle.json contents)" type="password">
+  <button onclick="save('kaggle','kaggle')">Save</button>
+  <button class="ghost" onclick="testCred('kaggle')">Test</button>
+  <div id="kaggle-out" class="muted"></div>
+</div>
+<div class="card">
+  <h2>Hugging Face</h2>
+  <input id="huggingface" placeholder="hf_…" type="password">
+  <button onclick="save('huggingface','huggingface')">Save</button>
+  <button class="ghost" onclick="testCred('huggingface')">Test</button>
+  <div id="huggingface-out" class="muted"></div>
+</div>
+<div class="card">
+  <h2>Status</h2>
+  <pre id="status" class="muted">loading…</pre>
+  <button class="ghost" onclick="refresh()">Refresh</button>
+</div>
+<script>
+async function api(path, payload) {
+  const opts = payload ? {method:'POST', headers:{'Content-Type':'application/json'},
+                          body: JSON.stringify(payload)} : {};
+  const r = await fetch(path, opts);
+  return r.json();
+}
+function show(id, data) {
+  const el = document.getElementById(id);
+  el.innerHTML = data.ok
+    ? '<span class="ok">✓ ' + (data.detail || 'ok') + '</span>'
+    : '<span class="bad">✗ ' + (data.error || 'failed') + '</span>';
+}
+async function save(name, inputId) {
+  const value = document.getElementById(inputId).value.trim();
+  if (!value) { show(inputId + '-out', {ok:false, error:'empty value'}); return; }
+  const r = await api('/api/credential', {name: name, value: value});
+  show(inputId + '-out', r);
+  refresh();
+}
+async function testCred(name) { show(name + '-out', await api('/api/test', {name: name})); }
+async function importNim() {
+  const r = await api('/api/import_nim', {});
+  show('nim-out', r.ok ? {ok:true, detail:'imported ' + r.masked} : {ok:false, error:r.error});
+  refresh();
+}
+async function refresh() {
+  document.getElementById('status').textContent =
+    JSON.stringify(await api('/api/status'), null, 2);
+}
+refresh();
+</script>
+</body>
+</html>
+"""
+
+
+def api_status(state: Dict[str, Any]) -> Dict[str, Any]:
+    vault: Vault = state["vault"]
+    return {
+        "ok": True,
+        "version": "0.0.1",
+        "credentials": vault.status(),
+        "nim_in_opencode": bool(nim.key_from_opencode_db(state["opencode_db"])),
+    }
+
+
+def endpoint_import_nim(state: Dict[str, Any]) -> Dict[str, Any]:
+    key = nim.key_from_opencode_db(state["opencode_db"])
+    if not key:
+        return {"ok": False, "error": "no NVIDIA key found in opencode store"}
+    state["vault"].set("nvidia_nim_key", key)
+    return {"ok": True, "saved": "nvidia_nim_key", "masked": nim.mask_key(key)}
+
+
+def _nim_key(state: Dict[str, Any]) -> Optional[str]:
+    return state["vault"].get("nvidia_nim_key") or nim.key_from_opencode_db(
+        state["opencode_db"]
+    )
+
+
+def _test_nim(state: Dict[str, Any]) -> Dict[str, Any]:
+    key = _nim_key(state)
+    if not key:
+        return {"ok": False, "error": "no key configured"}
+    try:
+        count = len(nim.NimClient(api_key=key, timeout=30).list_models())
+    except nim.NimError as e:
+        return {"ok": False, "error": f"nim: {e}"}
+    return {"ok": True, "detail": f"{count} models available"}
+
+
+def _test_kaggle(state: Dict[str, Any]) -> Dict[str, Any]:
+    raw = state["vault"].get("kaggle")
+    if not raw:
+        return {"ok": False, "error": "no key configured"}
+    headers: Dict[str, str] = {}
+    parsed = None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict):
+        user, key = parsed.get("username"), parsed.get("key")
+        if user and key:
+            token = base64.b64encode(f"{user}:{key}".encode()).decode()
+            headers["Authorization"] = f"Basic {token}"
+        elif key:
+            headers["Authorization"] = f"Bearer {key}"
+        else:
+            return {"ok": False, "error": "kaggle json missing key"}
+    elif raw.startswith("KGAT_"):
+        headers["Authorization"] = f"Bearer {raw}"
+    elif ":" in raw:
+        user, key = raw.split(":", 1)
+        token = base64.b64encode(f"{user}:{key}".encode()).decode()
+        headers["Authorization"] = f"Basic {token}"
+    else:
+        return {"ok": False, "error": "unrecognized kaggle credential format"}
+    req = urllib.request.Request(KAGGLE_TEST_URL, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return {"ok": resp.status == 200, "detail": "kaggle auth ok"}
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "error": f"kaggle HTTP {e.code}"}
+    except Exception as e:  # noqa: BLE001 - surface any connectivity error
+        return {"ok": False, "error": f"kaggle unreachable: {type(e).__name__}"}
+
+
+def _test_huggingface(state: Dict[str, Any]) -> Dict[str, Any]:
+    token = state["vault"].get("huggingface")
+    if not token:
+        return {"ok": False, "error": "no key configured"}
+    req = urllib.request.Request(
+        HF_WHOAMI_URL, headers={"Authorization": f"Bearer {token}"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        name = data.get("name") or data.get("fullname") or "unknown"
+        return {"ok": True, "detail": f"signed in as {name}"}
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "error": f"huggingface HTTP {e.code}"}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"huggingface unreachable: {type(e).__name__}"}
+
+
+def endpoint_test(state: Dict[str, Any], name: str) -> Dict[str, Any]:
+    if name == "nim":
+        return _test_nim(state)
+    if name == "kaggle":
+        return _test_kaggle(state)
+    if name == "huggingface":
+        return _test_huggingface(state)
+    return {"ok": False, "error": f"unknown credential: {name}"}
+
+
+def create_server(
+    vault: Optional[Vault] = None,
+    host: str = "127.0.0.1",
+    port: int = 8787,
+    opencode_db: Optional[str] = None,
+) -> Tuple[ThreadingHTTPServer, Dict[str, Any]]:
+    vault = vault or Vault()
+    state: Dict[str, Any] = {
+        "vault": vault,
+        "opencode_db": opencode_db or nim.OPENCODE_DB,
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "KislapConsole/0.0.1"
+
+        def log_message(self, fmt, *args):  # quiet by design
+            return
+
+        # -- plumbing --
+        def _send(self, obj: Any, code: int = 200) -> None:
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_html(self, html: str, code: int = 200) -> None:
+            body = html.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> Optional[Any]:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return None
+            if length <= 0 or length > MAX_BODY:
+                return None
+            try:
+                return json.loads(self.rfile.read(length))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return None
+
+        # -- routes --
+        def do_GET(self):
+            if self.path in ("/", "/index.html"):
+                return self._send_html(INDEX_HTML)
+            if self.path == "/api/status":
+                return self._send(api_status(state))
+            return self._send({"ok": False, "error": "not found"}, 404)
+
+        def do_POST(self):
+            body = self._read_json()
+            if body is None:
+                return self._send({"ok": False, "error": "invalid json body"}, 400)
+            route = self.path
+            if route == "/api/credential":
+                name, value = body.get("name"), body.get("value")
+                if (
+                    not isinstance(name, str)
+                    or not name
+                    or not isinstance(value, str)
+                    or not value
+                ):
+                    return self._send(
+                        {"ok": False, "error": "name and value required"}, 400
+                    )
+                state["vault"].set(name, value)
+                return self._send({"ok": True, "saved": name})
+            if route == "/api/delete":
+                state["vault"].delete(str(body.get("name", "")))
+                return self._send({"ok": True})
+            if route == "/api/test":
+                return self._send(endpoint_test(state, str(body.get("name", ""))))
+            if route == "/api/import_nim":
+                return self._send(endpoint_import_nim(state))
+            return self._send({"ok": False, "error": "not found"}, 404)
+
+    server = ThreadingHTTPServer((host, port), Handler)
+    return server, state
+
+
+def main(argv: Optional[list] = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Kislap Console (local only)")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8787)
+    args = parser.parse_args(argv)
+    server, _ = create_server(host=args.host, port=args.port)
+    print(f"Kislap Console on http://{args.host}:{args.port} (Ctrl+C to stop)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,30 @@
+# Agent notes — kislap/
+
+Navigation pointers for agents working in this repo. Keep it short.
+
+## Run the checks (always before claiming "done")
+
+```bash
+bash scripts/check.sh          # unit tests + end-to-end smoke; must be green
+```
+
+## Golden rules
+
+- **On-device code is stdlib-only.** The phone's Python has no numpy/torch. Do not add
+  third-party imports to `kislap/` modules that local tests import. GPU/heavy code lives
+  in `kislap/train/` (PyTorch) and runs on Kaggle/Colab, where it gets its own tests.
+- **Tests are part of the definition of done.** New module → new test in `tests/`.
+- **Secrets never enter git or chat.** The vault (`~/.kislap/vault.json`, 0600) and
+  opencode's own credential store are the only homes for keys. NIM key can be read
+  read-only via `kislap.nim.key_from_opencode_db()`.
+- **Docs live in `docs/`** — research intel in `docs/research/`, decisions in `docs/decisions/`.
+
+## Layout
+
+- `kislap/config.py` — architecture blueprint + param counts (see tests for exact numbers)
+- `kislap/model/reference.py` — stdlib forward pass; the correctness oracle
+- `kislap/data/bpe.py` — smoke BPE; production tokenizer is Kaggle-side (M1)
+- `kislap/sandbox/t0.py` — rlimit subprocess sandbox (T0)
+- `kislap/nim.py` — NVIDIA NIM client (teachers / Boosted mode)
+- `kislap/console/` — vault + local web console
+- `scripts/check.sh`, `scripts/smoke.py` — the green gate

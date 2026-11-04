@@ -1,0 +1,79 @@
+"""Credential vault: local, private storage for API keys.
+
+Design:
+- one JSON file at ``~/.kislap/vault.json``
+- directory 0700, file 0600, atomic writes (tempfile + os.replace)
+- values are never logged, never printed by ``status()`` (lengths only)
+- encryption-at-rest is a later upgrade; permissions are the M0 guarantee
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from typing import Dict, List, Optional
+
+VAULT_DIR = os.path.join(os.path.expanduser("~"), ".kislap")
+VAULT_FILE = os.path.join(VAULT_DIR, "vault.json")
+
+
+class Vault:
+    def __init__(self, path: str = VAULT_FILE):
+        self.path = path
+        self._ensure_dir()
+
+    # ---- internals -------------------------------------------------------
+
+    def _ensure_dir(self) -> None:
+        d = os.path.dirname(self.path) or "."
+        os.makedirs(d, exist_ok=True)
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass  # some filesystems (FUSE) refuse chmod; perms best-effort
+
+    def _load(self) -> dict:
+        if not os.path.exists(self.path):
+            return {}
+        with open(self.path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    def _save(self, data: dict) -> None:
+        d = os.path.dirname(self.path) or "."
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".vault-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, sort_keys=True)
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, self.path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+    # ---- public API ------------------------------------------------------
+
+    def set(self, name: str, value: str) -> None:
+        data = self._load()
+        data[name] = value
+        self._save(data)
+
+    def get(self, name: str) -> Optional[str]:
+        return self._load().get(name)
+
+    def delete(self, name: str) -> None:
+        data = self._load()
+        data.pop(name, None)
+        self._save(data)
+
+    def names(self) -> List[str]:
+        return sorted(self._load().keys())
+
+    def status(self) -> Dict[str, dict]:
+        """Names + value lengths only — never the values themselves."""
+        return {
+            k: {"present": True, "length": len(v)}
+            for k, v in sorted(self._load().items())
+        }

@@ -1,0 +1,26 @@
+Magandang umaga po! Kumusta ka, kaibigan?
+Ang Kislap ay isang maliit ngunit matalinong AI na tumatakbo kahit offline.
+Salamat sa iyong tiwala. Handa akong tumulong sa iyong proyekto.
+Ang Pilipinas ay mayaman sa kultura at wika.
+Huwag kalimutang magpahinga at uminom ng tubig.
+Mahalaga ang edukasyon para sa kinabukasan ng bawat Pilipino.
+Mabuhay ang malikhaing isip ng mga Pilipino!
+The quick brown fox jumps over the lazy dog.
+Small models can still be sharp when the data and tools are right.
+Kislap speaks Filipino and English, and understands Taglish prompts.
+Memory, retrieval, and verification make a small assistant reliable.
+A well-tested pipeline beats a rushed big model.
+def add(a, b):
+    return a + b
+
+class Counter:
+    def __init__(self):
+        self.n = 0
+
+    def tick(self):
+        self.n += 1
+        return self.n
+
+print("Kumusta, mundo!")
+suma = sum(range(10))
+print(suma)
