@@ -1,0 +1,72 @@
+# Kislap pilot training (Kaggle GPU kernel, internet on).
+#
+# Reads token shards produced by the kislap-pilot-data kernel (attached via
+# kernel_sources) and trains the 53M pilot model with the bundled kislap
+# modules (kaggle_run.py --bundle ...).
+#
+# Phase 1 (this version): short smoke run to validate the full loop on GPU.
+import glob
+import os
+import sys
+
+
+def find_shards():
+    """Locate the shard directory with the most data (robust to mount paths)."""
+    sizes = {}
+    for root in ("/kaggle/input", "/kaggle/working"):
+        for pattern in (root + "/**/*.bin",):
+            for p in glob.glob(pattern, recursive=True):
+                d = os.path.dirname(p)
+                sizes[d] = sizes.get(d, 0) + os.path.getsize(p)
+    if not sizes:
+        return None
+    return max(sizes, key=sizes.get)
+
+
+def main() -> int:
+    try:
+        from kislap.train import pretrain
+    except ImportError as e:
+        print("kislap modules not bundled into this kernel:", e)
+        return 2
+
+    data_dir = find_shards()
+    if not data_dir:
+        print("no .bin shards found under /kaggle/input — attach kislap-pilot-data")
+        return 3
+    print("data dir:", data_dir)
+
+    try:
+        import torch
+
+        print("torch", torch.__version__, "cuda:", torch.cuda.is_available())
+        if torch.cuda.is_available():
+            print("gpu:", torch.cuda.get_device_name(0))
+    except ImportError:
+        print("torch missing")
+        return 4
+
+    steps = int(os.environ.get("KISLAP_STEPS", "300"))
+    argv = [
+        "--data-dir", data_dir,
+        "--out-dir", "/kaggle/working/run",
+        "--preset", "pilot",
+        "--seq-len", "1024",
+        "--batch-size", "16",
+        "--grad-accum", "4",
+        "--steps", str(steps),
+        "--warmup", "20",
+        "--decay-ratio", "0.3",
+        "--lr-matrix", "0.01",
+        "--lr-other", "0.001",
+        "--log-every", "10",
+        "--save-every", "100",
+        "--eval-every", "100",
+        "--val-batches", "4",
+    ]
+    print("pretrain argv:", argv, flush=True)
+    return pretrain.main(argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

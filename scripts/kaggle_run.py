@@ -39,6 +39,12 @@ def main() -> int:
         help="comma-separated repo-relative module paths to embed into the kernel "
         "(e.g. kislap/config.py,kislap/train/model_torch.py,kislap/train/pretrain.py)",
     )
+    parser.add_argument(
+        "--kernel-source",
+        action="append",
+        default=[],
+        help="attach another kernel's output as input (owner/slug); repeatable",
+    )
     args = parser.parse_args()
 
     folder = KERNELS_DIR / args.kernel
@@ -77,6 +83,7 @@ def main() -> int:
             is_private=True,
             enable_gpu=args.gpu,
             enable_internet=True,
+            kernel_sources=args.kernel_source,
         )
         code = py_files[0].read_text(encoding="utf-8")
         bundle_paths = [p.strip() for p in args.bundle.split(",") if p.strip()]

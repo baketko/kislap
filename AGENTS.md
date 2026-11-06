@@ -23,8 +23,14 @@ bash scripts/check.sh          # unit tests + end-to-end smoke; must be green
 
 - `kislap/config.py` — architecture blueprint + param counts (see tests for exact numbers)
 - `kislap/model/reference.py` — stdlib forward pass; the correctness oracle
-- `kislap/data/bpe.py` — smoke BPE; production tokenizer is Kaggle-side (M1)
+- `kislap/data/bpe.py` — smoke BPE; `kislap/data/audit.py` — corpus audit
 - `kislap/sandbox/t0.py` — rlimit subprocess sandbox (T0)
 - `kislap/nim.py` — NVIDIA NIM client (teachers / Boosted mode)
 - `kislap/console/` — vault + local web console
+- `kislap/train/kaggle_api.py` — stdlib Kaggle REST client (push/status/output)
+- `kislap/train/jobs.py` — kernel metadata + **auto-bundler** (`bundle_sources`)
+- `kislap/train/hf_hub.py` — stdlib HF Hub helper (create repo / upload)
+- `kislap/train/model_torch.py` — PyTorch model (+Muon); `pretrain.py` — training loop
+- `kislap/train/kernels/<name>/` — Kaggle kernel sources (one .py each)
+- `scripts/kaggle_run.py` — push/poll/download any kernel (`--bundle`, `--kernel-source`)
 - `scripts/check.sh`, `scripts/smoke.py` — the green gate
