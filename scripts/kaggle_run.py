@@ -33,6 +33,12 @@ def main() -> int:
     parser.add_argument("--no-push", action="store_true")
     parser.add_argument("--gpu", action="store_true", help="enable GPU on the kernel")
     parser.add_argument("--timeout-min", type=int, default=90)
+    parser.add_argument(
+        "--bundle",
+        default="",
+        help="comma-separated repo-relative module paths to embed into the kernel "
+        "(e.g. kislap/config.py,kislap/train/model_torch.py,kislap/train/pretrain.py)",
+    )
     args = parser.parse_args()
 
     folder = KERNELS_DIR / args.kernel
@@ -73,6 +79,10 @@ def main() -> int:
             enable_internet=True,
         )
         code = py_files[0].read_text(encoding="utf-8")
+        bundle_paths = [p.strip() for p in args.bundle.split(",") if p.strip()]
+        if bundle_paths:
+            code = jobs.bundle_sources(code, bundle_paths, root=str(ROOT))
+            print(f"bundled {len(bundle_paths)} module(s): {bundle_paths}")
         print(f"pushing {meta['id']} (code: {code_file}) ...")
         try:
             response = api.push_kernel(meta, code)

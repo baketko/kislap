@@ -5,11 +5,14 @@ import stat
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 
+from kislap.sandbox.t0 import run
 from kislap.train import jobs
 from kislap.testkit import clean_tmp, make_tmp
 
 VALID = "KGAT_" + "a1b2c3d4" * 4  # 32 hex chars
+ROOT = Path(__file__).resolve().parent.parent
 
 
 class _Vault(dict):
@@ -136,6 +139,39 @@ class TestCliDriver(unittest.TestCase):
         self.assertTrue(any("status" in c for c in calls[1]))
         self.assertTrue(any("output" in c for c in calls[2]))
         self.assertIn("-p", calls[2])
+
+
+class TestBundle(unittest.TestCase):
+    def test_module_name_from_path(self):
+        self.assertEqual(jobs.module_name_from_path("kislap/config.py"), "kislap.config")
+        self.assertEqual(
+            jobs.module_name_from_path("kislap/train/pretrain.py"), "kislap.train.pretrain"
+        )
+
+    def test_bundle_runs_end_to_end(self):
+        main_code = (
+            "from kislap.train.pretrain import wsd_lr\n"
+            "print('BUNDLE_OK', round(wsd_lr(0, 100, 10, 0.2, 0.01), 6))\n"
+        )
+        bundled = jobs.bundle_sources(
+            main_code,
+            [
+                "kislap/config.py",
+                "kislap/train/model_torch.py",
+                "kislap/train/pretrain.py",
+            ],
+            root=str(ROOT),
+        )
+        tmp = make_tmp()
+        try:
+            path = os.path.join(tmp, "bundle.py")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(bundled)
+            r = run([sys.executable, path], timeout=90)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("BUNDLE_OK 0.001", r.stdout)
+        finally:
+            clean_tmp(tmp)
 
 
 if __name__ == "__main__":

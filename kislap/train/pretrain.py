@@ -1,0 +1,261 @@
+"""Kislap pretraining loop — runs on Kaggle/Colab GPUs (fp16 on T4).
+
+Features:
+- WSD learning-rate schedule (pure function, tested on-device)
+- memmapped uint16 token shards (numpy.memmap)
+- Muon + AdamW optimizers (see model_torch.configure_optimizers)
+- fp16 autocast + GradScaler (T4) or bf16 (newer GPUs)
+- gradient accumulation, grad clipping, resumable checkpoints
+- JSONL logging to stdout
+
+Run (on Kaggle):  python pretrain.py --data-dir /kaggle/input/... --out-dir /kaggle/working/run
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import time
+from dataclasses import asdict
+from pathlib import Path
+from typing import Optional, Tuple
+
+try:
+    import numpy as np
+    import torch
+except ImportError:  # on-device: no torch/numpy. Module still imports.
+    np = None  # type: ignore[assignment]
+    torch = None  # type: ignore[assignment]
+
+from kislap.config import KislapConfig  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# Pure helpers (locally testable, no torch needed)
+# ---------------------------------------------------------------------------
+
+
+def wsd_lr(
+    step: int,
+    total_steps: int,
+    warmup_steps: int,
+    decay_ratio: float,
+    base_lr: float,
+    final_frac: float = 0.05,
+) -> float:
+    """Warmup–Stable–Decay schedule (linear warmup, linear decay)."""
+    if step < warmup_steps:
+        return base_lr * (step + 1) / max(1, warmup_steps)
+    decay_start = int(total_steps * (1.0 - decay_ratio))
+    if step < decay_start:
+        return base_lr
+    t = (step - decay_start) / max(1, total_steps - decay_start)
+    t = min(1.0, max(0.0, t))
+    return base_lr * (1.0 - t) + base_lr * final_frac * t
+
+
+# ---------------------------------------------------------------------------
+# Data
+# ---------------------------------------------------------------------------
+
+
+class ShardLoader:
+    """Random windows from memmapped uint16 ``*.bin`` token shards."""
+
+    def __init__(self, data_dir: str, seq_len: int, seed: int = 0):
+        if np is None:
+            raise RuntimeError("numpy is required for ShardLoader")
+        self.seq_len = seq_len
+        self.rng = np.random.default_rng(seed)
+        self.shards = []
+        paths = sorted(Path(data_dir).glob("*.bin"))
+        if not paths:
+            raise FileNotFoundError(f"no *.bin shards in {data_dir}")
+        for p in paths:
+            arr = np.memmap(p, dtype=np.uint16, mode="r")
+            if arr.size > seq_len + 1:
+                self.shards.append(arr)
+        if not self.shards:
+            raise ValueError("all shards too small")
+        self.sizes = np.array([s.size for s in self.shards], dtype=np.int64)
+        self.total = int(self.sizes.sum())
+
+    def _one(self) -> "np.ndarray":
+        idx = int(self.rng.integers(0, len(self.shards)))
+        shard = self.shards[idx]
+        start = int(self.rng.integers(0, shard.size - self.seq_len - 1))
+        return np.asarray(shard[start : start + self.seq_len + 1], dtype=np.int64)
+
+    def batch(self, batch_size: int, device) -> Tuple["torch.Tensor", "torch.Tensor"]:
+        rows = np.stack([self._one() for _ in range(batch_size)])
+        t = torch.from_numpy(rows).to(device)
+        return t[:, :-1].contiguous(), t[:, 1:].contiguous()
+
+
+# ---------------------------------------------------------------------------
+# Training
+# ---------------------------------------------------------------------------
+
+
+def _config_from_args(args) -> KislapConfig:
+    if args.config_json:
+        raw = Path(args.config_json).read_text(encoding="utf-8")
+        return KislapConfig(**json.loads(raw))
+    if args.preset == "pilot":
+        return KislapConfig.pilot()
+    if args.preset == "nano":
+        return KislapConfig()
+    if args.preset == "micro":
+        return KislapConfig.micro()
+    raise ValueError(f"unknown preset: {args.preset}")
+
+
+def train(args) -> int:
+    if torch is None:
+        raise RuntimeError("torch is required to train")
+    from kislap.train.model_torch import KislapTorch
+
+    torch.manual_seed(args.seed)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    cfg = _config_from_args(args)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    model = KislapTorch(cfg).to(device)
+    n_params = model.num_params()
+    print(json.dumps({"event": "model", "params": n_params, "device": device}), flush=True)
+
+    muon, adamw = model.configure_optimizers(
+        lr_matrix=args.lr_matrix, lr_other=args.lr_other, weight_decay=args.weight_decay
+    )
+    use_fp16 = device == "cuda" and not args.bf16
+    amp_dtype = torch.bfloat16 if args.bf16 else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
+
+    loader = ShardLoader(args.data_dir, args.seq_len, seed=args.seed)
+    val_loader = ShardLoader(args.data_dir, args.seq_len, seed=args.seed + 991) if args.val_batches else None
+
+    start_step = 0
+    tokens_seen = 0
+    ckpt_path = out_dir / "latest.pt"
+    if args.resume and ckpt_path.exists():
+        state = torch.load(ckpt_path, map_location=device, weights_only=False)
+        model.load_state_dict(state["model"])
+        muon.load_state_dict(state["muon"])
+        adamw.load_state_dict(state["adamw"])
+        scaler.load_state_dict(state["scaler"])
+        start_step = int(state["step"])
+        tokens_seen = int(state.get("tokens", 0))
+        print(json.dumps({"event": "resumed", "step": start_step}), flush=True)
+
+    def save(step: int) -> None:
+        state = {
+            "model": model.state_dict(),
+            "muon": muon.state_dict(),
+            "adamw": adamw.state_dict(),
+            "scaler": scaler.state_dict(),
+            "step": step,
+            "tokens": tokens_seen,
+            "config": asdict(cfg),
+        }
+        tmp = out_dir / "latest.pt.tmp"
+        torch.save(state, tmp)
+        os.replace(tmp, ckpt_path)
+
+    model.train()
+    t0 = time.monotonic()
+    step = start_step
+    micro = args.batch_size * args.seq_len
+    while step < args.steps:
+        # -- learning rate
+        lr_mult = wsd_lr(step, args.steps, args.warmup, args.decay_ratio, 1.0)
+        for g in muon.param_groups:
+            g["lr"] = args.lr_matrix * lr_mult
+        for g in adamw.param_groups:
+            g["lr"] = args.lr_other * lr_mult
+
+        # -- forward/backward with accumulation
+        muon.zero_grad(set_to_none=True)
+        adamw.zero_grad(set_to_none=True)
+        loss_sum = 0.0
+        for _ in range(args.grad_accum):
+            x, y = loader.batch(args.batch_size, device)
+            with torch.autocast(device_type=device, dtype=amp_dtype, enabled=use_fp16 or args.bf16):
+                _, loss = model(x, y)
+            loss = loss / args.grad_accum
+            scaler.scale(loss).backward()
+            loss_sum += float(loss.detach())
+        scaler.unscale_(muon)
+        scaler.unscale_(adamw)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+        scaler.step(muon)
+        scaler.step(adamw)
+        scaler.update()
+
+        step += 1
+        tokens_seen += micro * args.grad_accum
+        if step % args.log_every == 0 or step == start_step + 1:
+            elapsed = time.monotonic() - t0
+            print(
+                json.dumps(
+                    {
+                        "event": "train",
+                        "step": step,
+                        "loss": round(loss_sum, 4),
+                        "lr_m": round(muon.param_groups[0]["lr"], 6),
+                        "lr_w": round(adamw.param_groups[0]["lr"], 6),
+                        "tokens": tokens_seen,
+                        "tok_per_s": int(tokens_seen / max(1e-9, elapsed)),
+                        "elapsed_s": round(elapsed, 1),
+                    }
+                ),
+                flush=True,
+            )
+        if val_loader is not None and (step % args.eval_every == 0 or step == args.steps):
+            model.eval()
+            losses = []
+            with torch.no_grad():
+                for _ in range(args.val_batches):
+                    x, y = val_loader.batch(args.batch_size, device)
+                    with torch.autocast(device_type=device, dtype=amp_dtype, enabled=use_fp16 or args.bf16):
+                        _, vl = model(x, y)
+                    losses.append(float(vl))
+            model.train()
+            print(json.dumps({"event": "val", "step": step, "val_loss": round(sum(losses) / len(losses), 4)}), flush=True)
+        if step % args.save_every == 0 or step == args.steps:
+            save(step)
+            print(json.dumps({"event": "ckpt", "step": step}), flush=True)
+
+    print(json.dumps({"event": "done", "steps": step, "tokens": tokens_seen}), flush=True)
+    return 0
+
+
+def main(argv: Optional[list] = None) -> int:
+    parser = argparse.ArgumentParser(description="Kislap pretraining")
+    parser.add_argument("--data-dir", required=True)
+    parser.add_argument("--out-dir", default="/kaggle/working/run")
+    parser.add_argument("--preset", default="pilot", choices=["pilot", "nano", "micro"])
+    parser.add_argument("--config-json", default=None, help="path to JSON config (overrides preset)")
+    parser.add_argument("--seq-len", type=int, default=2048)
+    parser.add_argument("--batch-size", type=int, default=8, help="per-device micro batch")
+    parser.add_argument("--grad-accum", type=int, default=4)
+    parser.add_argument("--steps", type=int, default=5000)
+    parser.add_argument("--warmup", type=int, default=100)
+    parser.add_argument("--decay-ratio", type=float, default=0.3)
+    parser.add_argument("--lr-matrix", type=float, default=0.01)
+    parser.add_argument("--lr-other", type=float, default=0.001)
+    parser.add_argument("--weight-decay", type=float, default=0.1)
+    parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--log-every", type=int, default=10)
+    parser.add_argument("--save-every", type=int, default=200)
+    parser.add_argument("--eval-every", type=int, default=200)
+    parser.add_argument("--val-batches", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=1337)
+    parser.add_argument("--bf16", action="store_true")
+    parser.add_argument("--no-resume", dest="resume", action="store_false")
+    args = parser.parse_args(argv)
+    return train(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -14,7 +14,8 @@ import os
 import re
 import subprocess
 import sys
-from typing import Any, Callable, Dict, Optional, Sequence
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 TOKEN_RE = re.compile(r"^KGAT_[0-9a-fA-F]{32}$")
 ACCESS_TOKEN_PATH = os.path.join(os.path.expanduser("~"), ".kaggle", "access_token")
@@ -146,6 +147,64 @@ def run_cli(
             f"kaggle {' '.join(args)} failed ({proc.returncode}): {err[:500]}"
         )
     return (proc.stdout or "").strip()
+
+
+# ---- kernel bundling -------------------------------------------------------
+
+_PKG_MODULES = (
+    "kislap",
+    "kislap.train",
+    "kislap.data",
+    "kislap.console",
+    "kislap.sandbox",
+    "kislap.model",
+)
+
+_BUNDLE_HEADER = """# --- kislap auto-bundle ---
+import sys as _sys, types as _types
+
+
+def _kislap_install(_mods):
+    for _name in {pkgs!r}:
+        if _name not in _sys.modules:
+            _m = _types.ModuleType(_name)
+            _m.__path__ = []
+            _sys.modules[_name] = _m
+    for _name, _src in _mods:
+        if _name in _sys.modules:
+            continue
+        _m = _types.ModuleType(_name)
+        _m.__path__ = []
+        _sys.modules[_name] = _m
+        exec(compile(_src, "<bundle:%s>" % _name, "exec"), _m.__dict__)
+
+
+_kislap_MODULES = [
+"""
+
+
+def module_name_from_path(rel_path: str) -> str:
+    """'kislap/train/pretrain.py' -> 'kislap.train.pretrain'."""
+    parts = Path(rel_path).with_suffix("").parts
+    if parts and parts[0] == "kislap" and Path(rel_path).name == "__init__.py":
+        return ".".join(parts[:-1])
+    return ".".join(parts)
+
+
+def bundle_sources(main_code: str, module_paths: Sequence[str], root: str = ".") -> str:
+    """Build a single self-contained kernel file: our modules + main code.
+
+    The modules are installed into ``sys.modules`` in the given order, so
+    ``from kislap.train.pretrain import train`` works inside the main code.
+    """
+    chunks = [_BUNDLE_HEADER.format(pkgs=_PKG_MODULES)]
+    for rel in module_paths:
+        source = Path(root, rel).read_text(encoding="utf-8")
+        name = module_name_from_path(rel)
+        chunks.append(repr((name, source)) + ",\n")
+    chunks.append("]\n_kislap_install(_kislap_MODULES)\ndel _kislap_MODULES\n\n# --- main ---\n")
+    chunks.append(main_code)
+    return "".join(chunks)
 
 
 def push_kernel(folder: str, *, runner: Runner = _default_runner, timeout: float = 300.0) -> str:

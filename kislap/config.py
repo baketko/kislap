@@ -99,6 +99,22 @@ class KislapConfig:
     # ---- named presets ---------------------------------------------------
 
     @classmethod
+    def pilot(cls) -> "KislapConfig":
+        """~53M model for the M2 ablation ladder (52,768,512 params)."""
+        return cls(
+            name="kislap-pilot-53m",
+            vocab_size=48_000,
+            dim=512,
+            n_layers=10,
+            n_heads=8,
+            n_kv_heads=2,
+            head_dim=64,
+            ffn_hidden=1408,
+            local_window=512,
+            max_seq_len=8192,
+        )
+
+    @classmethod
     def micro(cls) -> "KislapConfig":
         """Tiny config for pure-python correctness tests."""
         return cls(

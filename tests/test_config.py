@@ -15,6 +15,11 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg.param_count(), 31_424)
         self.assertEqual(cfg.non_embedding_param_count, 31_424 - 256 * 32)
 
+    def test_pilot_param_count(self):
+        cfg = KislapConfig.pilot()
+        self.assertEqual(cfg.param_count(), 52_768_512)
+        self.assertEqual(cfg.non_embedding_param_count, 28_192_512)
+
     def test_layer_pattern(self):
         cfg = KislapConfig()
         kinds = cfg.layer_types()
