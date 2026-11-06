@@ -148,7 +148,7 @@ def main() -> int:
             4,
         )
         metrics["train_seconds"] = round(time.time() - t0, 1)
-        metrics["actual_vocab"] = len(tok)
+        metrics["actual_vocab"] = tok.get_vocab_size()
 
         tok.save(f"/kaggle/working/{name}.json")
         results[name] = metrics
