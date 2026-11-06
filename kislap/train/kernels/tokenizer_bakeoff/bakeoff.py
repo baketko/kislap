@@ -1,0 +1,182 @@
+# Kislap tokenizer bake-off v1 (Kaggle CPU kernel, internet on).
+#
+# Trains byte-level BPE variants on a mixed Filipino + English + code sample
+# streamed from HuggingFace, and reports compression metrics per language.
+#
+# Variants (v1):
+#   - bpe32k / bpe48k / bpe64k : standard byte-level BPE (with pretokenization)
+#   - bpe48k_nopretok          : no pretokenizer -> merges may cross whitespace
+#                                ("superword"-style probe; true SuperBPE two-stage
+#                                 training is a follow-up if this looks promising)
+#
+# Decision rule (per docs/research/intel-2026-11.md §3): pick by measured
+# bytes/token on the actual mix + token premium vs English, then confirm with a
+# 50M-param loss run per tokenizer (M2).
+import json
+import os
+import sys
+import time
+
+try:
+    import datasets  # noqa: F401
+    import tokenizers  # noqa: F401
+except ImportError:
+    os.system(sys.executable + " -m pip install --quiet datasets tokenizers")
+    import datasets  # noqa: F401
+    import tokenizers  # noqa: F401
+
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+
+SPECIALS = [
+    "<|pad|>", "<|bos|>", "<|eos|>", "<|unk|>",
+    "<|system|>", "<|user|>", "<|assistant|>",
+    "<|think|>", "</|think|>",
+    "<|tool_call|>", "<|tool_result|>",
+    "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>",
+    "<|memory|>",
+]
+
+SOURCES = [
+    ("filipino", "HuggingFaceFW/fineweb-2", "fil_Latn", 40),
+    ("filipino", "MaAIos/HLPT2.0-filipino-subset", None, 20),
+    ("filipino", "MaAIos/c4-filipino-subset", None, 20),
+    ("english", "HuggingFaceFW/fineweb-edu", "sample-100BT", 60),
+    ("code", "codeparrot/codeparrot-clean", None, 40),
+]
+
+VARIANTS = [
+    ("bpe32k", 32000, True),
+    ("bpe48k", 48000, True),
+    ("bpe64k", 64000, True),
+    ("bpe48k_nopretok", 48000, False),
+]
+
+TAGLISH_PROBE = (
+    "Uy kumusta na? Actually, I was thinking na mag-build tayo ng sarili nating "
+    "AI model na kaya mag-run kahit walang internet. Grabe, ang cool diba? "
+    "Let me know kung game ka, tapos simulan natin agad."
+)
+FILIPINO_PROBE = (
+    "Ang wika ay bahagi ng ating kultura at pagkakakilanlan. Sa pamamagitan ng "
+    "pagbabasa at pagsusulat, napapaunlad natin ang ating kaisipan at "
+    "nagkakaroon tayo ng mas malalim na pag-unawa sa mundo."
+)
+
+
+def collect(dataset: str, config, mb_target: float, text_keys=("text", "content", "code")):
+    texts = []
+    got = 0.0
+    try:
+        ds = datasets.load_dataset(dataset, config, split="train", streaming=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"[skip] {dataset} {config}: {type(e).__name__}: {e}")
+        return texts
+    for row in ds:
+        t = ""
+        for k in text_keys:
+            v = row.get(k)
+            if isinstance(v, str) and v:
+                t = v
+                break
+        if not t:
+            continue
+        texts.append(t)
+        got += len(t.encode("utf-8")) / 1e6
+        if got >= mb_target:
+            break
+    print(f"  collected {len(texts)} docs, ~{got:.1f} MB from {dataset}")
+    return texts
+
+
+def bytes_per_token(tok: Tokenizer, texts):
+    n_tokens = 0
+    n_bytes = 0
+    for t in texts:
+        n_tokens += len(tok.encode(t).ids)
+        n_bytes += len(t.encode("utf-8"))
+    return n_bytes / max(1, n_tokens)
+
+
+def main() -> int:
+    groups = {}
+    for group, dataset, config, mb in SOURCES:
+        print("collecting", group, dataset, config or "-", f"{mb} MB target")
+        texts = collect(dataset, config, mb)
+        groups.setdefault(group, []).extend(texts)
+
+    train, holdout = {}, {}
+    for g, texts in groups.items():
+        cut = max(1, int(len(texts) * 0.05))
+        holdout[g] = texts[-cut:]
+        train[g] = texts[:-cut]
+    train_all = [t for g in train for t in train[g]]
+    total_mb = sum(len(t.encode("utf-8")) for t in train_all) / 1e6
+    print(f"training corpus: {len(train_all)} docs, ~{total_mb:.1f} MB")
+
+    results = {}
+    for name, vocab, use_pretok in VARIANTS:
+        t0 = time.time()
+        tok = Tokenizer(models.BPE())
+        tok.pre_tokenizer = (
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=True)
+            if use_pretok
+            else None
+        )
+        tok.decoder = decoders.ByteLevel()
+        trainer = trainers.BpeTrainer(
+            vocab_size=vocab,
+            special_tokens=SPECIALS,
+            initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+        )
+        tok.train_from_iterator(train_all, trainer=trainer)
+
+        metrics = {}
+        for g, texts in holdout.items():
+            metrics[f"bytes_per_token_{g}"] = round(bytes_per_token(tok, texts), 4)
+        metrics["bytes_per_token_taglish_probe"] = round(
+            bytes_per_token(tok, [TAGLISH_PROBE]), 4
+        )
+        metrics["bytes_per_token_filipino_probe"] = round(
+            bytes_per_token(tok, [FILIPINO_PROBE]), 4
+        )
+        metrics["overall"] = round(
+            bytes_per_token(tok, [t for g in holdout for t in holdout[g]]), 4
+        )
+        metrics["token_premium_fil_vs_eng"] = round(
+            metrics.get("bytes_per_token_english", 1.0)
+            / max(1e-9, metrics.get("bytes_per_token_filipino", 1.0)),
+            4,
+        )
+        metrics["train_seconds"] = round(time.time() - t0, 1)
+        metrics["actual_vocab"] = len(tok)
+
+        tok.save(f"/kaggle/working/{name}.json")
+        results[name] = metrics
+        print(f"[{name}] {json.dumps(metrics)}")
+
+    report = {
+        "corpus_mb": round(total_mb, 1),
+        "sources": SOURCES,
+        "variants": {n: {"vocab": v, "pretok": p} for n, v, p in VARIANTS},
+        "results": results,
+    }
+    with open("/kaggle/working/report.json", "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2, ensure_ascii=False)
+
+    lines = ["# Kislap tokenizer bake-off v1", "", f"corpus: ~{total_mb:.1f} MB", ""]
+    lines.append("| variant | vocab | fil bpt | eng bpt | code bpt | taglish probe | premium fil/eng |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|")
+    for name, m in results.items():
+        lines.append(
+            f"| {name} | {m['actual_vocab']} | {m.get('bytes_per_token_filipino','—')} | "
+            f"{m.get('bytes_per_token_english','—')} | {m.get('bytes_per_token_code','—')} | "
+            f"{m.get('bytes_per_token_taglish_probe','—')} | {m['token_premium_fil_vs_eng']} |"
+        )
+    with open("/kaggle/working/report.md", "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    print("\n".join(lines))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
