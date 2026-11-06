@@ -1,0 +1,160 @@
+"""Kaggle job tooling: build kernel folders and drive the Kaggle CLI.
+
+Auth model (Kaggle CLI v2, confirmed from source):
+- A ``KGAT_`` access token goes to ``~/.kaggle/access_token`` (raw token, 0600)
+  or the ``KAGGLE_API_TOKEN`` environment variable.
+- ``kaggle.json`` is for legacy 32-hex keys only; KGAT tokens are rejected there.
+- The CLI is invoked as ``python3 -m kaggle`` (pip --user scripts are not on
+  PATH on this device).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from typing import Any, Callable, Dict, Optional, Sequence
+
+TOKEN_RE = re.compile(r"^KGAT_[0-9a-fA-F]{32}$")
+ACCESS_TOKEN_PATH = os.path.join(os.path.expanduser("~"), ".kaggle", "access_token")
+
+Runner = Callable[..., Any]
+DEFAULT_TIMEOUT = 120.0
+
+
+class KaggleJobError(Exception):
+    pass
+
+
+# ---- auth ----------------------------------------------------------------
+
+
+def validate_token(token: str) -> str:
+    if not TOKEN_RE.match(token or ""):
+        raise KaggleJobError("kaggle token must match KGAT_ + 32 hex chars")
+    return token
+
+
+def install_access_token(token: str, path: str = ACCESS_TOKEN_PATH) -> str:
+    """Write the raw KGAT token where the CLI v2 expects it (0600)."""
+    token = token.strip()
+    validate_token(token)
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(token + "\n")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+    return path
+
+
+def resolve_owner(vault: Optional[Any] = None, env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """Find the Kaggle username: env KISLAP_KAGGLE_USER first, then the vault."""
+    env = env if env is not None else os.environ  # type: ignore[assignment]
+    owner = env.get("KISLAP_KAGGLE_USER")
+    if owner and owner.strip():
+        return owner.strip()
+    if vault is not None:
+        value = vault.get("kaggle_username")
+        if value and value.strip():
+            return value.strip()
+    return None
+
+
+# ---- job folders ---------------------------------------------------------
+
+
+def build_metadata(
+    owner: str,
+    slug: str,
+    code_file: str,
+    title: str,
+    *,
+    language: str = "python",
+    kernel_type: str = "script",
+    is_private: bool = True,
+    enable_gpu: bool = False,
+    enable_internet: bool = True,
+    dataset_sources: Optional[Sequence[str]] = None,
+    kernel_sources: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    if not owner or not slug:
+        raise KaggleJobError("owner and slug are required")
+    if not code_file:
+        raise KaggleJobError("code_file is required")
+    if not title or len(title) < 5:
+        raise KaggleJobError("title must be at least five characters")
+    return {
+        "id": f"{owner}/{slug}",
+        "title": title,
+        "code_file": code_file,
+        "language": language,
+        "kernel_type": kernel_type,
+        "is_private": bool(is_private),
+        "enable_gpu": bool(enable_gpu),
+        "enable_internet": bool(enable_internet),
+        "dataset_sources": list(dataset_sources or []),
+        "kernel_sources": list(kernel_sources or []),
+        "competition_sources": [],
+        "model_sources": [],
+    }
+
+
+def write_job_folder(folder: str, code: str, metadata: Dict[str, Any]) -> str:
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "kernel-metadata.json"), "w", encoding="utf-8") as f:
+        json.dump(metadata, f, indent=2)
+    with open(os.path.join(folder, metadata["code_file"]), "w", encoding="utf-8") as f:
+        f.write(code)
+    return folder
+
+
+# ---- CLI driver ----------------------------------------------------------
+
+
+def _default_runner(cmd: Sequence[str], **kwargs: Any):
+    return subprocess.run(list(cmd), **kwargs)
+
+
+def run_cli(
+    args: Sequence[str],
+    *,
+    runner: Runner = _default_runner,
+    timeout: float = DEFAULT_TIMEOUT,
+    cwd: Optional[str] = None,
+) -> str:
+    """Run ``python3 -m kaggle <args>``; raise KaggleJobError on failure."""
+    cmd = [sys.executable, "-m", "kaggle", *args]
+    try:
+        proc = runner(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError as e:
+        raise KaggleJobError("kaggle CLI not installed (pip install kaggle)") from e
+    except subprocess.TimeoutExpired as e:
+        raise KaggleJobError(f"kaggle CLI timed out after {timeout}s") from e
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise KaggleJobError(
+            f"kaggle {' '.join(args)} failed ({proc.returncode}): {err[:500]}"
+        )
+    return (proc.stdout or "").strip()
+
+
+def push_kernel(folder: str, *, runner: Runner = _default_runner, timeout: float = 300.0) -> str:
+    return run_cli(["kernels", "push", "-p", folder], runner=runner, timeout=timeout)
+
+
+def kernel_status(ref: str, *, runner: Runner = _default_runner, timeout: float = 60.0) -> str:
+    return run_cli(["kernels", "status", ref], runner=runner, timeout=timeout)
+
+
+def kernel_output(ref: str, dest: str, *, runner: Runner = _default_runner, timeout: float = 300.0) -> str:
+    return run_cli(["kernels", "output", ref, "-p", dest], runner=runner, timeout=timeout)

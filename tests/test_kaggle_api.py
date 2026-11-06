@@ -1,0 +1,229 @@
+"""Tests for the stdlib Kaggle REST client (stubbed HTTP server)."""
+import json
+import os
+import socketserver
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from kislap.testkit import clean_tmp, make_tmp
+from kislap.train import jobs
+from kislap.train.kaggle_api import KaggleApi, KaggleApiError
+
+TOKEN = "KGAT_" + "ab12" * 8
+
+
+class _Handler(BaseHTTPRequestHandler):
+    captured = []
+
+    def log_message(self, *args):  # quiet
+        return
+
+    def _json(self, obj, code=200):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _bytes(self, data):
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _auth_ok(self):
+        return self.headers.get("Authorization") == f"Bearer {TOKEN}"
+
+    def do_POST(self):
+        if self.path == "/api/v1/kernels/push":
+            if not self._auth_ok():
+                return self._json({"code": 401, "message": "Unauthorized access"}, 401)
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            type(self).captured.append(
+                {
+                    "path": self.path,
+                    "body": body,
+                    "auth": self.headers.get("Authorization"),
+                    "ctype": self.headers.get("Content-Type"),
+                }
+            )
+            return self._json({"message": "kernel push ok"})
+        return self._json({"code": 404}, 404)
+
+    def do_GET(self):
+        if self.path.startswith("/api/") and not self._auth_ok():
+            return self._json({"code": 401, "message": "Unauthenticated"}, 401)
+        if self.path.startswith("/api/v1/kernels/status"):
+            type(self).captured.append({"path": self.path})
+            return self._json({"status": "complete", "failureMessage": None})
+        if self.path.startswith("/api/v1/kernels/output"):
+            port = self.server.server_port
+            return self._json(
+                {
+                    "files": [
+                        {
+                            "fileName": "kislap_smoke_result.txt",
+                            "url": f"http://127.0.0.1:{port}/blob/result",
+                        },
+                        {
+                            "fileName": "../evil.txt",
+                            "url": f"http://127.0.0.1:{port}/blob/evil",
+                        },
+                    ],
+                    "log": "hello log line",
+                }
+            )
+        if self.path == "/blob/result":
+            return self._bytes(b"KISLAP_SMOKE_OK\n")
+        if self.path == "/blob/evil":
+            return self._bytes(b"evil")
+        return self._json({"code": 404}, 404)
+
+
+class TestKaggleApi(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base = f"http://127.0.0.1:{cls.server.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        _Handler.captured = []
+
+    def _api(self, token=TOKEN):
+        return KaggleApi(token=token, base_url=self.base, timeout=10)
+
+    def test_push_sends_camelcase_json_with_bearer(self):
+        api = self._api()
+        meta = jobs.build_metadata(
+            owner="kuya", slug="kislap-smoke", code_file="smoke.py", title="Kislap Smoke"
+        )
+        resp = api.push_kernel(meta, "print('hi')\n")
+        self.assertEqual(resp["message"], "kernel push ok")
+        cap = _Handler.captured[-1]
+        self.assertEqual(cap["auth"], f"Bearer {TOKEN}")
+        self.assertEqual(cap["ctype"], "application/json")
+        body = cap["body"]
+        self.assertEqual(body["slug"], "kuya/kislap-smoke")
+        self.assertEqual(body["newTitle"], "Kislap Smoke")
+        self.assertEqual(body["text"], "print('hi')\n")
+        self.assertEqual(body["kernelType"], "script")
+        self.assertTrue(body["isPrivate"])
+        self.assertTrue(body["enableInternet"])
+        self.assertFalse(body["enableGpu"])
+        self.assertEqual(body["datasetDataSources"], [])
+        for key in ("new_title", "kernel_type", "is_private", "enable_gpu", "enable_internet"):
+            self.assertNotIn(key, body)
+
+    def test_status_params(self):
+        api = self._api()
+        data = api.kernel_status("kuya", "kislap-smoke")
+        self.assertEqual(data["status"], "complete")
+        path = _Handler.captured[-1]["path"]
+        self.assertIn("userName=kuya", path)
+        self.assertIn("kernelSlug=kislap-smoke", path)
+
+    def test_download_output_sanitizes_and_writes_log(self):
+        api = self._api()
+        tmp = make_tmp()
+        try:
+            files = api.download_output("kuya", "kislap-smoke", tmp)
+            names = sorted(os.path.basename(p) for p in files)
+            self.assertEqual(
+                names, ["evil.txt", "kislap-smoke.log", "kislap_smoke_result.txt"]
+            )
+            with open(os.path.join(tmp, "kislap_smoke_result.txt"), "rb") as f:
+                self.assertEqual(f.read(), b"KISLAP_SMOKE_OK\n")
+            with open(os.path.join(tmp, "kislap-smoke.log"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "hello log line")
+            self.assertFalse(os.path.exists(os.path.join(os.path.dirname(tmp), "evil.txt")))
+        finally:
+            clean_tmp(tmp)
+
+    def test_wrong_token_raises(self):
+        api = self._api(token="KGAT_" + "0" * 32)
+        with self.assertRaises(KaggleApiError) as ctx:
+            api.kernel_status("kuya", "kislap-smoke")
+        self.assertIn("401", str(ctx.exception))
+
+    def test_unreachable_raises(self):
+        api = KaggleApi(token=TOKEN, base_url="http://127.0.0.1:1", timeout=2, max_retries=2, retry_base_delay=0.01)
+        with self.assertRaises(KaggleApiError):
+            api.kernel_status("kuya", "kislap-smoke")
+
+
+class _Flaky(KaggleApi):
+    """Fails the first N calls with a transient error, then succeeds."""
+
+    def __init__(self, failures, **kwargs):
+        super().__init__(**kwargs)
+        self.failures = failures
+        self.calls = 0
+
+    def _request_once(self, *args, **kwargs):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise KaggleApiError("unreachable: simulated ssl eof")
+        return {"ok": True}
+
+
+class TestRetries(unittest.TestCase):
+    def test_retries_transient_then_succeeds(self):
+        api = _Flaky(2, token=TOKEN, retry_base_delay=0.01)
+        self.assertEqual(api._request("GET", "/x"), {"ok": True})
+        self.assertEqual(api.calls, 3)
+
+    def test_exhausts_retries(self):
+        api = _Flaky(99, token=TOKEN, max_retries=3, retry_base_delay=0.01)
+        with self.assertRaises(KaggleApiError):
+            api._request("GET", "/x")
+        self.assertEqual(api.calls, 3)
+
+    def test_4xx_never_retries(self):
+        class _Four(KaggleApi):
+            calls = 0
+
+            def _request_once(self, *args, **kwargs):
+                type(self).calls += 1
+                raise KaggleApiError("HTTP 401 Unauthenticated")
+
+        api = _Four(token=TOKEN, retry_base_delay=0.01)
+        with self.assertRaises(KaggleApiError):
+            api._request("GET", "/x")
+        self.assertEqual(_Four.calls, 1)
+
+    def test_abrupt_disconnect_becomes_transient_error(self):
+        class _Abrupt(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.close()
+
+        server = socketserver.TCPServer(("127.0.0.1", 0), _Abrupt)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            api = KaggleApi(
+                token=TOKEN,
+                base_url=f"http://127.0.0.1:{server.server_address[1]}",
+                max_retries=2,
+                retry_base_delay=0.01,
+                timeout=3,
+            )
+            with self.assertRaises(KaggleApiError) as ctx:
+                api.kernel_status("u", "k")
+            self.assertIn("unreachable", str(ctx.exception))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

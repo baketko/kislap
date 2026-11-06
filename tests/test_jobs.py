@@ -1,0 +1,142 @@
+"""Tests for Kaggle job tooling: token auth, metadata, CLI driver (stubbed)."""
+import json
+import os
+import stat
+import subprocess
+import sys
+import unittest
+
+from kislap.train import jobs
+from kislap.testkit import clean_tmp, make_tmp
+
+VALID = "KGAT_" + "a1b2c3d4" * 4  # 32 hex chars
+
+
+class _Vault(dict):
+    def get(self, name, default=None):
+        return super().get(name, default)
+
+
+def _ok(cmd, **kwargs):
+    return subprocess.CompletedProcess(cmd, 0, stdout="done", stderr="")
+
+
+class TestAuth(unittest.TestCase):
+    def test_validate_token(self):
+        self.assertEqual(jobs.validate_token(VALID), VALID)
+        for bad in ("", "KGAT_short", "nvapi-abc", "KGAT_" + "z" * 32):
+            with self.assertRaises(jobs.KaggleJobError):
+                jobs.validate_token(bad)
+
+    def test_install_access_token(self):
+        tmp = make_tmp()
+        try:
+            path = os.path.join(tmp, ".kaggle", "access_token")
+            jobs.install_access_token("  " + VALID + "\n", path=path)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), VALID)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        finally:
+            clean_tmp(tmp)
+
+    def test_resolve_owner(self):
+        self.assertEqual(
+            jobs.resolve_owner(env={"KISLAP_KAGGLE_USER": " kuya "}), "kuya"
+        )
+        self.assertEqual(
+            jobs.resolve_owner(vault=_Vault(kaggle_username="kuya2"), env={}), "kuya2"
+        )
+        self.assertIsNone(jobs.resolve_owner(vault=_Vault(), env={}))
+
+
+class TestMetadata(unittest.TestCase):
+    def test_build_metadata(self):
+        meta = jobs.build_metadata(
+            owner="caasi", slug="kislap-smoke", code_file="smoke.py", title="Kislap Smoke"
+        )
+        self.assertEqual(meta["id"], "caasi/kislap-smoke")
+        self.assertEqual(meta["title"], "Kislap Smoke")
+        self.assertTrue(meta["enable_internet"])
+        self.assertFalse(meta["enable_gpu"])
+        self.assertTrue(meta["is_private"])
+        self.assertEqual(meta["kernel_type"], "script")
+
+    def test_build_metadata_validation(self):
+        with self.assertRaises(jobs.KaggleJobError):
+            jobs.build_metadata(owner="", slug="x", code_file="c.py", title="Hello")
+        with self.assertRaises(jobs.KaggleJobError):
+            jobs.build_metadata(owner="a", slug="x", code_file="", title="Hello")
+        with self.assertRaises(jobs.KaggleJobError):
+            jobs.build_metadata(owner="a", slug="x", code_file="c.py", title="no")
+
+    def test_write_job_folder(self):
+        tmp = make_tmp()
+        try:
+            meta = jobs.build_metadata(
+                owner="caasi", slug="kislap-smoke", code_file="smoke.py", title="Kislap Smoke"
+            )
+            jobs.write_job_folder(tmp, "print('hi')\n", meta)
+            with open(os.path.join(tmp, "kernel-metadata.json"), encoding="utf-8") as f:
+                loaded = json.load(f)
+            self.assertEqual(loaded["id"], "caasi/kislap-smoke")
+            with open(os.path.join(tmp, "smoke.py"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "print('hi')\n")
+        finally:
+            clean_tmp(tmp)
+
+
+class TestCliDriver(unittest.TestCase):
+    def test_run_cli_success_and_argv(self):
+        captured = {}
+
+        def runner(cmd, **kwargs):
+            captured["cmd"] = list(cmd)
+            captured["kwargs"] = kwargs
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+        out = jobs.run_cli(["kernels", "status", "a/b"], runner=runner, timeout=5)
+        self.assertEqual(out, "ok")
+        self.assertEqual(
+            captured["cmd"], [sys.executable, "-m", "kaggle", "kernels", "status", "a/b"]
+        )
+
+    def test_run_cli_failure(self):
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="boom\n")
+
+        with self.assertRaises(jobs.KaggleJobError) as ctx:
+            jobs.run_cli(["kernels", "status", "a/b"], runner=runner, timeout=5)
+        self.assertIn("boom", str(ctx.exception))
+
+    def test_run_cli_missing_cli(self):
+        def runner(cmd, **kwargs):
+            raise FileNotFoundError("no kaggle")
+
+        with self.assertRaises(jobs.KaggleJobError):
+            jobs.run_cli(["kernels", "status", "a/b"], runner=runner, timeout=5)
+
+    def test_run_cli_timeout(self):
+        def runner(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd, 5)
+
+        with self.assertRaises(jobs.KaggleJobError):
+            jobs.run_cli(["kernels", "push", "-p", "/x"], runner=runner, timeout=5)
+
+    def test_high_level_wrappers(self):
+        calls = []
+
+        def runner(cmd, **kwargs):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        jobs.push_kernel("/job", runner=runner)
+        jobs.kernel_status("u/k", runner=runner)
+        jobs.kernel_output("u/k", "/out", runner=runner)
+        self.assertTrue(any("push" in c for c in calls[0]))
+        self.assertTrue(any("status" in c for c in calls[1]))
+        self.assertTrue(any("output" in c for c in calls[2]))
+        self.assertIn("-p", calls[2])
+
+
+if __name__ == "__main__":
+    unittest.main()

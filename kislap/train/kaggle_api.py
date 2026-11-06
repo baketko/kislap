@@ -1,0 +1,199 @@
+"""Kaggle legacy REST client (stdlib only).
+
+Why not the official CLI: kaggle-cli v2 needs ``rpds-py`` (Rust) which cannot
+build on this device. The legacy REST API is alive and works with the same
+``KGAT_`` token, so we drive it directly. Verified facts (2026-11):
+
+- ``Authorization: Bearer <KGAT_...>`` authenticates on ``/api/v1/*`` and is
+  enforced (invalid token -> 401).
+- ``POST /api/v1/kernels/push`` takes a **JSON body** with camelCase fields
+  (KernelPushRequest), not multipart.
+- ``GET /api/v1/kernels/status?userName=&kernelSlug=`` -> ``{"status": ...}``
+- ``GET /api/v1/kernels/output?userName=&kernelSlug=`` ->
+  ``{"files": [{"fileName", "url", ...}], "log": "..."}``; output file URLs
+  download without auth, the log text comes inline.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
+
+DEFAULT_BASE_URL = "https://www.kaggle.com"
+
+
+class KaggleApiError(Exception):
+    pass
+
+
+@dataclass
+class KaggleApi:
+    token: str
+    base_url: str = DEFAULT_BASE_URL
+    timeout: float = 60.0
+    max_retries: int = 3
+    retry_base_delay: float = 1.0
+
+    # ---- plumbing --------------------------------------------------------
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[Dict[str, str]] = None,
+        json_body: Optional[dict] = None,
+        auth: bool = True,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Call ``_request_once`` with retries on transient failures only.
+
+        Transient = connection/SSL errors and HTTP 5xx/429. 4xx never retries.
+        """
+        last: Optional[KaggleApiError] = None
+        delay = self.retry_base_delay
+        attempts = max(1, self.max_retries)
+        for attempt in range(attempts):
+            try:
+                return self._request_once(
+                    method, path, params=params, json_body=json_body,
+                    auth=auth, timeout=timeout,
+                )
+            except KaggleApiError as e:
+                msg = str(e)
+                transient = (
+                    msg.startswith("unreachable:")
+                    or msg.startswith("HTTP 5")
+                    or msg.startswith("HTTP 429")
+                )
+                if not transient:
+                    raise
+                last = e
+                if attempt + 1 < attempts:
+                    time.sleep(delay)
+                    delay = min(delay * 2.0, 10.0)
+        raise last or KaggleApiError("request failed")
+
+    def _request_once(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[Dict[str, str]] = None,
+        json_body: Optional[dict] = None,
+        auth: bool = True,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        url = self.base_url.rstrip("/") + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        data = json.dumps(json_body).encode("utf-8") if json_body is not None else None
+        headers = {"Accept": "application/json", "User-Agent": "kislap/0.0.1"}
+        if auth:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+                body = resp.read()
+        except urllib.error.HTTPError as e:
+            detail = e.read(500).decode("utf-8", "replace")
+            raise KaggleApiError(f"HTTP {e.code} {detail}") from e
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            # Covers RemoteDisconnected, resets, SSL EOF, timeouts — all transient.
+            raise KaggleApiError(
+                f"unreachable: {type(e).__name__}: {e}"
+            ) from e
+        if not body:
+            return {}
+        try:
+            return json.loads(body)
+        except json.JSONDecodeError as e:
+            raise KaggleApiError(f"unreachable: bad json ({e})") from e
+
+    def _fetch_bytes(self, url: str, timeout: Optional[float] = None) -> bytes:
+        last: Optional[Exception] = None
+        attempts = max(1, self.max_retries)
+        for attempt in range(attempts):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "kislap/0.0.1"})
+                with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+                    return resp.read()
+            except urllib.error.HTTPError as e:
+                if 400 <= e.code < 500:
+                    raise KaggleApiError(f"download failed: {e}") from e
+                last = e
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+                last = e
+            if attempt + 1 < attempts:
+                time.sleep(min(1.0 * (attempt + 1), 5.0))
+        raise KaggleApiError(f"download failed: {last}")
+
+    # ---- kernels ---------------------------------------------------------
+
+    def push_kernel(self, metadata: Dict[str, Any], code: str) -> Dict[str, Any]:
+        """Create/update a kernel version from our metadata dict + code text."""
+        body = {
+            "id": None,
+            "slug": metadata["id"],
+            "newTitle": metadata["title"],
+            "text": code,
+            "language": metadata.get("language", "python"),
+            "kernelType": metadata.get("kernel_type", "script"),
+            "isPrivate": bool(metadata.get("is_private", True)),
+            "enableGpu": bool(metadata.get("enable_gpu", False)),
+            "enableTpu": False,
+            "enableInternet": bool(metadata.get("enable_internet", True)),
+            "datasetDataSources": list(metadata.get("dataset_sources", [])),
+            "competitionDataSources": list(metadata.get("competition_sources", [])),
+            "kernelDataSources": list(metadata.get("kernel_sources", [])),
+            "modelDataSources": list(metadata.get("model_sources", [])),
+            "categoryIds": [],
+        }
+        return self._request("POST", "/api/v1/kernels/push", json_body=body)
+
+    def kernel_status(self, owner: str, slug: str) -> Dict[str, Any]:
+        return self._request(
+            "GET",
+            "/api/v1/kernels/status",
+            params={"userName": owner, "kernelSlug": slug},
+        )
+
+    def kernel_output(self, owner: str, slug: str) -> Dict[str, Any]:
+        return self._request(
+            "GET",
+            "/api/v1/kernels/output",
+            params={"userName": owner, "kernelSlug": slug},
+        )
+
+    def download_output(self, owner: str, slug: str, dest_dir: str) -> List[str]:
+        """Download all output files + the kernel log into ``dest_dir``."""
+        response = self.kernel_output(owner, slug)
+        os.makedirs(dest_dir, exist_ok=True)
+        written: List[str] = []
+        for item in response.get("files") or []:
+            name = item.get("fileName") or "unnamed"
+            url = item.get("url")
+            if not url:
+                continue
+            safe = os.path.basename(name)  # never allow path traversal
+            if not safe:
+                continue
+            path = os.path.join(dest_dir, safe)
+            data = self._fetch_bytes(url)
+            with open(path, "wb") as f:
+                f.write(data)
+            written.append(path)
+        log = response.get("log")
+        if log:
+            log_path = os.path.join(dest_dir, f"{slug}.log")
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(log)
+            written.append(log_path)
+        return written
