@@ -126,10 +126,18 @@ def main() -> int:
         delay = min(delay * 1.5, 60.0)
 
     print("downloading output ...")
-    try:
-        files = api.download_output(owner, slug, str(art / "output"))
-    except KaggleApiError as e:
-        print("output download failed:", e)
+    files = None
+    last_err = None
+    for attempt in range(5):
+        try:
+            files = api.download_output(owner, slug, str(art / "output"))
+            break
+        except KaggleApiError as e:
+            last_err = e
+            print(f"output download failed ({attempt + 1}/5):", str(e)[:140], flush=True)
+            time.sleep(30)
+    if files is None:
+        print("giving up on download:", last_err)
         return 7
     for f in files:
         print("  wrote", f)
