@@ -2,7 +2,18 @@
 import importlib
 import unittest
 
-from kislap.train.pretrain import wsd_lr
+from kislap.train.pretrain import bits_per_byte, wsd_lr
+
+
+class TestBitsPerByte(unittest.TestCase):
+    def test_conversion(self):
+        # ln(2) nats/token over 1 byte/token == exactly 1.0 bit/byte
+        self.assertAlmostEqual(bits_per_byte(math.log(2), 1.0), 1.0)
+        self.assertAlmostEqual(bits_per_byte(2 * math.log(2), 4.0), 0.5)
+
+    def test_rejects_bad_bytes_per_token(self):
+        with self.assertRaises(ValueError):
+            bits_per_byte(1.0, 0.0)
 
 
 class TestWsdLr(unittest.TestCase):

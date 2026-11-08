@@ -54,6 +54,13 @@ def wsd_lr(
     return base_lr * (1.0 - t) + base_lr * final_frac * t
 
 
+def bits_per_byte(loss_nats: float, bytes_per_token: float) -> float:
+    """Vocabulary-invariant quality metric (nanochat-style val_bpb)."""
+    if bytes_per_token <= 0:
+        raise ValueError("bytes_per_token must be positive")
+    return loss_nats / math.log(2) / bytes_per_token
+
+
 # ---------------------------------------------------------------------------
 # Data
 # ---------------------------------------------------------------------------
@@ -133,7 +140,12 @@ def train(args) -> int:
     scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
 
     loader = ShardLoader(args.data_dir, args.seq_len, seed=args.seed)
-    val_loader = ShardLoader(args.data_dir, args.seq_len, seed=args.seed + 991) if args.val_batches else None
+    if args.val_batches:
+        val_loader = ShardLoader(
+            args.val_data_dir or args.data_dir, args.seq_len, seed=args.seed + 991
+        )
+    else:
+        val_loader = None
 
     start_step = 0
     tokens_seen = 0
@@ -221,7 +233,13 @@ def train(args) -> int:
                         _, vl = model(x, y)
                     losses.append(float(vl))
             model.train()
-            print(json.dumps({"event": "val", "step": step, "val_loss": round(sum(losses) / len(losses), 4)}), flush=True)
+            val_loss = sum(losses) / len(losses)
+            payload = {"event": "val", "step": step, "val_loss": round(val_loss, 4)}
+            if args.bytes_per_token:
+                payload["val_bpb"] = round(
+                    bits_per_byte(val_loss, args.bytes_per_token), 4
+                )
+            print(json.dumps(payload), flush=True)
         if step % args.save_every == 0 or step == args.steps:
             save(step)
             print(json.dumps({"event": "ckpt", "step": step}), flush=True)
@@ -233,6 +251,9 @@ def train(args) -> int:
 def main(argv: Optional[list] = None) -> int:
     parser = argparse.ArgumentParser(description="Kislap pretraining")
     parser.add_argument("--data-dir", required=True)
+    parser.add_argument("--val-data-dir", default=None, help="defaults to --data-dir")
+    parser.add_argument("--bytes-per-token", type=float, default=0.0,
+                        help="when set, val events include vocab-invariant val_bpb")
     parser.add_argument("--out-dir", default="/kaggle/working/run")
     parser.add_argument("--preset", default="pilot", choices=["pilot", "nano", "micro"])
     parser.add_argument("--config-json", default=None, help="path to JSON config (overrides preset)")

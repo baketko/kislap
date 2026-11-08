@@ -10,6 +10,7 @@ Endpoints (verified against huggingface_hub + live API):
 """
 from __future__ import annotations
 
+import base64
 import json
 import time
 import urllib.error
@@ -52,6 +53,10 @@ class HfHub:
     timeout: float = 120.0
     max_retries: int = 3
     retry_base_delay: float = 1.0
+    max_inline_bytes: int = 24 * 1024 * 1024
+
+    def __post_init__(self) -> None:
+        self._cached_username: Optional[str] = None
 
     def _request(
         self,
@@ -110,11 +115,30 @@ class HfHub:
     def whoami(self) -> Dict[str, Any]:
         return self._request("GET", "/api/whoami-v2")
 
+    def username(self) -> str:
+        if self._cached_username is None:
+            self._cached_username = str(self.whoami().get("name") or "")
+        return self._cached_username
+
     def create_repo(
         self, repo_id: str, repo_type: str = "model", private: bool = True
     ) -> Dict[str, Any]:
-        """Create a repo. 409 (already exists) is treated as success."""
-        payload = {"type": repo_type, "name": repo_id, "private": bool(private)}
+        """Create a repo. 409 (already exists) is treated as success.
+
+        The API takes the bare repo *name*; the owner comes from the token.
+        A foreign prefix is passed as ``organization``.
+        """
+        parts = [p for p in repo_id.split("/") if p]
+        if not parts:
+            raise HfHubError("empty repo_id")
+        name = parts[-1]
+        payload: Dict[str, Any] = {
+            "type": repo_type,
+            "name": name,
+            "private": bool(private),
+        }
+        if len(parts) > 1 and parts[0].lower() != self.username().lower():
+            payload["organization"] = parts[0]
         return self._request(
             "POST", "/api/repos/create", json_body=payload, allow_status=(409,)
         )
@@ -128,11 +152,35 @@ class HfHub:
         repo_type: str = "model",
         revision: str = "main",
         path_in_repo: Optional[str] = None,
+        commit_summary: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """Commit one file via the commit API (base64-inline).
+
+        Notes (2026 API): the old ``/upload/`` route is gone; ``/commit/``
+        requires the canonical owner case for POSTs. Files above
+        ``max_inline_bytes`` need the LFS preupload flow (not implemented yet).
+        """
+        if len(content) > self.max_inline_bytes:
+            raise HfHubError(
+                f"file too large for inline commit ({len(content)} bytes); "
+                "LFS flow not implemented yet"
+            )
+        parts = [p for p in repo_id.split("/") if p]
+        if len(parts) == 2 and parts[0].lower() == self.username().lower():
+            repo_id = f"{self.username()}/{parts[1]}"  # canonical owner case
         plural = "datasets" if repo_type == "dataset" else "models"
-        path = f"/api/{plural}/{repo_id}/upload/{revision}"
-        fields: Dict[str, str] = {}
-        if path_in_repo:
-            fields["path"] = path_in_repo
-        body, ctype = multipart_body(fields, [("file", filename, content)])
-        return self._request("POST", path, data=body, content_type=ctype)
+        path = path_in_repo or filename
+        payload: Dict[str, Any] = {
+            "summary": commit_summary or f"kislap: add {path}",
+            "operations": [
+                {
+                    "operation": "add",
+                    "path": path,
+                    "content": base64.b64encode(content).decode("ascii"),
+                    "encoding": "base64",
+                }
+            ],
+        }
+        return self._request(
+            "POST", f"/api/{plural}/{repo_id}/commit/{revision}", json_body=payload
+        )

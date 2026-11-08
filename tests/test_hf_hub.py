@@ -1,4 +1,5 @@
 """Tests for the HF Hub helper (stubbed HTTP server)."""
+import base64
 import json
 import threading
 import unittest
@@ -30,7 +31,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._auth_ok():
             return self._json({"error": "unauthorized"}, 401)
         if self.path == "/api/whoami-v2":
-            return self._json({"name": "caasiyatnilab"})
+            return self._json({"name": "Caasiyatnilab"})
         return self._json({"error": "not found"}, 404)
 
     def do_POST(self):
@@ -43,11 +44,11 @@ class _Handler(BaseHTTPRequestHandler):
         )
         if self.path == "/api/repos/create":
             payload = json.loads(body)
-            if payload.get("name") == "existing/repo":
+            if payload.get("name") == "taken":
                 return self._json({"error": "already exists"}, 409)
             return self._json({"url": "https://huggingface.co/" + payload["name"]})
-        if "/upload/" in self.path:
-            return self._json({"commit": {"id": "abc"}})
+        if "/commit/" in self.path:
+            return self._json({"success": True})
         return self._json({"error": "not found"}, 404)
 
 
@@ -81,30 +82,51 @@ class TestHfHub(unittest.TestCase):
         self.hub = HfHub(token=TOKEN, endpoint=self.base, timeout=10)
 
     def test_whoami(self):
-        self.assertEqual(self.hub.whoami()["name"], "caasiyatnilab")
+        self.assertEqual(self.hub.whoami()["name"], "Caasiyatnilab")
 
-    def test_create_repo_payload(self):
-        self.hub.create_repo("kislap/thing", repo_type="model", private=True)
+    def test_create_repo_payload_strips_own_prefix(self):
+        self.hub.create_repo("caasiyatnilab/thing", repo_type="model", private=True)
         body = json.loads(_Handler.captured[-1]["body"])
-        self.assertEqual(body, {"type": "model", "name": "kislap/thing", "private": True})
+        self.assertEqual(body, {"type": "model", "name": "thing", "private": True})
+
+    def test_create_repo_foreign_prefix_becomes_organization(self):
+        self.hub.create_repo("someorg/thing", repo_type="dataset", private=False)
+        body = json.loads(_Handler.captured[-1]["body"])
+        self.assertEqual(
+            body,
+            {"type": "dataset", "name": "thing", "private": False, "organization": "someorg"},
+        )
 
     def test_create_repo_existing_is_ok(self):
-        out = self.hub.create_repo("existing/repo")
+        out = self.hub.create_repo("caasiyatnilab/taken")
         self.assertEqual(out.get("status"), 409)
 
-    def test_upload_file(self):
+    def test_upload_file_commits_base64_to_canonical_path(self):
         out = self.hub.upload_file(
-            "kislap/thing", "tokenizer.json", b'{"v":1}', path_in_repo="tok/tokenizer.json"
+            "caasiyatnilab/thing",
+            "tokenizer.json",
+            b'{"v":1}',
+            path_in_repo="tok/tokenizer.json",
         )
-        self.assertIn("commit", out)
+        self.assertTrue(out.get("success"))
         entry = _Handler.captured[-1]
-        self.assertIn("/api/models/kislap/thing/upload/main", entry["path"])
-        self.assertIn(b'{"v":1}', entry["body"])
-        self.assertIn(b"tok/tokenizer.json", entry["body"])
+        self.assertIn("/api/models/Caasiyatnilab/thing/commit/main", entry["path"])
+        payload = json.loads(entry["body"])
+        op = payload["operations"][0]
+        self.assertEqual(op["operation"], "add")
+        self.assertEqual(op["path"], "tok/tokenizer.json")
+        self.assertEqual(op["encoding"], "base64")
+        self.assertEqual(base64.b64decode(op["content"]), b'{"v":1}')
+        self.assertIn("summary", payload)
 
     def test_upload_dataset_repo_type(self):
         self.hub.upload_file("kislap/data", "x.bin", b"abc", repo_type="dataset")
-        self.assertIn("/api/datasets/kislap/data/upload/main", _Handler.captured[-1]["path"])
+        self.assertIn("/api/datasets/kislap/data/commit/main", _Handler.captured[-1]["path"])
+
+    def test_upload_too_large_rejected(self):
+        small = HfHub(token=TOKEN, endpoint=self.base, max_inline_bytes=2)
+        with self.assertRaises(HfHubError):
+            small.upload_file("caasiyatnilab/thing", "big.bin", b"abc")
 
     def test_401_raises(self):
         bad = HfHub(token="wrong", endpoint=self.base, timeout=10, max_retries=1)
