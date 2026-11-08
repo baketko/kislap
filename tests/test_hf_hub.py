@@ -101,7 +101,7 @@ class TestHfHub(unittest.TestCase):
         out = self.hub.create_repo("caasiyatnilab/taken")
         self.assertEqual(out.get("status"), 409)
 
-    def test_upload_file_commits_base64_to_canonical_path(self):
+    def test_upload_file_commits_ndjson_base64_to_canonical_path(self):
         out = self.hub.upload_file(
             "caasiyatnilab/thing",
             "tokenizer.json",
@@ -111,13 +111,15 @@ class TestHfHub(unittest.TestCase):
         self.assertTrue(out.get("success"))
         entry = _Handler.captured[-1]
         self.assertIn("/api/models/Caasiyatnilab/thing/commit/main", entry["path"])
-        payload = json.loads(entry["body"])
-        op = payload["operations"][0]
-        self.assertEqual(op["operation"], "add")
-        self.assertEqual(op["path"], "tok/tokenizer.json")
-        self.assertEqual(op["encoding"], "base64")
-        self.assertEqual(base64.b64decode(op["content"]), b'{"v":1}')
-        self.assertIn("summary", payload)
+        self.assertEqual(entry["ctype"], "application/x-ndjson")
+        lines = [json.loads(l) for l in entry["body"].decode("utf-8").splitlines() if l.strip()]
+        self.assertEqual(lines[0]["key"], "header")
+        self.assertIn("summary", lines[0]["value"])
+        self.assertEqual(lines[1]["key"], "file")
+        value = lines[1]["value"]
+        self.assertEqual(value["path"], "tok/tokenizer.json")
+        self.assertEqual(value["encoding"], "base64")
+        self.assertEqual(base64.b64decode(value["content"]), b'{"v":1}')
 
     def test_upload_dataset_repo_type(self):
         self.hub.upload_file("kislap/data", "x.bin", b"abc", repo_type="dataset")

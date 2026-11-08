@@ -170,17 +170,33 @@ class HfHub:
             repo_id = f"{self.username()}/{parts[1]}"  # canonical owner case
         plural = "datasets" if repo_type == "dataset" else "models"
         path = path_in_repo or filename
-        payload: Dict[str, Any] = {
-            "summary": commit_summary or f"kislap: add {path}",
-            "operations": [
+        # The commit API speaks NDJSON: a header line, then one line per file.
+        # (A plain JSON {"operations": [...]} body is silently ignored -> empty commit!)
+        lines = [
+            json.dumps(
                 {
-                    "operation": "add",
-                    "path": path,
-                    "content": base64.b64encode(content).decode("ascii"),
-                    "encoding": "base64",
+                    "key": "header",
+                    "value": {
+                        "summary": commit_summary or f"kislap: add {path}",
+                        "description": "",
+                    },
                 }
-            ],
-        }
+            ),
+            json.dumps(
+                {
+                    "key": "file",
+                    "value": {
+                        "content": base64.b64encode(content).decode("ascii"),
+                        "path": path,
+                        "encoding": "base64",
+                    },
+                }
+            ),
+        ]
+        body = ("\n".join(lines) + "\n").encode("utf-8")
         return self._request(
-            "POST", f"/api/{plural}/{repo_id}/commit/{revision}", json_body=payload
+            "POST",
+            f"/api/{plural}/{repo_id}/commit/{revision}",
+            data=body,
+            content_type="application/x-ndjson",
         )

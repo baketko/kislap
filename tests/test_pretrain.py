@@ -1,5 +1,6 @@
 """Tests for the pretraining module's pure parts (LR schedule)."""
 import importlib
+import math
 import unittest
 
 from kislap.train.pretrain import bits_per_byte, wsd_lr
