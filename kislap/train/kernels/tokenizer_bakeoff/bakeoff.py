@@ -56,12 +56,42 @@ SOURCES = [
     ("code", "codeparrot/codeparrot-clean", None, 40),
 ]
 
+# GPT-2's split pattern, and the same pattern with numbers chunked 1-2 digits
+# at a time. nanochat tested several digit patterns and found `{1,2}` best at a
+# 32k vocabulary ("avoids wasting tokens on numbers"); our mix is 30% code+math,
+# so it is measured rather than assumed.
+GPT2_RE = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
+DIGITS_RE = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}{1,2}| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
+
 VARIANTS = [
-    ("bpe32k", 32000, True),
-    ("bpe48k", 48000, True),
-    ("bpe64k", 64000, True),
-    ("bpe48k_nopretok", 48000, False),
+    ("bpe32k", 32000, "regex"),
+    ("bpe48k", 48000, "regex"),
+    ("bpe64k", 64000, "regex"),
+    ("bpe48k_nopretok", 48000, "none"),
+    ("bpe48k_digits", 48000, "digits"),
 ]
+
+_only = os.environ.get("KISLAP_TOKENIZER_VARIANTS", "")
+if _only:
+    _wanted = {n.strip() for n in _only.split(",") if n.strip()}
+    VARIANTS = [v for v in VARIANTS if v[0] in _wanted]
+    if not VARIANTS:
+        raise SystemExit(f"no known variant in {_only!r}")
+
+
+def make_pretokenizer(mode: str):
+    if mode == "regex":
+        return pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=True)
+    if mode == "digits":
+        return pre_tokenizers.Sequence(
+            [
+                pre_tokenizers.Split(pattern=DIGITS_RE, behavior="isolated"),
+                pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+            ]
+        )
+    if mode == "none":
+        return None
+    raise ValueError(f"unknown pretokenizer mode: {mode}")
 
 TAGLISH_PROBE = (
     "Uy kumusta na? Actually, I was thinking na mag-build tayo ng sarili nating "
@@ -126,14 +156,10 @@ def main() -> int:
     print(f"training corpus: {len(train_all)} docs, ~{total_mb:.1f} MB")
 
     results = {}
-    for name, vocab, use_pretok in VARIANTS:
+    for name, vocab, pretok_mode in VARIANTS:
         t0 = time.time()
         tok = Tokenizer(models.BPE())
-        tok.pre_tokenizer = (
-            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=True)
-            if use_pretok
-            else None
-        )
+        tok.pre_tokenizer = make_pretokenizer(pretok_mode)
         tok.decoder = decoders.ByteLevel()
         trainer = trainers.BpeTrainer(
             vocab_size=vocab,
@@ -169,7 +195,7 @@ def main() -> int:
     report = {
         "corpus_mb": round(total_mb, 1),
         "sources": SOURCES,
-        "variants": {n: {"vocab": v, "pretok": p} for n, v, p in VARIANTS},
+        "variants": {n: {"vocab": v, "pretok": m} for n, v, m in VARIANTS},
         "results": results,
     }
     with open("/kaggle/working/report.json", "w", encoding="utf-8") as f:

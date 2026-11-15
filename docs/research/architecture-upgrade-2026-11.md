@@ -78,6 +78,39 @@ Decision rule: adopt 48k unless 32k wins by more than 0.5% on the fair re-run.
 32k would save 16.4M embedding params (6.0% of the model) and a third of the
 LM-head compute, so it needs to be *clearly* worse to lose.
 
+### The vocabulary budget argument (favours 32k)
+
+nanochat uses exactly 32768 = 2^15 tokens and says why: 32k avoids "spending
+too much of a small model's parameter budget on embeddings while retaining
+compression". It is not a rounding choice. Two supporting details:
+
+- Since `nanochat` unties its embeddings, a 32k vocabulary costs it ~50M
+  parameters at width 768 — and its scaling law deliberately counts
+  **transformer matrices + `lm_head`, excluding the token embedding table**,
+  i.e. the embedding is treated as a tax, not as capability.
+- Our tied 48k table is 49.2M parameters = **17.9%** of Nano. At 32k it would
+  be 32.8M = 13.4%. The 16.4M difference is 1.45 Nano layers (11.27M each) or
+  5.8 pilot layers — real depth, not a rounding error.
+
+So 48k has to win on merit, not by default.
+
+### Number handling (a 5th candidate)
+
+nanochat's tokenizer chunks digit runs **1–2 digits at a time**; it reports
+having tested several patterns and found `{1,2}` best, explicitly to avoid
+wasting tokens on numbers at a small vocabulary. Our mix is 25% code + 5% math,
+and our current pretokenizer uses GPT-2's `\p{N}+` (whole digit runs), so
+numbers are encoded as whatever merges the corpus produced — usually several
+tokens per long literal.
+
+`kislap/train/kernels/tokenizer_bakeoff/bakeoff.py` now trains a
+`bpe48k_digits` variant with the same GPT-2 pattern except ` ?\p{N}{1,2}`,
+plus a `KISLAP_TOKENIZER_VARIANTS` selector so a targeted re-run is cheap.
+This is **unverified**: the regex pipeline has not been executed (no
+`tokenizers` on the phone), so the first Kaggle run of that variant is also a
+test of the pretokenizer construction. Run it only after the 32k/48k decision,
+since the two compete for the same slot.
+
 ---
 
 ## 3. The ablation ladder
@@ -156,6 +189,9 @@ Filipino grammar/cloze set. Every score gets a seed and a kernel id.
 ---
 
 ## 5. Open questions
+
+- Does digit-aware pretokenization (`\p{N}{1,2}`) buy anything on code/math at
+  48k, or only at 32k where nanochat measured it?
 
 - Does the 48k advantage survive the per-vocab re-run? (running)
 - Does `head_dim` 128 help at 275M, or is 64 enough when QK-norm is present?

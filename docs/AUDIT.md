@@ -104,3 +104,12 @@ selftest (T4, torch 2.11.0+cu130): 19/19 passed
    worst model.
 7. **No CI** — the repo has no remote yet; `scripts/check.sh` is the gate to wire in
    when one exists.
+8. **Digit-aware pretokenizer is unexecuted** — `bpe48k_digits` uses
+   `Split(pattern=DIGITS_RE, behavior="isolated")` + `ByteLevel(use_regex=False)`.
+   `tokenizers` is unavailable on the phone, so the first Kaggle run of that
+   variant is also its construction test. See
+   `docs/research/architecture-upgrade-2026-11.md` §2.
+9. **Pilot scale vs Nano scale** — shape ablations (`deep`/`wide`/`hd128`) run at
+   53M for budget reasons; the depth:width ratio at pilot scale is not the Nano
+   ratio, so those results are directional only and a survivor needs a Nano
+   confirmation run.
