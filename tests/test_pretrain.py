@@ -54,6 +54,32 @@ class TestConfigFromArgs(unittest.TestCase):
         self.assertEqual(cfg.local_window, 512)
 
 
+class TestConfigMismatches(unittest.TestCase):
+    def test_identical_configs_match(self):
+        from kislap.train.pretrain import config_mismatches
+
+        cfg = {"dim": 512, "n_layers": 10}
+        self.assertEqual(config_mismatches(cfg, dict(cfg)), [])
+
+    def test_differing_field_is_reported(self):
+        from kislap.train.pretrain import config_mismatches
+
+        saved = {"dim": 512, "n_layers": 10, "local_window": 2048}
+        current = {"dim": 512, "n_layers": 10, "local_window": 512}
+        self.assertEqual(config_mismatches(saved, current), ["local_window"])
+
+    def test_missing_field_is_reported(self):
+        from kislap.train.pretrain import config_mismatches
+
+        self.assertEqual(config_mismatches({}, {"dim": 512}), ["dim"])
+        self.assertEqual(config_mismatches({"dim": 512}, {}), ["dim"])
+
+    def test_empty_config_matches_empty(self):
+        from kislap.train.pretrain import config_mismatches
+
+        self.assertEqual(config_mismatches({}, {}), [])
+
+
 class TestBitsPerByte(unittest.TestCase):
     def test_conversion(self):
         # ln(2) nats/token over 1 byte/token == exactly 1.0 bit/byte

@@ -54,6 +54,17 @@ def wsd_lr(
     return base_lr * (1.0 - t) + base_lr * final_frac * t
 
 
+def config_mismatches(saved: dict, current: dict) -> list:
+    """Config fields that differ between a checkpoint and the current run.
+
+    Resuming an ablation from another variant's weights is a silent way to
+    waste GPU hours and to publish a meaningless comparison, so the loop
+    refuses to resume unless the configs match exactly.
+    """
+    keys = set(saved) | set(current)
+    return sorted(k for k in keys if saved.get(k) != current.get(k))
+
+
 def bits_per_byte(loss_nats: float, bytes_per_token: float) -> float:
     """Vocabulary-invariant quality metric (nanochat-style val_bpb)."""
     if bytes_per_token <= 0:
@@ -176,13 +187,18 @@ def train(args) -> int:
     ckpt_path = out_dir / "latest.pt"
     if args.resume and ckpt_path.exists():
         state = torch.load(ckpt_path, map_location=device, weights_only=False)
-        model.load_state_dict(state["model"])
-        muon.load_state_dict(state["muon"])
-        adamw.load_state_dict(state["adamw"])
-        scaler.load_state_dict(state["scaler"])
-        start_step = int(state["step"])
-        tokens_seen = int(state.get("tokens", 0))
-        print(json.dumps({"event": "resumed", "step": start_step}), flush=True)
+        diff = config_mismatches(state.get("config") or {}, asdict(cfg))
+        if diff:
+            print(json.dumps({"event": "resume_skipped", "reason": "config mismatch",
+                              "fields": diff}), flush=True)
+        else:
+            model.load_state_dict(state["model"])
+            muon.load_state_dict(state["muon"])
+            adamw.load_state_dict(state["adamw"])
+            scaler.load_state_dict(state["scaler"])
+            start_step = int(state["step"])
+            tokens_seen = int(state.get("tokens", 0))
+            print(json.dumps({"event": "resumed", "step": start_step}), flush=True)
 
     def save(step: int) -> None:
         state = {

@@ -7,7 +7,7 @@ Two families, because free T4 time is the binding constraint:
   275M blueprint, each within 1% of its parameter count so a val_bpb delta is
   attributable to shape rather than capacity. These are expensive; run them
   once the pilot proxy has picked the survivors.
-* ``pilot_*`` — cheap proxies at 53M (~1.3 h per variant on a T4). Used to
+* ``pilot_*`` — cheap proxies at 53M (~1.7 h per 1000 steps on a T4). Used to
   *rank* tokenizer/attention/softcap choices; shape results here are
   directional only, because the depth:width ratio is not the Nano ratio.
 

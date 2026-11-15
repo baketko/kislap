@@ -132,7 +132,8 @@ Nano (the shipping decision):
 | `nano_v2` | 274,640,384 | +0.00% | embed scale √dim + softcap 30 |
 | `nano_untied` | 323,792,384 | +17.9% | untied head (not param-parity) |
 
-Pilot proxies (53M, ~1.3 h per variant on a T4): `pilot_base`, `pilot_deep`,
+Pilot proxies (53M, ~1.7 h per 1000-step variant on a T4 — measured: 5,906 s
+for 1000 × 65,536 tokens at 11,263 tok/s): `pilot_base`, `pilot_deep`,
 `pilot_wide`, `pilot_hd128`, `pilot_win512`, `pilot_all_rope`, `pilot_v2`.
 Shape results at pilot scale are **directional only** — the depth:width ratio
 is not the Nano ratio.
@@ -151,9 +152,9 @@ costs <5% throughput; on a tie, keep the simpler or faster option. Shape
 changes need the pilot result *and* a Nano confirmation run before they touch
 the default.
 
-Budget: 7 pilot variants ≈ 9 GPU-hours. Kaggle gives ~30 h/week, so the ladder
-fits in one week alongside the tokenizer re-run. The Nano shape runs are only
-paid for survivors.
+Budget: 7 pilot variants ≈ 12 GPU-hours (1.7 h each at the measured 11.3k
+tok/s). Kaggle gives ~30 h/week, so the ladder fits in one week alongside the
+tokenizer re-run. The Nano shape runs are only paid for survivors.
 
 ---
 
