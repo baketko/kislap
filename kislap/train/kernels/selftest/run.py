@@ -1,0 +1,407 @@
+# Kislap self-test (Kaggle GPU kernel).
+#
+# The phone has no torch/numpy, so every PyTorch claim in kislap/train/ is
+# unverified locally. This kernel verifies them on real hardware:
+#
+#   A. model builds, param count matches the blueprint, fwd/bwd works
+#   B. chunked cross-entropy == naive F.cross_entropy (incl. ignore_index)
+#   C. RoPE and attention masks match kislap/model/reference.py exactly
+#   D. SDPA is_causal == manual causal attention; bool-mask semantics correct
+#   E. gradient checkpointing is numerically equivalent to the plain path
+#   F. fp16 autocast + GradScaler + Muon actually reduce the loss
+#   G. uint16 shards load and shift correctly (ShardLoader)
+#   H. tokenizer roundtrip, specials are single tokens, ids fit uint16
+#
+# Exits non-zero if any check fails, and writes selftest.json/md.
+import json
+import math
+import os
+import random
+import traceback
+import urllib.request
+from array import array
+
+import torch
+
+from kislap.config import KislapConfig
+from kislap.model import reference
+from kislap.train import pretrain
+from kislap.train.model_torch import (
+    KislapTorch,
+    apply_rope,
+    build_attention_mask,
+    chunked_lm_loss,
+)
+
+WORK = "/kaggle/working"
+RESULTS = []
+
+
+def check(name, fn):
+    try:
+        detail = fn()
+        RESULTS.append({"check": name, "ok": True, "detail": detail})
+        print(json.dumps({"check": name, "ok": True, "detail": detail}), flush=True)
+    except Exception as e:  # noqa: BLE001
+        RESULTS.append(
+            {
+                "check": name,
+                "ok": False,
+                "error": f"{type(e).__name__}: {e}",
+                "trace": traceback.format_exc()[-1200:],
+            }
+        )
+        print(json.dumps({"check": name, "ok": False, "error": f"{type(e).__name__}: {e}"}), flush=True)
+
+
+# ---------------------------------------------------------------------------
+# A. model
+# ---------------------------------------------------------------------------
+
+
+def _micro():
+    return KislapConfig.micro()
+
+
+def t_param_count():
+    cfg = KislapConfig.pilot()
+    model = KislapTorch(cfg)
+    got = model.num_params()
+    want = cfg.param_count()
+    assert got == want, f"torch params {got} != blueprint {want}"
+    return {"params": got}
+
+
+def t_forward_backward():
+    torch.manual_seed(0)
+    cfg = _micro()
+    model = KislapTorch(cfg)
+    idx = torch.randint(0, cfg.vocab_size, (2, cfg.max_seq_len))
+    logits, loss = model(idx)
+    assert logits.shape == (2, cfg.max_seq_len, cfg.vocab_size), logits.shape
+    assert loss is None
+    _, loss = model(idx[:, :-1], idx[:, 1:])
+    assert loss is not None and torch.isfinite(loss), loss
+    loss.backward()
+    missing = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
+    assert not missing, f"no grad for {missing[:5]}"
+    return {"loss": round(float(loss), 4), "grads": "all"}
+
+
+# ---------------------------------------------------------------------------
+# B. chunked loss
+# ---------------------------------------------------------------------------
+
+
+def t_chunked_loss_matches_naive():
+    torch.manual_seed(1)
+    V, T, D = 97, 64, 32
+    hidden = torch.randn(2, T, D, requires_grad=True)
+    weight = torch.randn(V, D, requires_grad=True)
+    targets = torch.randint(0, V, (2, T))
+    naive_logits = torch.nn.functional.linear(hidden, weight)
+    naive = torch.nn.functional.cross_entropy(naive_logits.view(-1, V), targets.view(-1))
+    fast = chunked_lm_loss(hidden, weight, targets, logit_budget=128)
+    rel = abs(float(fast) - float(naive)) / max(1e-9, abs(float(naive)))
+    assert rel < 1e-5, f"chunked {float(fast)} vs naive {float(naive)} rel={rel}"
+    fast.backward()
+    assert hidden.grad is not None and torch.isfinite(hidden.grad).all()
+    return {"naive": round(float(naive), 6), "chunked": round(float(fast), 6), "rel": rel}
+
+
+def t_chunked_loss_ignore_index():
+    torch.manual_seed(2)
+    V, T, D = 61, 40, 16
+    hidden = torch.randn(1, T, D)
+    weight = torch.randn(V, D)
+    targets = torch.randint(0, V, (1, T))
+    targets[0, ::3] = -1  # masked positions
+    naive_logits = torch.nn.functional.linear(hidden, weight)
+    naive = torch.nn.functional.cross_entropy(
+        naive_logits.view(-1, V), targets.view(-1), ignore_index=-1
+    )
+    fast = chunked_lm_loss(hidden, weight, targets, logit_budget=64)
+    rel = abs(float(fast) - float(naive)) / max(1e-9, abs(float(naive)))
+    assert rel < 1e-5, f"{float(fast)} vs {float(naive)}"
+    return {"naive": round(float(naive), 6), "chunked": round(float(fast), 6)}
+
+
+# ---------------------------------------------------------------------------
+# C. parity with the stdlib reference
+# ---------------------------------------------------------------------------
+
+
+def t_rope_matches_reference():
+    head_dim, theta, seq = 8, 10000.0, 5
+    cos, sin = reference.rope_tables(seq, head_dim, theta)
+    v = [random.uniform(-1, 1) for _ in range(head_dim)]
+    want = reference.apply_rope(v, cos[3], sin[3])
+    x = torch.tensor(v, dtype=torch.float64).view(1, 1, 1, head_dim)
+    table = torch.arange(seq, dtype=torch.float64)
+    idx = torch.arange(head_dim // 2, dtype=torch.float64)
+    angles = table[:, None] / (theta ** (2.0 * idx / head_dim))[None, :]
+    got = apply_rope(
+        x.expand(1, seq, 1, head_dim).contiguous(), angles.cos(), angles.sin()
+    )[0, 3, 0].tolist()
+    err = max(abs(a - b) for a, b in zip(got, want))
+    assert err < 1e-9, f"rope mismatch {err}"
+    return {"max_abs_err": err}
+
+
+def t_mask_matches_reference():
+    cfg = _micro()
+    for kind in ("local", "global"):
+        mask = build_attention_mask(cfg.max_seq_len, kind, cfg.local_window, "cpu")
+        assert mask.dtype == torch.bool and mask.shape == (cfg.max_seq_len,) * 2
+        for q in range(cfg.max_seq_len):
+            for k in range(cfg.max_seq_len):
+                want = reference.attention_allowed(q, k, kind, cfg.local_window)
+                assert bool(mask[q, k]) == want, f"{kind} ({q},{k}) {bool(mask[q,k])} != {want}"
+        # causal sanity
+        assert bool(mask[0, 0]) and not bool(mask[0, 1])
+    return {"kinds": ["local", "global"], "seq": cfg.max_seq_len}
+
+
+# ---------------------------------------------------------------------------
+# D. SDPA semantics
+# ---------------------------------------------------------------------------
+
+
+def _manual_attention(q, k, v):
+    d = q.size(-1)
+    scores = q @ k.transpose(-2, -1) / math.sqrt(d)
+    T = q.size(-2)
+    causal = torch.triu(torch.ones(T, T, dtype=torch.bool), diagonal=1)
+    scores = scores.masked_fill(causal, float("-inf"))
+    return torch.softmax(scores, dim=-1) @ v
+
+
+def t_sdpa_is_causal():
+    torch.manual_seed(3)
+    B, H, T, D = 1, 2, 6, 8
+    q, k, v = (torch.randn(B, H, T, D, dtype=torch.float64) for _ in range(3))
+    got = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+    want = _manual_attention(q, k, v)
+    err = float((got - want).abs().max())
+    assert err < 1e-10, f"is_causal mismatch {err}"
+    return {"max_abs_err": err}
+
+
+def t_sdpa_bool_mask_semantics():
+    """True = participates. A mask of all-True must equal unmasked attention."""
+    torch.manual_seed(4)
+    B, H, T, D = 1, 2, 5, 8
+    q, k, v = (torch.randn(B, H, T, D, dtype=torch.float64) for _ in range(3))
+    all_true = torch.ones(T, T, dtype=torch.bool)
+    masked = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=all_true)
+    plain = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+    err = float((masked - plain).abs().max())
+    assert err < 1e-12, f"all-True mask != unmasked ({err})"
+    # and a strictly-causal bool mask must match is_causal
+    causal = ~torch.triu(torch.ones(T, T, dtype=torch.bool), diagonal=1)
+    a = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=causal)
+    b = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+    err2 = float((a - b).abs().max())
+    assert err2 < 1e-12, f"bool causal mask != is_causal ({err2})"
+    return {"all_true_err": err, "causal_equiv_err": err2}
+
+
+# ---------------------------------------------------------------------------
+# E. checkpointing equivalence
+# ---------------------------------------------------------------------------
+
+
+def t_checkpointing_equivalence():
+    torch.manual_seed(5)
+    cfg = _micro()
+    idx = torch.randint(0, cfg.vocab_size, (2, cfg.max_seq_len))
+
+    def run(use_ckpt):
+        torch.manual_seed(5)
+        m = KislapTorch(cfg, grad_checkpointing=use_ckpt)
+        m.train()
+        _, loss = m(idx[:, :-1], idx[:, 1:])
+        loss.backward()
+        grads = {n: p.grad.detach().clone() for n, p in m.named_parameters() if p.grad is not None}
+        return float(loss), grads
+
+    l1, g1 = run(False)
+    l2, g2 = run(True)
+    assert abs(l1 - l2) < 1e-4, f"loss {l1} vs {l2}"
+    assert set(g1) == set(g2), "different grad sets"
+    worst = max((float((g1[n] - g2[n]).abs().max()) for n in g1), default=0.0)
+    assert worst < 1e-4, f"grad divergence {worst}"
+    return {"loss_plain": round(l1, 6), "loss_ckpt": round(l2, 6), "max_grad_diff": worst}
+
+
+# ---------------------------------------------------------------------------
+# F. optimizer path
+# ---------------------------------------------------------------------------
+
+
+def t_training_reduces_loss():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.manual_seed(7)
+    cfg = _micro()
+    model = KislapTorch(cfg, grad_checkpointing=False).to(device)
+    muon, adamw = model.configure_optimizers(
+        lr_matrix=0.02, lr_other=0.002, weight_decay=0.0
+    )
+    use_fp16 = device == "cuda"
+    amp_dtype = torch.float16 if use_fp16 else torch.float32
+    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
+
+    gen = torch.Generator().manual_seed(11)
+    data = torch.randint(0, cfg.vocab_size, (4, cfg.max_seq_len), generator=gen)
+
+    def step_batch(b):
+        x, y = b[:, :-1].to(device), b[:, 1:].to(device)
+        with torch.autocast(device_type=device, dtype=amp_dtype, enabled=use_fp16):
+            _, loss = model(x, y)
+        return loss
+
+    model.train()
+    first = None
+    last = None
+    for i in range(8):
+        b = data[i % 4 : i % 4 + 1]
+        muon.zero_grad(set_to_none=True)
+        adamw.zero_grad(set_to_none=True)
+        loss = step_batch(b)
+        scaler.scale(loss).backward()
+        scaler.unscale_(muon)
+        scaler.unscale_(adamw)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        scaler.step(muon)
+        scaler.step(adamw)
+        scaler.update()
+        v = float(loss.detach())
+        if first is None:
+            first = v
+        last = v
+        assert math.isfinite(v), f"non-finite loss at step {i}"
+    assert last < first, f"loss did not decrease ({first} -> {last})"
+    return {"first": round(first, 4), "last": round(last, 4), "device": device, "fp16": use_fp16}
+
+
+def t_muon_step_descends():
+    torch.manual_seed(8)
+    from kislap.train.model_torch import Muon
+
+    target = torch.randn(16, 16)
+    w = torch.nn.Parameter(torch.zeros(16, 16))
+    opt = Muon([w], lr=0.05, momentum=0.9)
+    losses = []
+    for _ in range(10):
+        opt.zero_grad(set_to_none=True)
+        loss = ((w - target) ** 2).mean()
+        loss.backward()
+        opt.step()
+        losses.append(float(loss))
+    assert losses[-1] < losses[0], f"muon did not descend: {losses[0]} -> {losses[-1]}"
+    return {"first": round(losses[0], 5), "last": round(losses[-1], 5)}
+
+
+# ---------------------------------------------------------------------------
+# G. shard loading
+# ---------------------------------------------------------------------------
+
+
+def t_shard_loader():
+    d = os.path.join(WORK, "selftest_shards")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "toy_00000.bin")
+    toks = array("H", [i % 1000 for i in range(4096)])
+    with open(path, "wb") as f:
+        toks.tofile(f)
+    loader = pretrain.ShardLoader(d, seq_len=64, seed=0)
+    x, y = loader.batch(4, "cpu")
+    assert x.shape == (4, 64) and y.shape == (4, 64), (x.shape, y.shape)
+    assert x.is_contiguous() and y.is_contiguous()
+    assert torch.equal(x[:, 1:], y[:, :-1]), "targets are not input shifted by one"
+    return {"x": list(x.shape), "shift_ok": True}
+
+
+# ---------------------------------------------------------------------------
+# H. tokenizer
+# ---------------------------------------------------------------------------
+
+
+def t_tokenizer():
+    from tokenizers import Tokenizer
+
+    url = "https://huggingface.co/Caasiyatnilab/kislap-tokenizers/resolve/main/bpe48k.json"
+    path = os.path.join(WORK, "bpe48k.json")
+    urllib.request.urlretrieve(url, path)
+    tok = Tokenizer.from_file(path)
+    text = "Kislap ay isang maliit na modelo. It prints JSON, then stops."
+    enc = tok.encode(text)
+    back = tok.decode(enc.ids)
+    assert back == text, f"roundtrip mismatch: {back!r}"
+    vocab = tok.get_vocab_size()
+    assert vocab <= 65535, f"vocab {vocab} does not fit uint16"
+    assert max(enc.ids) < 65535
+    for special in ("<|bos|>", "<|eos|>", "<|think|>", "</|think|>"):
+        ids = tok.encode(special).ids
+        assert len(ids) == 1, f"{special} is {len(ids)} tokens: {ids}"
+    return {"vocab": vocab, "chars_per_token": round(len(text) / len(enc.ids), 2)}
+
+
+# ---------------------------------------------------------------------------
+
+CHECKS = [
+    ("A1_param_count", t_param_count),
+    ("A2_forward_backward", t_forward_backward),
+    ("B1_chunked_loss", t_chunked_loss_matches_naive),
+    ("B2_ignore_index", t_chunked_loss_ignore_index),
+    ("C1_rope_parity", t_rope_matches_reference),
+    ("C2_mask_parity", t_mask_matches_reference),
+    ("D1_sdpa_is_causal", t_sdpa_is_causal),
+    ("D2_sdpa_bool_mask", t_sdpa_bool_mask_semantics),
+    ("E1_checkpoint_equiv", t_checkpointing_equivalence),
+    ("F1_loss_decreases", t_training_reduces_loss),
+    ("F2_muon_descends", t_muon_step_descends),
+    ("G1_shard_loader", t_shard_loader),
+    ("H1_tokenizer", t_tokenizer),
+]
+
+
+def main() -> int:
+    print(
+        json.dumps(
+            {
+                "event": "start",
+                "torch": torch.__version__,
+                "cuda": torch.cuda.is_available(),
+                "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+            }
+        ),
+        flush=True,
+    )
+    for name, fn in CHECKS:
+        check(name, fn)
+
+    failed = [r for r in RESULTS if not r["ok"]]
+    report = {
+        "torch": torch.__version__,
+        "total": len(RESULTS),
+        "passed": len(RESULTS) - len(failed),
+        "failed": len(failed),
+        "checks": RESULTS,
+    }
+    with open(os.path.join(WORK, "selftest.json"), "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+    lines = ["# Kislap self-test", "", f"torch {torch.__version__} | {report['passed']}/{report['total']} passed", "",
+             "| check | ok | detail |", "|---|---|---|"]
+    for r in RESULTS:
+        detail = r.get("detail") if r["ok"] else r.get("error")
+        lines.append(f"| {r['check']} | {'yes' if r['ok'] else 'NO'} | {detail} |")
+    with open(os.path.join(WORK, "selftest.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    print("\n".join(lines), flush=True)
+    print(json.dumps({"event": "done", "failed": len(failed)}), flush=True)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

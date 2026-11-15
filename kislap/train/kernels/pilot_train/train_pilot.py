@@ -7,7 +7,6 @@
 # Phase 1 (this version): short smoke run to validate the full loop on GPU.
 import glob
 import os
-import sys
 
 
 def find_shards():
@@ -52,8 +51,9 @@ def main() -> int:
         "--out-dir", "/kaggle/working/run",
         "--preset", "pilot",
         "--seq-len", "1024",
-        "--batch-size", "16",
-        "--grad-accum", "4",
+        "--batch-size", "8",
+        "--grad-accum", "8",
+        "--grad-checkpointing",
         "--steps", str(steps),
         "--warmup", "20",
         "--decay-ratio", "0.3",

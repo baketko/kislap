@@ -1,0 +1,92 @@
+# Deep audit — 2026-11-15
+
+Scope: **every module, kernel, script and test in this repo**, cross-checked against
+primary documentation (PyTorch / tokenizers / datasets via Context7, Kaggle SDK and
+Hugging Face client via DeepWiki) and executed on real hardware (Kaggle T4).
+
+This file records what was verified, what was broken, and what remains open. It is
+the evidence behind "all green" — not a claim of perfection.
+
+## Method
+
+1. **Static**: `python3 -m compileall` + `pyflakes` over `kislap/ tests/ scripts/`
+   (now part of `scripts/check.sh`).
+2. **Unit**: 100+ stdlib tests (`tests/`), no network, no torch.
+3. **Documentation cross-check** (MCP):
+   - Context7 `/pytorch/pytorch` — SDPA mask semantics, `is_causal`, `GradScaler`
+     multi-optimizer flow, `checkpoint(use_reentrant=False)`.
+   - Context7 `/huggingface/tokenizers` — added-token / `get_vocab_size` sizing.
+   - Context7 `/huggingface/datasets` — streaming `take`/`skip` semantics.
+   - Context7 `/huggingface/huggingface_hub` — `/commit` NDJSON payload, `lfsFile`.
+   - DeepWiki `Kaggle/kaggle-api` — `kernels_push` endpoint + output response.
+   - DeepWiki `pytorch/pytorch` — same SDPA/checkpoint questions, independently.
+4. **Runtime**: `kaggle-selftest` kernel on **Tesla T4, torch 2.11.0+cu130** —
+   13/13 checks (see `artifacts/kaggle-kislap-selftest/output/selftest.md`).
+5. **Live API**: HF tokenizer repo verified by tree listing + download; Kaggle
+   kernel push/status/output exercised end-to-end.
+
+## Verified correct (no change needed)
+
+| Claim | Evidence |
+|---|---|
+| SDPA boolean `attn_mask`: `True` = participates | PyTorch docstring + C++ impl (Context7, DeepWiki); selftest `D2` (all-True mask == unmasked, exact 0.0) |
+| `is_causal=True` needs `attn_mask=None`, square L=S → lower-triangular | PyTorch docstring (Context7); selftest `D1` max err 2.2e-16 |
+| `GradScaler.unscale_` per optimizer, then `step`/`update` | Official multi-optimizer recipe (Context7); selftest `F1` |
+| `checkpoint(..., use_reentrant=False)` accepts non-tensor args (mask/cos/sin) | Context7; selftest `E1` loss identical, **max grad diff 0.0** |
+| RoPE (interleaved pairs, θ=1e6) matches the stdlib oracle | selftest `C1` max abs err **0.0** |
+| Local/global mask matches `reference.attention_allowed` | selftest `C2` over all 64×64 positions |
+| Torch model is the blueprint (52,768,512 params) | selftest `A1` |
+| `BpeTrainer(vocab_size=N)` counts specials inside N | selftest `H1`: vocab == 48000 exactly |
+| Kaggle push is `POST /api/v1/kernels/push` | DeepWiki `Kaggle/kaggle-api` + live push |
+| HF `/upload/` is gone; `/commit/` takes NDJSON | huggingface_hub source (Context7) + live uploads |
+
+## Findings and fixes
+
+| ID | Sev | Where | Problem | Fix |
+|---|---|---|---|---|
+| A1 | **critical** | `model_torch.py` | Cross-entropy materialised `(B·T, vocab)` fp32 logits (~1.5 GB at 8×1024×48k) on top of a full fp16 logits tensor — the real cause of the T4 OOM | `chunked_lm_loss`: token chunks sized by a byte budget, each recomputed in backward via checkpointing; logits are no longer built when targets are supplied |
+| A2 | high | `model_torch.py` | `apply_rope` multiplied fp16 activations by fp32 cos/sin → whole attention path silently promoted to fp32 (2× memory, no tensor cores) | cast cos/sin to `x.dtype` |
+| A3 | high | `model_torch.py` | `torch.utils.checkpoint` was never imported; `torch.utils.checkpoint.checkpoint` can raise `AttributeError` depending on import order | explicit `from torch.utils.checkpoint import checkpoint` |
+| A4 | high | `console/server.py` | State-changing POSTs accepted any `Content-Type` and any `Origin`/`Host` → CSRF and DNS-rebinding could overwrite stored credentials | reject non-loopback `Host`, cross-site `Origin`, and non-`application/json` bodies (403/415) + 3 tests |
+| A5 | med | `pretrain.py` | Logged loss was divided by `grad_accum`, so train loss was ~8× smaller than val loss | log the un-divided loss |
+| A6 | med | `pretrain.py` | Validation windows were re-randomised every eval → model and tokenizer comparisons were noise | re-seed the val loader before each eval |
+| A7 | med | `pilot_train` kernel | Still 16×4 without checkpointing → same OOM as A1 | 8×8 + `--grad-checkpointing` |
+| A8 | med | `kaggle_api.py` | `IncompleteRead` (proxy truncation) was not retried; a failed 160 MB download also lost the log | treat `http.client.HTTPException` as transient; write the log **before** output files |
+| A9 | med | `tokenizer_loss` kernel | No uint16 guard when writing shards | skip tokenizers with vocab > 65535 |
+| A10 | med | `bakeoff.py` | Guarded-import rewrite left `datasets` undefined at use site (would `NameError` on Kaggle) | `_ensure_deps()` + explicit imports; pyflakes now runs in `check.sh` |
+| A11 | low | `model_torch.py` | Global layers used a boolean mask, which forces SDPA off the flash backend | `is_causal=True` fast path for `kind == "global"` |
+| A12 | low | `nim.py` | Connection resets (`OSError`/`HTTPException`) escaped the retry loop | widened the transient set |
+| A13 | low | `sandbox/t0.py` | Secrets named `*_API_KEY` / `*_PASSWORD` survived the env scrub | suffix deny-list + test |
+| A14 | low | `hf_hub.py` | Docstring still documented the dead `/upload/` route | corrected to `/commit/` NDJSON |
+| A15 | low | repo-wide | 6 dead imports, no lint gate | removed; `pyflakes` + `compileall` added to `check.sh` |
+
+## Verification runs
+
+```
+selftest (T4, torch 2.11.0+cu130): 13/13 passed
+  A1 params 52,768,512           A2 fwd/bwd all grads
+  B1 chunked vs naive rel 6e-8   B2 ignore_index exact
+  C1 rope err 0.0                C2 mask parity all positions
+  D1 is_causal err 2.2e-16       D2 bool-mask exact
+  E1 ckpt grad diff 0.0          F1 fp16 loss 5.5414 -> 5.3346
+  F2 muon 0.9124 -> 0.7461       G1 shards shift OK
+  H1 tokenizer vocab 48000, 3.81 chars/token, roundtrip exact
+```
+
+## Open risks (tracked, not hidden)
+
+1. **LFS uploads** — `upload_file` inlines base64 and refuses > 24 MB. Checkpoints and
+   datasets need the `lfsFile` + preupload flow. Tokenizers are unaffected.
+2. **HF commit retries** — a 5xx retry can duplicate a commit (content is identical,
+   so this is cosmetic, but it should send `parentCommit` for idempotency).
+3. **T0 output bound** — stdout/stderr are buffered by `subprocess.run` and truncated
+   afterwards; `max_output` limits what is returned, not peak memory.
+4. **`preexec_fn`** — unsafe with threads (CPython caveat). The console server is
+   threaded but never calls the sandbox; keep it that way.
+5. **Streaming shard order** — `datasets` streaming walks shards in order, so a
+   fixed byte budget samples the first shards of each source. Acceptable for the
+   pilot; the real run must shuffle shards (`IterableDataset.shuffle`).
+6. **Tokenizer choice is not final** — compression alone does not decide it; the
+   `tokenizer_loss` kernel (val bpb on identical text) is the decider.
+7. **No CI** — the repo has no remote yet; `scripts/check.sh` is the gate to wire in
+   when one exists.

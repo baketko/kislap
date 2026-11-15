@@ -49,6 +49,23 @@ class TestSandboxT0(unittest.TestCase):
         self.assertEqual(out.get("SAFE_VAR"), "z")
         self.assertIn("PATH", out)
 
+    def test_scrub_env_suffix_secrets(self):
+        # Names that only *look* secret-ish must be dropped too.
+        out = scrub_env(
+            {
+                "MY_API_KEY": "a",
+                "SOME_TOKEN": "b",
+                "DB_PASSWORD": "c",
+                "SERVICE_CREDENTIALS": "d",
+                "KEYBOARD_LAYOUT": "e",  # must survive (prefix, not suffix)
+            }
+        )
+        self.assertNotIn("MY_API_KEY", out)
+        self.assertNotIn("SOME_TOKEN", out)
+        self.assertNotIn("DB_PASSWORD", out)
+        self.assertNotIn("SERVICE_CREDENTIALS", out)
+        self.assertEqual(out.get("KEYBOARD_LAYOUT"), "e")
+
     def test_output_truncation(self):
         r = run([sys.executable, "-c", "print('x' * 50000)"], max_output=1000, timeout=30)
         self.assertTrue(r.truncated)

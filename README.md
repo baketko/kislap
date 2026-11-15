@@ -6,18 +6,21 @@ sharp enough to be useful — plus its own agent harness.
 > Working name of record: **Kislap** (Filipino: *spark / gleam*).
 > First model: **Kislap 1 Nano** (~275M params, 64k context target).
 
-## What this repo will contain
+## What this repo contains
 
 | Component | Role |
 |---|---|
 | `kislap/config.py` | Architecture blueprint (single source of truth) |
-| `kislap/model/` | Model code — stdlib reference (now), PyTorch trainer (M3+) |
-| `kislap/data/` | Tokenizer + data pipeline (smoke BPE now; 48k SuperBPE bake-off in M1) |
-| `kislap/train/` | Training loops for Kaggle/Colab T4s (M2+) |
+| `kislap/model/reference.py` | Stdlib forward pass — the correctness oracle for parity tests |
+| `kislap/data/` | Tokenizer + data pipeline (smoke BPE, corpus audit) |
+| `kislap/train/` | PyTorch model + pretraining loop, Kaggle REST client, auto-bundler |
+| `kislap/train/kernels/` | The code that actually runs on Kaggle (data, training, selftest, bake-offs) |
 | `kislap/sandbox/` | Tiered execution sandbox (T0 rlimits now; proot/WASM later) |
-| `kislap/console/` | Kislap Console — local credential UI + vault |
-| `kislap/core/` | Agent harness: tools, memory, RAG, subagents, MCP (M8+) |
-| `docs/` | Research intel, decisions |
+| `kislap/console/` | Kislap Console — local credential UI + vault (hardened against CSRF) |
+| `kislap/core/` | Agent harness: tools, memory, RAG, subagents, MCP (M7) |
+| `docs/` | [Intel](docs/research/), [decisions](docs/decisions/), [audit](docs/AUDIT.md) |
+
+Start with [`docs/README.md`](docs/README.md) — the documentation index.
 
 ## Locked decisions
 
@@ -34,14 +37,32 @@ sharp enough to be useful — plus its own agent harness.
 ## Quickstart (local checks — must stay green)
 
 ```bash
-bash scripts/check.sh
+bash scripts/check.sh     # or: make check
 ```
 
-Runs the stdlib-only unit tests + an end-to-end pipeline smoke test
-(config → tokenizer → reference forward → sandbox → vault → NIM status).
-No third-party packages required on-device; GPU work runs remotely.
+Runs `compileall` + `pyflakes` + the stdlib-only unit tests + an end-to-end pipeline
+smoke test (config → tokenizer → reference forward → sandbox → vault → NIM status).
+No third-party packages required on-device; GPU work runs remotely:
+
+```bash
+make selftest   # pushes the hardware self-test kernel to Kaggle (GPU)
+```
 
 ## Status
 
-**M0 — foundation.** Repo scaffold, stdlib reference implementation, smoke tokenizer,
-T0 sandbox, NIM client, Console vault + server, tests. See `docs/`.
+**M0 — foundation. Done.** Scaffold, reference model, smoke tokenizer, T0 sandbox,
+NIM client, Console vault + server, tests.
+
+**M1 — Kaggle loop + data audit. Done.** Push → run → fetch proven end-to-end;
+corpus sizes audited; tokenizer bake-off run and published to
+`Caasiyatnilab/kislap-tokenizers` (public, 4 candidates).
+
+**M2 — pilot pipeline. Active.** PyTorch model matches the blueprint exactly
+(52,768,512 params); the `kaggle-selftest` kernel passes **13/13 on a Tesla T4**
+(torch 2.11.0+cu130): RoPE/mask parity with the stdlib oracle (err 0.0), chunked
+cross-entropy equal to the naive path, gradient-checkpoint equivalence, fp16 +
+GradScaler + Muon all verified. Remaining: tokenizer decision by val bits/byte, 1B-token
+shard build, 1k-step pilot run.
+
+See [`ROADMAP.md`](ROADMAP.md) for milestones and [`docs/AUDIT.md`](docs/AUDIT.md)
+for the correctness audit and open risks.

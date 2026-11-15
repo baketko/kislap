@@ -10,17 +10,18 @@ can be syntax-checked locally and exercised on Kaggle.
 """
 from __future__ import annotations
 
-import math
-from typing import Optional, Tuple
+from typing import Optional
 
 try:
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
+    from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 except ImportError:  # on-device: no torch. Module still imports for checks.
     torch = None  # type: ignore[assignment]
     nn = None  # type: ignore[assignment]
     F = None  # type: ignore[assignment]
+    _grad_checkpoint = None  # type: ignore[assignment]
 
 from kislap.config import KislapConfig
 
@@ -39,10 +40,15 @@ def rope_tables_torch(seq_len: int, head_dim: int, theta: float, device):
 
 
 def apply_rope(x, cos, sin):
-    """x: (B, T, H, D); cos/sin: (T, D/2)."""
+    """x: (B, T, H, D); cos/sin: (T, D/2).
+
+    cos/sin are cached in fp32 for accuracy, but must be cast to ``x.dtype``:
+    otherwise the product promotes the whole attention path to fp32 under
+    autocast (2x memory, no tensor-core matmuls).
+    """
     T = x.size(1)
-    cos = cos[:T].view(1, T, 1, -1)
-    sin = sin[:T].view(1, T, 1, -1)
+    cos = cos[:T].view(1, T, 1, -1).to(x.dtype)
+    sin = sin[:T].view(1, T, 1, -1).to(x.dtype)
     x1, x2 = x[..., 0::2], x[..., 1::2]
     o1 = x1 * cos - x2 * sin
     o2 = x1 * sin + x2 * cos
@@ -77,6 +83,50 @@ def zeropower_via_newtonschulz5(g, steps: int = 5, eps: float = 1e-7):
 
 
 if torch is not None:
+
+    def _ce_chunk(hidden_chunk, weight, targets_chunk, ignore_index):
+        logits = F.linear(hidden_chunk, weight)
+        return F.cross_entropy(
+            logits.float(), targets_chunk, ignore_index=ignore_index, reduction="sum"
+        )
+
+    def chunked_lm_loss(
+        hidden,
+        weight,
+        targets,
+        ignore_index: int = -1,
+        logit_budget: int = 32 * 1024 * 1024,
+    ):
+        """Token-mean cross-entropy without materialising (B*T, vocab) logits.
+
+        A naive ``F.cross_entropy`` on the flattened logits costs
+        ``B*T*vocab*4`` bytes (~1.5 GB for 8x1024x48k) — that alone OOMs a T4.
+        We slice the token axis into chunks sized to ``logit_budget`` bytes and
+        recompute each chunk's logits in backward via checkpointing.
+        """
+        vocab = weight.size(0)
+        chunk = max(64, logit_budget // max(1, vocab * 4))
+        flat_h = hidden.reshape(-1, hidden.shape[-1])
+        flat_t = targets.reshape(-1)
+        total = None
+        count = 0
+        for start in range(0, flat_h.size(0), chunk):
+            h = flat_h[start : start + chunk]
+            t = flat_t[start : start + chunk]
+            valid = int((t != ignore_index).sum())
+            if valid == 0:
+                continue
+            if hidden.requires_grad and _grad_checkpoint is not None:
+                part = _grad_checkpoint(
+                    _ce_chunk, h, weight, t, ignore_index, use_reentrant=False
+                )
+            else:
+                part = _ce_chunk(h, weight, t, ignore_index)
+            total = part if total is None else total + part
+            count += valid
+        if total is None:
+            return hidden.sum() * 0.0
+        return total / count
 
     class RMSNorm(nn.Module):
         def __init__(self, dim: int, eps: float):
@@ -125,7 +175,12 @@ if torch is not None:
             if rep > 1:
                 k = k.repeat_interleave(rep, dim=1)
                 v = v.repeat_interleave(rep, dim=1)
-            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+            if self.kind == "global":
+                # Plain causal: is_causal=True keeps the flash-attention backend
+                # (an explicit bool mask would drop SDPA to the math kernel).
+                y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            else:
+                y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
             y = y.transpose(1, 2).contiguous().view(B, T, -1)
             return self.wo(y)
 
@@ -156,9 +211,10 @@ if torch is not None:
     class KislapTorch(nn.Module):
         """The Kislap architecture in PyTorch (config-driven)."""
 
-        def __init__(self, cfg: KislapConfig, rope_on_cpu_cache: bool = True):
+        def __init__(self, cfg: KislapConfig, grad_checkpointing: bool = False):
             super().__init__()
             self.cfg = cfg
+            self.grad_checkpointing = grad_checkpointing
             self.embed = nn.Embedding(cfg.vocab_size, cfg.dim)
             self.blocks = nn.ModuleList([Block(cfg, i) for i in range(cfg.n_layers)])
             self.norm = RMSNorm(cfg.dim, cfg.rms_norm_eps)
@@ -192,7 +248,7 @@ if torch is not None:
                     )
             return needed
 
-        def forward(self, idx, targets: Optional[object] = None):
+        def forward(self, idx, targets: Optional[object] = None, return_logits: bool = False):
             cfg = self.cfg
             B, T = idx.shape
             if T > cfg.max_seq_len:
@@ -201,19 +257,20 @@ if torch is not None:
             cos, sin = self._rope(T, idx.device)
             masks = self._masks(T, idx.device)
             for block in self.blocks:
-                x = block(x, cos, sin, masks[block.attn.kind])
+                mask = masks[block.attn.kind]
+                if self.grad_checkpointing and self.training and _grad_checkpoint is not None:
+                    x = _grad_checkpoint(
+                        block, x, cos, sin, mask, use_reentrant=False
+                    )
+                else:
+                    x = block(x, cos, sin, mask)
             x = self.norm(x)
-            if self.tie_embeddings:
-                logits = F.linear(x, self.embed.weight)
-            else:
-                logits = self.lm_head(x)
+            out_weight = self.embed.weight if self.tie_embeddings else self.lm_head.weight
+            want_logits = return_logits or targets is None
+            logits = F.linear(x, out_weight) if want_logits else None
             loss = None
             if targets is not None:
-                loss = F.cross_entropy(
-                    logits.view(-1, cfg.vocab_size),
-                    targets.view(-1),
-                    ignore_index=-1,
-                )
+                loss = chunked_lm_loss(x, out_weight, targets, ignore_index=-1)
             return logits, loss
 
         # ---- helpers -----------------------------------------------------

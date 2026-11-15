@@ -4,24 +4,28 @@
 # and compares vocabulary-invariant bits/byte on a held-out slice.
 # Uses the bundled kislap modules (kaggle_run.py --bundle ...).
 import contextlib
+import importlib.util
 import io
 import json
-import math
 import os
 import sys
 import time
 import urllib.request
 from array import array
 
-try:
-    import datasets  # noqa: F401
-    import torch  # noqa: F401
-    from tokenizers import Tokenizer
-except ImportError:
-    os.system(sys.executable + " -m pip install --quiet datasets tokenizers")
-    import datasets  # noqa: F401
-    import torch  # noqa: F401
-    from tokenizers import Tokenizer
+
+def _ensure_deps() -> None:
+    """Install only missing deps, then import (Kaggle ships datasets/torch)."""
+    missing = [m for m in ("datasets", "tokenizers") if importlib.util.find_spec(m) is None]
+    if missing:
+        os.system(f"{sys.executable} -m pip install --quiet " + " ".join(missing))
+
+
+_ensure_deps()
+
+import datasets  # noqa: E402
+import torch  # noqa: E402
+from tokenizers import Tokenizer  # noqa: E402
 
 CANDIDATES = [
     ("bpe32k", "https://huggingface.co/Caasiyatnilab/kislap-tokenizers/resolve/main/bpe32k.json"),
@@ -131,8 +135,9 @@ def train_candidate(name, data_dir, bpt):
         "--out-dir", os.path.join(WORK, "run_" + name),
         "--preset", "pilot",
         "--seq-len", "1024",
-        "--batch-size", "16",
-        "--grad-accum", "4",
+        "--batch-size", "8",
+        "--grad-accum", "8",
+        "--grad-checkpointing",
         "--steps", str(STEPS),
         "--warmup", "20",
         "--decay-ratio", "0.3",
@@ -179,10 +184,15 @@ def main() -> int:
         data_dir = os.path.join(WORK, "tokens", name)
         os.makedirs(data_dir, exist_ok=True)
         t1 = time.monotonic()
+        vocab = tok.get_vocab_size()
+        if vocab > 65535:
+            log(event="tokenizer_skipped", name=name, error=f"vocab {vocab} does not fit uint16")
+            continue
         stats = tokenize_candidate(tok, texts, data_dir)
         stats["tokenize_s"] = round(time.monotonic() - t1, 1)
         log(event="tokenized", name=name, **stats)
         trained = train_candidate(name, data_dir, stats["bytes_per_token"])
+        torch.cuda.empty_cache()
         stats.update(trained)
         stats["total_s"] = round(time.monotonic() - t1, 1)
         results[name] = stats

@@ -110,6 +110,54 @@ class TestConsoleServer(unittest.TestCase):
         self.assertEqual(resp.status, 400)
         self.assertFalse(data["ok"])
 
+    # ---- CSRF / DNS-rebinding hardening ---------------------------------
+
+    def _post_raw(self, path, body, headers):
+        headers = {"Host": f"127.0.0.1:{self.port}", **headers}
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        # skip_host: otherwise http.client appends its own Host and the server
+        # sees a duplicate (the valid one first), masking the test.
+        conn.putrequest("POST", path, skip_host=True)
+        for k, v in headers.items():
+            conn.putheader(k, v)
+        conn.putheader("Content-Length", str(len(body)))
+        conn.endheaders()
+        conn.send(body)
+        resp = conn.getresponse()
+        data = json.loads(resp.read())
+        conn.close()
+        return resp.status, data
+
+    def test_cross_origin_post_rejected(self):
+        body = json.dumps({"name": "csrf", "value": "stolen"}).encode()
+        status, data = self._post_raw(
+            "/api/credential",
+            body,
+            {"Content-Type": "application/json", "Origin": "https://evil.example"},
+        )
+        self.assertEqual(status, 403)
+        self.assertFalse(data["ok"])
+        self.assertIsNone(self.state["vault"].get("csrf"), "credential was written!")
+
+    def test_form_content_type_rejected(self):
+        body = json.dumps({"name": "csrf2", "value": "x"}).encode()
+        status, data = self._post_raw(
+            "/api/credential", body, {"Content-Type": "text/plain"}
+        )
+        self.assertEqual(status, 415)
+        self.assertIsNone(self.state["vault"].get("csrf2"))
+
+    def test_foreign_host_rejected(self):
+        """DNS rebinding: attacker origin resolves to 127.0.0.1."""
+        body = json.dumps({"name": "rebind", "value": "x"}).encode()
+        status, data = self._post_raw(
+            "/api/credential",
+            body,
+            {"Content-Type": "application/json", "Host": "evil.example:8787"},
+        )
+        self.assertEqual(status, 403)
+        self.assertIsNone(self.state["vault"].get("rebind"))
+
 
 if __name__ == "__main__":
     unittest.main()

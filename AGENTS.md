@@ -14,6 +14,8 @@ bash scripts/check.sh          # unit tests + end-to-end smoke; must be green
   third-party imports to `kislap/` modules that local tests import. GPU/heavy code lives
   in `kislap/train/` (PyTorch) and runs on Kaggle/Colab, where it gets its own tests.
 - **Tests are part of the definition of done.** New module → new test in `tests/`.
+  Anything touching torch/datasets/tokenizers must also be proven by
+  `make selftest` (Kaggle GPU), because the phone cannot import them.
 - **Secrets never enter git or chat.** The vault (`~/.kislap/vault.json`, 0600) and
   opencode's own credential store are the only homes for keys. NIM key can be read
   read-only via `kislap.nim.key_from_opencode_db()`.
@@ -31,6 +33,9 @@ bash scripts/check.sh          # unit tests + end-to-end smoke; must be green
 - `kislap/train/jobs.py` — kernel metadata + **auto-bundler** (`bundle_sources`)
 - `kislap/train/hf_hub.py` — stdlib HF Hub helper (create repo / upload)
 - `kislap/train/model_torch.py` — PyTorch model (+Muon); `pretrain.py` — training loop
-- `kislap/train/kernels/<name>/` — Kaggle kernel sources (one .py each)
+- `kislap/train/kernels/<name>/` — Kaggle kernel sources (one .py each);
+  `selftest/` is the hardware verification gate for all PyTorch claims
 - `scripts/kaggle_run.py` — push/poll/download any kernel (`--bundle`, `--kernel-source`)
-- `scripts/check.sh`, `scripts/smoke.py` — the green gate
+- `scripts/check.sh` (`make check`), `scripts/smoke.py` — the green gate
+- `docs/AUDIT.md` — audit findings + open risks; `ROADMAP.md`, `CHANGELOG.md`
+- `Makefile` — `check`, `test`, `lint`, `selftest`, `tokenizers`

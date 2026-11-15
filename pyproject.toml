@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kislap"
+version = "0.0.1"
+description = "Kislap — a from-scratch Filipino/English edge LLM family and its agent harness"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "TBD" }
+authors = [{ name = "Kislap" }]
+keywords = ["llm", "filipino", "tagalog", "edge", "pretraining"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: OS Independent",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+# Core is stdlib-only on purpose: it runs on a phone with no wheels.
+dependencies = []
+
+[project.optional-dependencies]
+# Remote/GPU work (Kaggle, Colab, a workstation). Not needed on-device.
+gpu = ["torch>=2.4", "numpy>=1.26", "datasets>=3", "tokenizers>=0.20"]
+dev = ["pyflakes>=3"]
+
+[project.urls]
+Homepage = "https://huggingface.co/Caasiyatnilab"
+
+[tool.setuptools.packages.find]
+include = ["kislap*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

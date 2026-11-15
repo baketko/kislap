@@ -3,10 +3,14 @@
 Publish the chosen tokenizer, checkpoints, datasets and the final model so
 Kaggle/Colab kernels can pull them.
 
-Endpoints (verified against huggingface_hub + live API):
+Endpoints (verified against huggingface_hub + live API, 2026-11):
 - GET  /api/whoami-v2                              -> {"name": ...}
 - POST /api/repos/create  {"type": ..., "name": ..., "private": bool}
-- POST /api/{type}s/{repo_id}/upload/{revision}    multipart (file, path)
+- POST /api/{type}s/{repo_id}/commit/{revision}     NDJSON (see upload_file)
+
+The old ``/upload/`` route returns 404 now, and a plain JSON
+``{"operations": [...]}`` body to ``/commit/`` is silently accepted but
+commits nothing — the payload must be newline-delimited JSON.
 """
 from __future__ import annotations
 

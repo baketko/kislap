@@ -128,7 +128,7 @@ def train(args) -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    model = KislapTorch(cfg).to(device)
+    model = KislapTorch(cfg, grad_checkpointing=args.grad_checkpointing).to(device)
     n_params = model.num_params()
     print(json.dumps({"event": "model", "params": n_params, "device": device}), flush=True)
 
@@ -193,10 +193,11 @@ def train(args) -> int:
         for _ in range(args.grad_accum):
             x, y = loader.batch(args.batch_size, device)
             with torch.autocast(device_type=device, dtype=amp_dtype, enabled=use_fp16 or args.bf16):
-                _, loss = model(x, y)
-            loss = loss / args.grad_accum
+                _, raw_loss = model(x, y)
+            loss = raw_loss / args.grad_accum
             scaler.scale(loss).backward()
-            loss_sum += float(loss.detach())
+            # log the un-scaled-by-accumulation loss so train/val are comparable
+            loss_sum += float(raw_loss.detach())
         scaler.unscale_(muon)
         scaler.unscale_(adamw)
         torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
@@ -225,6 +226,9 @@ def train(args) -> int:
             )
         if val_loader is not None and (step % args.eval_every == 0 or step == args.steps):
             model.eval()
+            # Same val windows at every eval: without this, model-vs-model and
+            # tokenizer-vs-tokenizer comparisons are pure noise.
+            val_loader.rng = np.random.default_rng(args.seed + 991)
             losses = []
             with torch.no_grad():
                 for _ in range(args.val_batches):
@@ -260,6 +264,7 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--seq-len", type=int, default=2048)
     parser.add_argument("--batch-size", type=int, default=8, help="per-device micro batch")
     parser.add_argument("--grad-accum", type=int, default=4)
+    parser.add_argument("--grad-checkpointing", action="store_true")
     parser.add_argument("--steps", type=int, default=5000)
     parser.add_argument("--warmup", type=int, default=100)
     parser.add_argument("--decay-ratio", type=float, default=0.3)

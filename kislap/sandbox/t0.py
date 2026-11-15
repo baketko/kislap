@@ -22,6 +22,7 @@ DENY_ENV_PREFIXES = (
     "GITHUB", "GH_", "OPENCODE", "GOOGLE", "COLAB", "AZURE", "GCP_", "OPENROUTER",
     "DEEPSEEK", "MOONSHOT", "MISTRAL", "TOGETHER", "FIREWORKS", "SECRET", "TOKEN_",
 )
+DENY_ENV_SUFFIXES = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PASSWD", "_CREDENTIALS")
 
 DEFAULT_PATH = "/data/data/com.termux/files/usr/bin:/usr/local/bin:/usr/bin:/bin"
 
@@ -78,6 +79,9 @@ def scrub_env(env: Optional[Mapping[str, str]] = None) -> dict:
     for k, v in source.items():
         ku = k.upper()
         if any(ku.startswith(p) for p in DENY_ENV_PREFIXES):
+            continue
+        # ...and anything that *looks* like a secret by name (FOO_API_KEY, etc.)
+        if any(ku.endswith(s) for s in DENY_ENV_SUFFIXES):
             continue
         out[k] = v
     if "PATH" not in out:

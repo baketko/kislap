@@ -240,6 +240,33 @@ def create_server(
             return
 
         # -- plumbing --
+        def _host_ok(self) -> bool:
+            """Reject requests whose Host is not this loopback server.
+
+            Blocks DNS-rebinding: a page on evil.com re-resolving to 127.0.0.1
+            would otherwise be treated as same-origin by the browser.
+            """
+            port = self.server.server_port
+            allowed = {
+                f"127.0.0.1:{port}",
+                f"localhost:{port}",
+                f"[::1]:{port}",
+            }
+            return (self.headers.get("Host") or "").strip().lower() in allowed
+
+        def _origin_ok(self) -> bool:
+            """Reject cross-site POSTs (CSRF) from other origins."""
+            origin = self.headers.get("Origin")
+            if origin is None:
+                return True  # same-origin navigations omit it
+            port = self.server.server_port
+            allowed = {
+                f"http://127.0.0.1:{port}",
+                f"http://localhost:{port}",
+                f"http://[::1]:{port}",
+            }
+            return origin.strip().lower() in allowed
+
         def _send(self, obj: Any, code: int = 200) -> None:
             body = json.dumps(obj).encode("utf-8")
             self.send_response(code)
@@ -270,6 +297,8 @@ def create_server(
 
         # -- routes --
         def do_GET(self):
+            if not self._host_ok():
+                return self._send({"ok": False, "error": "bad host"}, 403)
             if self.path in ("/", "/index.html"):
                 return self._send_html(INDEX_HTML)
             if self.path == "/api/status":
@@ -277,6 +306,17 @@ def create_server(
             return self._send({"ok": False, "error": "not found"}, 404)
 
         def do_POST(self):
+            if not self._host_ok():
+                return self._send({"ok": False, "error": "bad host"}, 403)
+            if not self._origin_ok():
+                return self._send({"ok": False, "error": "cross-origin denied"}, 403)
+            # Requiring JSON makes state-changing calls non-simple CORS
+            # requests, so a cross-site <form>/fetch cannot forge them.
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                return self._send(
+                    {"ok": False, "error": "content-type must be application/json"}, 415
+                )
             body = self._read_json()
             if body is None:
                 return self._send({"ok": False, "error": "invalid json body"}, 400)

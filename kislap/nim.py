@@ -6,6 +6,7 @@ The NIM API key normally lives in opencode's own credential store
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import sqlite3
@@ -91,7 +92,15 @@ class NimClient:
                 last_error = e
                 if e.code not in (429, 500, 502, 503, 504):
                     raise NimError(f"HTTP {e.code}: {e.read()[:300]!r}") from e
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                ConnectionError,
+                OSError,
+                http.client.HTTPException,
+                json.JSONDecodeError,
+            ) as e:
+                # Flaky phone network: resets/SSL EOF/partial reads are transient.
                 last_error = e
             if attempt + 1 < self.max_retries:
                 time.sleep(1.5 * (attempt + 1))

@@ -15,7 +15,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence
 
 TOKEN_RE = re.compile(r"^KGAT_[0-9a-fA-F]{32}$")
 ACCESS_TOKEN_PATH = os.path.join(os.path.expanduser("~"), ".kaggle", "access_token")
@@ -161,6 +161,7 @@ _PKG_MODULES = (
 )
 
 _BUNDLE_HEADER = """# --- kislap auto-bundle ---
+import os as _os; _os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import sys as _sys, types as _types
 
 

@@ -17,15 +17,27 @@ import os
 import sys
 import time
 
-try:
-    import datasets  # noqa: F401
-    import tokenizers  # noqa: F401
-except ImportError:
-    os.system(sys.executable + " -m pip install --quiet datasets tokenizers")
-    import datasets  # noqa: F401
-    import tokenizers  # noqa: F401
+def _ensure_deps() -> None:
+    """Install only the missing deps (Kaggle has dataset/tokenizers preinstalled)."""
+    missing = [
+        mod for mod in ("datasets", "tokenizers") if not _has_module(mod)
+    ]
+    if missing:
+        print(f"installing: {' '.join(missing)}", flush=True)
+        os.system(f"{sys.executable} -m pip install --quiet " + " ".join(missing))
 
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+
+def _has_module(name: str) -> bool:
+    import importlib.util
+
+    return importlib.util.find_spec(name) is not None
+
+
+_ensure_deps()
+
+import datasets  # noqa: E402
+
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers  # noqa: E402
 
 SPECIALS = [
     "<|pad|>", "<|bos|>", "<|eos|>", "<|unk|>",

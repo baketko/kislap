@@ -225,5 +225,52 @@ class TestRetries(unittest.TestCase):
             server.server_close()
 
 
+class _LyingHandler(BaseHTTPRequestHandler):
+    """Sends a Content-Length it does not honour, once (then behaves)."""
+
+    calls = 0
+
+    def log_message(self, *args):
+        return
+
+    def do_GET(self):
+        type(self).calls += 1
+        if type(self).calls == 1:
+            self.send_response(200)
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            self.wfile.write(b"x" * 10)
+            self.wfile.flush()
+            self.connection.close()
+        else:
+            body = b"y" * 50
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+
+class TestFetchRetries(unittest.TestCase):
+    def test_incomplete_read_is_retried(self):
+        _LyingHandler.calls = 0
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _LyingHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            api = KaggleApi(
+                token=TOKEN,
+                base_url=f"http://127.0.0.1:{server.server_port}",
+                max_retries=3,
+                retry_base_delay=0.01,
+                timeout=5,
+            )
+            data = api._fetch_bytes(f"http://127.0.0.1:{server.server_port}/blob")
+            self.assertEqual(data, b"y" * 50)
+            self.assertEqual(_LyingHandler.calls, 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

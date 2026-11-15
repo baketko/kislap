@@ -15,6 +15,7 @@ build on this device. The legacy REST API is alive and works with the same
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import time
@@ -129,7 +130,13 @@ class KaggleApi:
                 if 400 <= e.code < 500:
                     raise KaggleApiError(f"download failed: {e}") from e
                 last = e
-            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                ConnectionError,
+                OSError,
+                http.client.HTTPException,
+            ) as e:
                 last = e
             if attempt + 1 < attempts:
                 time.sleep(min(1.0 * (attempt + 1), 5.0))
@@ -177,6 +184,14 @@ class KaggleApi:
         response = self.kernel_output(owner, slug)
         os.makedirs(dest_dir, exist_ok=True)
         written: List[str] = []
+        # Write the log first: it is the most diagnostic artifact, and a big
+        # output file failing mid-download must not cost us the log.
+        log = response.get("log")
+        if log:
+            log_path = os.path.join(dest_dir, f"{slug}.log")
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(log)
+            written.append(log_path)
         for item in response.get("files") or []:
             name = item.get("fileName") or "unnamed"
             url = item.get("url")
@@ -190,10 +205,4 @@ class KaggleApi:
             with open(path, "wb") as f:
                 f.write(data)
             written.append(path)
-        log = response.get("log")
-        if log:
-            log_path = os.path.join(dest_dir, f"{slug}.log")
-            with open(log_path, "w", encoding="utf-8") as f:
-                f.write(log)
-            written.append(log_path)
         return written
