@@ -3,12 +3,16 @@
 # The phone has no torch/numpy, so every PyTorch claim in kislap/train/ is
 # unverified locally. This kernel verifies them on real hardware:
 #
-#   A. model builds, param count matches the blueprint, fwd/bwd works
-#   B. chunked cross-entropy == naive F.cross_entropy (incl. ignore_index)
+#   A. model builds, param count matches the blueprint, fwd/bwd works,
+#      zero-init residuals and the embed-scale/soft-cap formulas hold
+#   B. chunked cross-entropy == naive F.cross_entropy (incl. ignore_index,
+#      soft-cap)
 #   C. RoPE and attention masks match kislap/model/reference.py exactly
-#   D. SDPA is_causal == manual causal attention; bool-mask semantics correct
+#   D. SDPA is_causal == manual causal attention; bool-mask semantics correct;
+#      native GQA == materialised K/V repeats
 #   E. gradient checkpointing is numerically equivalent to the plain path
-#   F. fp16 autocast + GradScaler + Muon actually reduce the loss
+#   F. fp16 autocast + GradScaler + Muon actually reduce the loss; the
+#      optimizer param groups exclude embeddings from weight decay
 #   G. uint16 shards load and shift correctly (ShardLoader)
 #   H. tokenizer roundtrip, specials are single tokens, ids fit uint16
 #
@@ -83,9 +87,84 @@ def t_forward_backward():
     _, loss = model(idx[:, :-1], idx[:, 1:])
     assert loss is not None and torch.isfinite(loss), loss
     loss.backward()
+    # With zero-init residuals the first step only trains wo/w2 and the
+    # embedding table; the rest of the block is still an identity map.
+    assert model.embed.weight.grad is not None
+    for i, block in enumerate(model.blocks):
+        assert block.attn.wo.weight.grad is not None, f"block {i} wo"
+        assert block.mlp.w2.weight.grad is not None, f"block {i} w2"
+    # After one step every parameter must receive a gradient.
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.grad is not None:
+                p.add_(p.grad, alpha=-0.02)
+    model.zero_grad(set_to_none=True)
+    _, loss = model(idx[:, :-1], idx[:, 1:])
+    loss.backward()
     missing = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
     assert not missing, f"no grad for {missing[:5]}"
-    return {"loss": round(float(loss), 4), "grads": "all"}
+    return {"loss": round(float(loss), 4), "grads": "all after 1 step"}
+
+
+def t_zero_init_residual():
+    """Zero-init wo/w2 must make every block an identity at step 0."""
+    torch.manual_seed(21)
+    cfg = _micro()
+    model = KislapTorch(cfg)
+    worst = max(
+        max(float(b.attn.wo.weight.abs().max()), float(b.mlp.w2.weight.abs().max()))
+        for b in model.blocks
+    )
+    assert worst == 0.0, f"residual projections not zero: {worst}"
+    idx = torch.randint(0, cfg.vocab_size, (2, cfg.max_seq_len))
+    with torch.no_grad():
+        logits, _ = model(idx)
+        # A zero-init block computes x + 0, so the whole stack must equal the
+        # 0-layer model: final_norm(embed(x)) @ embed.T.
+        want = torch.nn.functional.linear(model.norm(model.embed(idx)), model.embed.weight)
+    err = float((logits - want).abs().max())
+    assert err < 1e-6, f"blocks are not identity at init (err {err})"
+    _, loss = model(idx[:, :-1], idx[:, 1:])
+    uniform = math.log(cfg.vocab_size)
+    return {
+        "identity_err": err,
+        "init_loss": round(float(loss), 6),
+        "ln_vocab": round(uniform, 6),
+        "delta_from_uniform": round(float(loss) - uniform, 6),
+    }
+
+
+def t_embed_scale_and_softcap():
+    """Embedding scale and logit soft-cap must match their formulas exactly."""
+    from dataclasses import replace
+
+    torch.manual_seed(22)
+    base = _micro()
+    cap = 0.05
+    cfg = replace(base, embed_scale=math.sqrt(base.dim), logit_softcap=cap)
+    model = KislapTorch(cfg)
+    idx = torch.randint(0, cfg.vocab_size, (1, cfg.max_seq_len))
+
+    model.cfg = replace(cfg, logit_softcap=0.0)
+    raw, _ = model(idx)
+    model.cfg = cfg
+    capped, _ = model(idx)
+    want = cap * torch.tanh(raw / cap)
+    formula_err = float((capped - want).abs().max())
+    assert formula_err < 1e-6, f"softcap formula mismatch {formula_err}"
+    assert float(capped.abs().max()) <= cap + 1e-6
+
+    model.cfg = replace(cfg, embed_scale=1.0, logit_softcap=0.0)
+    plain, _ = model(idx)
+    model.cfg = replace(cfg, logit_softcap=0.0)
+    scaled, _ = model(idx)
+    delta = float((plain - scaled).abs().max())
+    assert delta > 0.0, "embedding scale had no effect"
+    return {
+        "softcap_formula_err": formula_err,
+        "max_logit": round(float(capped.abs().max()), 6),
+        "embed_scale_delta": round(delta, 6),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -124,6 +203,23 @@ def t_chunked_loss_ignore_index():
     rel = abs(float(fast) - float(naive)) / max(1e-9, abs(float(naive)))
     assert rel < 1e-5, f"{float(fast)} vs {float(naive)}"
     return {"naive": round(float(naive), 6), "chunked": round(float(fast), 6)}
+
+
+def t_chunked_loss_softcap():
+    """The soft-capped loss must equal naive CE on soft-capped logits."""
+    torch.manual_seed(23)
+    V, T, D = 53, 32, 16
+    hidden = torch.randn(2, T, D)
+    weight = torch.randn(V, D)
+    targets = torch.randint(0, V, (2, T))
+    cap = 3.0
+    logits = torch.nn.functional.linear(hidden, weight)
+    capped = cap * torch.tanh(logits / cap)
+    naive = torch.nn.functional.cross_entropy(capped.view(-1, V), targets.view(-1))
+    fast = chunked_lm_loss(hidden, weight, targets, logit_budget=64, softcap=cap)
+    rel = abs(float(fast) - float(naive)) / max(1e-9, abs(float(naive)))
+    assert rel < 1e-5, f"softcap loss {float(fast)} vs {float(naive)} rel={rel}"
+    return {"naive": round(float(naive), 6), "chunked": round(float(fast), 6), "rel": rel}
 
 
 # ---------------------------------------------------------------------------
@@ -204,6 +300,43 @@ def t_sdpa_bool_mask_semantics():
     err2 = float((a - b).abs().max())
     assert err2 < 1e-12, f"bool causal mask != is_causal ({err2})"
     return {"all_true_err": err, "causal_equiv_err": err2}
+
+
+def t_gqa_equivalence():
+    """Native SDPA GQA must equal materialised K/V repeats, end to end."""
+    from dataclasses import replace
+
+    torch.manual_seed(24)
+    B, H, KV, T, D = 2, 8, 2, 7, 16
+    q = torch.randn(B, H, T, D)
+    k = torch.randn(B, KV, T, D)
+    v = torch.randn(B, KV, T, D)
+    rep = H // KV
+    want = torch.nn.functional.scaled_dot_product_attention(
+        q, k.repeat_interleave(rep, dim=1), v.repeat_interleave(rep, dim=1), is_causal=True
+    )
+    got = torch.nn.functional.scaled_dot_product_attention(
+        q, k, v, is_causal=True, enable_gqa=True
+    )
+    kernel_err = float((got - want).abs().max())
+    assert kernel_err < 1e-6, f"GQA kernel mismatch {kernel_err}"
+
+    cfg = _micro()
+    torch.manual_seed(25)
+    native = KislapTorch(replace(cfg, use_gqa_sdpa=True))
+    materialised = KislapTorch(replace(cfg, use_gqa_sdpa=False))
+    materialised.load_state_dict(native.state_dict())
+    idx = torch.randint(0, cfg.vocab_size, (1, cfg.max_seq_len))
+    with torch.no_grad():
+        a, _ = native(idx)
+        b, _ = materialised(idx)
+    model_err = float((a - b).abs().max())
+    assert model_err < 1e-6, f"model-level GQA mismatch {model_err}"
+    return {
+        "kernel_err": kernel_err,
+        "model_err": model_err,
+        "native_backend": not native.blocks[0].attn._gqa_unavailable,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -335,6 +468,39 @@ def t_muon_matches_reference():
     return {"step1_err": err1, "step2_err": err2}
 
 
+def t_optimizer_groups():
+    """Embeddings must be excluded from weight decay; every param appears once."""
+    from dataclasses import replace
+
+    cfg = _micro()
+    model = KislapTorch(cfg)
+    groups = model.optimizer_groups()
+    assert "embed.weight" in groups["adamw_no_decay"], groups["adamw_no_decay"]
+    assert all("embed" not in n for n in groups["muon"])
+    assert "blocks.0.attn.wq.weight" in groups["muon"]
+    assert "blocks.0.attn_norm.weight" in groups["adamw_no_decay"]
+    total = sum(len(v) for v in groups.values())
+    assert total == len(list(model.parameters())), (total, len(list(model.parameters())))
+
+    muon, adamw = model.configure_optimizers(0.01, 0.001, 0.1)
+    assert muon.param_groups[0]["weight_decay"] == 0.1, "Muon lost weight decay"
+    assert all(g["weight_decay"] == 0.0 for g in adamw.param_groups), "norms/embeds decayed"
+    assert sum(len(g["params"]) for g in adamw.param_groups) == len(groups["adamw_no_decay"])
+
+    untied = KislapTorch(replace(cfg, tie_embeddings=False))
+    assert "lm_head.weight" in untied.optimizer_groups()["adamw_no_decay"]
+    # ...with an untied head *and* the ablation flag, the head is decayed.
+    decayed = KislapTorch(replace(cfg, tie_embeddings=False, wd_exclude_embeddings=False))
+    assert "lm_head.weight" in decayed.optimizer_groups()["adamw_decay"]
+    _, d_opt = decayed.configure_optimizers(0.01, 0.001, 0.1)
+    assert sorted(g["weight_decay"] for g in d_opt.param_groups) == [0.0, 0.1]
+    return {
+        "groups": {k: len(v) for k, v in groups.items()},
+        "muon_wd": muon.param_groups[0]["weight_decay"],
+        "adamw_wd": sorted({g["weight_decay"] for g in adamw.param_groups}),
+    }
+
+
 # ---------------------------------------------------------------------------
 # G. shard loading
 # ---------------------------------------------------------------------------
@@ -385,16 +551,21 @@ def t_tokenizer():
 CHECKS = [
     ("A1_param_count", t_param_count),
     ("A2_forward_backward", t_forward_backward),
+    ("A3_zero_init_residual", t_zero_init_residual),
+    ("A4_embed_scale_softcap", t_embed_scale_and_softcap),
     ("B1_chunked_loss", t_chunked_loss_matches_naive),
     ("B2_ignore_index", t_chunked_loss_ignore_index),
+    ("B3_softcap_loss", t_chunked_loss_softcap),
     ("C1_rope_parity", t_rope_matches_reference),
     ("C2_mask_parity", t_mask_matches_reference),
     ("D1_sdpa_is_causal", t_sdpa_is_causal),
     ("D2_sdpa_bool_mask", t_sdpa_bool_mask_semantics),
+    ("D3_gqa_equivalence", t_gqa_equivalence),
     ("E1_checkpoint_equiv", t_checkpointing_equivalence),
     ("F1_loss_decreases", t_training_reduces_loss),
     ("F2_muon_descends", t_muon_step_descends),
     ("F3_muon_reference", t_muon_matches_reference),
+    ("F4_optimizer_groups", t_optimizer_groups),
     ("G1_shard_loader", t_shard_loader),
     ("H1_tokenizer", t_tokenizer),
 ]

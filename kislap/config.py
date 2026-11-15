@@ -53,6 +53,16 @@ class KislapConfig:
     use_ple: bool = False
     use_attention_sinks: bool = False
 
+    # ---- evidence-backed upgrades ----------------------------------------
+    # Each of these is justified in docs/research/architecture-upgrade-2026-11.md
+    # and pinned by a kaggle-selftest check. Defaults are the *safe* settings:
+    # free wins on, distribution-changing knobs off until the ablation says so.
+    zero_init_residual: bool = True   # zero-init wo/w2 (modded-nanogpt: large win)
+    wd_exclude_embeddings: bool = True  # SmolLM3 ablation: stabilises training
+    use_gqa_sdpa: bool = True         # native SDPA GQA (no K/V repeat materialisation)
+    embed_scale: float = 0.0          # 0 = off; sqrt(dim) is the Gemma-3 setting
+    logit_softcap: float = 0.0        # 0 = off; 30.0 is the modded-nanogpt setting
+
     def __post_init__(self) -> None:
         if self.dim != self.n_heads * self.head_dim:
             raise ValueError(
@@ -80,7 +90,7 @@ class KislapConfig:
         return self.nope_every > 0 and (layer_idx + 1) % self.nope_every == 0
 
     def param_count(self) -> int:
-        """Total parameters, counting tied embeddings once."""
+        """Total parameters; a tied embedding table is counted once."""
         d = self.dim
         kv_dim = self.n_kv_heads * self.head_dim
         attn = d * d + d * kv_dim + d * kv_dim + d * d  # q, k, v, o
@@ -88,13 +98,15 @@ class KislapConfig:
         norms = 2 * d
         qk_norm = 2 * self.head_dim if self.use_qk_norm else 0
         per_layer = attn + mlp + norms + qk_norm
-        emb = d * self.vocab_size  # counted once (tied or not)
+        emb = d * self.vocab_size
+        head = 0 if self.tie_embeddings else d * self.vocab_size
         final_norm = d
-        return per_layer * self.n_layers + emb + final_norm
+        return per_layer * self.n_layers + emb + head + final_norm
 
     @property
     def non_embedding_param_count(self) -> int:
-        return self.param_count() - self.dim * self.vocab_size
+        emb = self.dim * self.vocab_size * (1 if self.tie_embeddings else 2)
+        return self.param_count() - emb
 
     # ---- named presets ---------------------------------------------------
 
@@ -113,6 +125,20 @@ class KislapConfig:
             local_window=512,
             max_seq_len=8192,
         )
+
+    @classmethod
+    def nano_v2(cls) -> "KislapConfig":
+        """Nano with the two distribution-changing upgrades switched on.
+
+        Identical parameter count to ``KislapConfig()``; only the embedding
+        scale and the logit soft-cap differ. This is the candidate that the
+        M2 ablation ladder must beat before it replaces the default.
+        """
+        import math
+        from dataclasses import replace
+
+        base = cls()
+        return replace(base, embed_scale=math.sqrt(base.dim), logit_softcap=30.0)
 
     @classmethod
     def micro(cls) -> "KislapConfig":

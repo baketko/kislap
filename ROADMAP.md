@@ -20,10 +20,13 @@ Status legend: **done** · **active** · planned
 - [x] RoPE / mask parity with the stdlib oracle — verified (err 0.0)
 - [x] Gradient checkpointing is numerically equivalent — verified (grad diff 0.0)
 - [x] fp16 + GradScaler + Muon reduce loss on a T4
-- [x] Self-test kernel: 13/13 on Tesla T4
-- [ ] Tokenizer loss bake-off result (val bits/byte per candidate)
+- [x] Self-test kernel: 19/19 on Tesla T4 (zero-init identity, GQA equivalence,
+      optimizer groups, soft-cap loss)
+- [x] Architecture upgrades adopted (ADR 0004) + ablation ladder generator
+- [ ] Tokenizer loss bake-off result, vocabulary-fair (32k vs 48k re-run running)
 - [ ] Pilot data kernel: ≥1B tokens of uint16 shards
 - [ ] Pilot train kernel: stable 1k-step run, resumable checkpoint
+- [ ] Ablation ladder: 7 pilot variants at ≥1 token/param, winners frozen into Nano
 
 ## Non-goals (for now)
 

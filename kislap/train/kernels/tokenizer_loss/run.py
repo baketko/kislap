@@ -40,10 +40,17 @@ MIX = [
     ("code", "codeparrot/codeparrot-clean", None, 0.25),
     ("math", "open-web-math/open-web-math", None, 0.05),
 ]
-CORPUS_MB = 700
-VAL_TOKENS = 4_000_000
-TRAIN_TOKENS = 80_000_000
-STEPS = 1000
+CORPUS_MB = int(os.environ.get("KISLAP_CORPUS_MB", "700"))
+VAL_TOKENS = int(os.environ.get("KISLAP_VAL_TOKENS", "4000000"))
+TRAIN_TOKENS = int(os.environ.get("KISLAP_TRAIN_TOKENS", "80000000"))
+STEPS = int(os.environ.get("KISLAP_STEPS", "1000"))
+_only = os.environ.get("KISLAP_TOKENIZERS", "")
+if _only:
+    # Cheap decisive re-runs: e.g. KISLAP_TOKENIZERS=bpe32k,bpe48k
+    _wanted = {n.strip() for n in _only.split(",") if n.strip()}
+    CANDIDATES = [c for c in CANDIDATES if c[0] in _wanted]
+    if not CANDIDATES:
+        raise SystemExit(f"no known tokenizer in {_only!r}")
 WORK = "/kaggle/working"
 
 

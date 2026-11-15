@@ -108,5 +108,29 @@ class TestReference(unittest.TestCase):
         self.assertEqual(len(logits[0]), 16)
 
 
+class TestReferenceUpgrades(unittest.TestCase):
+    def test_softcap_bounds_logits(self):
+        from dataclasses import replace
+
+        base = KislapConfig.micro()
+        cfg = replace(base, logit_softcap=0.05)
+        logits = ReferenceKislap(cfg, seed=1).forward([[1, 2, 3, 4]])
+        flat = [v for row in logits[0] for v in row]
+        self.assertLessEqual(max(abs(v) for v in flat), 0.05 + 1e-12)
+
+    def test_embed_scale_changes_output(self):
+        from dataclasses import replace
+
+        base = KislapConfig.micro()
+        a = ReferenceKislap(replace(base, embed_scale=1.0), seed=2).forward([[1, 2, 3, 4]])
+        b = ReferenceKislap(
+            replace(base, embed_scale=math.sqrt(base.dim)), seed=2
+        ).forward([[1, 2, 3, 4]])
+        diff = max(
+            abs(x - y) for ra, rb in zip(a[0], b[0]) for x, y in zip(ra, rb)
+        )
+        self.assertGreater(diff, 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

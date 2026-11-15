@@ -8,6 +8,7 @@
 | [`AUDIT.md`](AUDIT.md) | Deep audit: what was verified, what was broken, what is still risky |
 | [`decisions/`](decisions/) | ADRs — every irreversible choice with its rationale |
 | [`research/`](research/) | Intel reports (architecture, tokenizer, licenses, data) |
+| [`research/architecture-upgrade-2026-11.md`](research/architecture-upgrade-2026-11.md) | What actually moves a 275M model, ranked, with the ablation plan |
 
 ## Reading order for a new contributor
 

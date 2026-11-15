@@ -1,0 +1,31 @@
+{
+  "name": "kislap-pilot-wide",
+  "vocab_size": 48000,
+  "dim": 576,
+  "n_layers": 8,
+  "n_heads": 9,
+  "n_kv_heads": 3,
+  "head_dim": 64,
+  "ffn_hidden": 1312,
+  "rms_norm_eps": 1e-06,
+  "rope_theta": 1000000.0,
+  "local_window": 512,
+  "max_seq_len": 8192,
+  "tie_embeddings": true,
+  "use_qk_norm": true,
+  "nope_every": 4,
+  "layer_pattern": [
+    "local",
+    "local",
+    "local",
+    "global"
+  ],
+  "use_cross_layer_kv": false,
+  "use_ple": false,
+  "use_attention_sinks": false,
+  "zero_init_residual": true,
+  "wd_exclude_embeddings": true,
+  "use_gqa_sdpa": true,
+  "embed_scale": 0.0,
+  "logit_softcap": 0.0
+}

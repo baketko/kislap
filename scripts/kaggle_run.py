@@ -39,6 +39,12 @@ def main() -> int:
         help="do not download output files (multi-GB shards); fetch the log only",
     )
     parser.add_argument(
+        "--ablation",
+        default=None,
+        metavar="NAME_OR_PATH",
+        help="inject ablations/<NAME>.json as KISLAP_CONFIG_JSON",
+    )
+    parser.add_argument(
         "--bundle",
         default="",
         help="comma-separated repo-relative module paths to embed into the kernel "
@@ -98,6 +104,15 @@ def main() -> int:
             kernel_sources=args.kernel_source,
         )
         code = py_files[0].read_text(encoding="utf-8")
+        if args.ablation:
+            abl_path = Path(args.ablation)
+            if not abl_path.exists():
+                abl_path = ROOT / "ablations" / f"{args.ablation}.json"
+            if not abl_path.exists():
+                print(f"ablation config not found: {args.ablation}")
+                return 2
+            args.env.append("KISLAP_CONFIG_JSON=" + abl_path.read_text(encoding="utf-8"))
+            print("ablation:", abl_path)
         if args.env:
             prefix = ["import os as _kislap_os"]
             for item in args.env:

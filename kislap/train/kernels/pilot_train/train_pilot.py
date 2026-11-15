@@ -54,11 +54,13 @@ def main() -> int:
         return 4
 
     steps = int(os.environ.get("KISLAP_STEPS", "300"))
+    preset = os.environ.get("KISLAP_PRESET", "pilot")
+    seq_len = os.environ.get("KISLAP_SEQ_LEN", "1024")
     argv = [
         "--data-dir", data_dir,
         "--out-dir", "/kaggle/working/run",
-        "--preset", "pilot",
-        "--seq-len", "1024",
+        "--preset", preset,
+        "--seq-len", seq_len,
         "--batch-size", "8",
         "--grad-accum", "8",
         "--grad-checkpointing",
@@ -72,6 +74,14 @@ def main() -> int:
         "--eval-every", "100",
         "--val-batches", "4",
     ]
+    # Ablation configs travel as JSON in an env var (kaggle_run --ablation).
+    cfg_json = os.environ.get("KISLAP_CONFIG_JSON")
+    if cfg_json:
+        path = "/kaggle/working/ablation.json"
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(cfg_json)
+        argv += ["--config-json", path]
+        print("ablation config:", cfg_json.replace("\n", " ")[:240], flush=True)
     if val_dir:
         argv += ["--val-data-dir", val_dir]
     print("pretrain argv:", argv, flush=True)

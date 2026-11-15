@@ -63,18 +63,23 @@ the evidence behind "all green" — not a claim of perfection.
 | A16 | med | `model_torch.py` | Muon diverged from the reference: raw-sum momentum instead of EMA, no Nesterov, Newton–Schulz run in fp16 (overflow risk), no weight-decay hook | EMA + Nesterov + fp32 NS + optional decoupled wd, per `KellerJordan/modded-nanogpt` (DeepWiki); selftest `F3` pins the exact step |
 | A17 | med | `tokenizer_loss` kernel | Every candidate was trained with a 48k vocabulary, so the 32k tokenizer was scored against 16k unused embedding rows (unfair comparison) | `pretrain --vocab-size` override; the kernel now builds each model for its tokenizer's exact vocab |
 | A18 | med | `pilot_data` kernel | No validation split (the pilot would validate on training text) and no EOS between documents | per-source held-out val mix (`val/val_00000.bin`, same 50/20/25/5 ratios) + `<|eos|>` after each document |
+| A19 | **high** | `model_torch.py` | After the optimizer split, `--weight-decay 0.1` reached **nothing**: every 2D non-embedding weight goes to Muon, and embeddings/norms were put in a zero-decay AdamW group. The flag was a silent no-op | decoupled weight decay now rides on Muon; embeddings and norms stay at 0. Selftest `F4` asserts `muon.weight_decay == 0.1` and that no AdamW group decays |
+| A20 | med | `config.py` | `param_count()` counted a tied embedding once even with `tie_embeddings=False`, so the untied ablation looked parameter-free | head is counted when untied; `non_embedding_param_count` subtracts both tables. Test pins `+dim*vocab` |
+| A21 | low | `selftest` | My own first invariant for zero-init was wrong ("loss == ln(vocab)"); a zero-init block is an **identity**, not a zero map, so the output is the 0-layer model | `A3` now asserts the stack equals `final_norm(embed(x)) @ embed.T` to < 1e-6 and reports the delta from the uniform prior |
 
 ## Verification runs
 
 ```
-selftest (T4, torch 2.11.0+cu130): 14/14 passed
-  A1 params 52,768,512           A2 fwd/bwd all grads
+selftest (T4, torch 2.11.0+cu130): 19/19 passed
+  A1 params 52,768,512           A2 fwd/bwd all grads after 1 step
+  A3 zero-init identity err 0.0  A4 softcap formula 0.0, embed scale effective
   B1 chunked vs naive rel 6e-8   B2 ignore_index exact
-  C1 rope err 0.0                C2 mask parity all positions
-  D1 is_causal err 2.2e-16       D2 bool-mask exact
-  E1 ckpt grad diff 0.0          F1 fp16 loss 5.5414 -> 5.3346
-  F2 muon 0.9124 -> 0.7461       F3 muon matches reference step
-  G1 shards shift OK
+  B3 softcap loss rel 0.0        C1 rope err 0.0
+  C2 mask parity all positions   D1 is_causal err 2.2e-16
+  D2 bool-mask exact             D3 GQA kernel+model err 0.0 (native backend)
+  E1 ckpt grad diff 0.0          F1 fp16 loss 5.5471 -> 5.3209
+  F2 muon 0.9124 -> 0.7461       F3 muon matches reference step 1.2e-7
+  F4 muon wd 0.1, adamw wd 0.0   G1 shards shift OK
   H1 tokenizer vocab 48000, 3.81 chars/token, roundtrip exact
 ```
 
@@ -91,7 +96,11 @@ selftest (T4, torch 2.11.0+cu130): 14/14 passed
 5. **Streaming shard order** — `datasets` streaming walks shards in order, so a
    fixed byte budget samples the first shards of each source. Acceptable for the
    pilot; the real run must shuffle shards (`IterableDataset.shuffle`).
-6. **Tokenizer choice is not final** — compression alone does not decide it; the
-   `tokenizer_loss` kernel (val bpb on identical text) is the decider.
+6. **Tokenizer choice is not final** — measured bake-off (1000 steps, same
+   text): bpe48k 1.2844 val_bpb, bpe32k 1.3047, bpe48k_nopretok 1.3657. The 32k
+   run predates the per-vocabulary fix, and its handicap (≤0.135 bpb) exceeds
+   the measured gap, so a fair re-run decides. Note that compression alone
+   ranks the candidates *backwards*: the best-compressing tokenizer is the
+   worst model.
 7. **No CI** — the repo has no remote yet; `scripts/check.sh` is the gate to wire in
    when one exists.

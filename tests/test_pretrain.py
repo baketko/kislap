@@ -25,6 +25,34 @@ class TestConfigFromArgs(unittest.TestCase):
 
         self.assertEqual(_config_from_args(self._args()).vocab_size, 48000)
 
+    def test_nano_v2_preset(self):
+        from kislap.train.pretrain import _config_from_args
+
+        cfg = _config_from_args(self._args(preset="nano_v2"))
+        self.assertEqual(cfg.logit_softcap, 30.0)
+        self.assertGreater(cfg.embed_scale, 0.0)
+
+    def test_ablation_flags(self):
+        from kislap.train.pretrain import _config_from_args
+
+        args = self._args(
+            untie_embeddings=True,
+            no_zero_init=True,
+            no_wd_exclude_embeddings=True,
+            no_gqa_sdpa=True,
+            embed_scale=32.0,
+            logit_softcap=30.0,
+            local_window=512,
+        )
+        cfg = _config_from_args(args)
+        self.assertFalse(cfg.tie_embeddings)
+        self.assertFalse(cfg.zero_init_residual)
+        self.assertFalse(cfg.wd_exclude_embeddings)
+        self.assertFalse(cfg.use_gqa_sdpa)
+        self.assertEqual(cfg.embed_scale, 32.0)
+        self.assertEqual(cfg.logit_softcap, 30.0)
+        self.assertEqual(cfg.local_window, 512)
+
 
 class TestBitsPerByte(unittest.TestCase):
     def test_conversion(self):

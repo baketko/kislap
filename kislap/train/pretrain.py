@@ -112,14 +112,31 @@ def _config_from_args(args) -> KislapConfig:
         cfg = KislapConfig.pilot()
     elif args.preset == "nano":
         cfg = KislapConfig()
+    elif args.preset == "nano_v2":
+        cfg = KislapConfig.nano_v2()
     elif args.preset == "micro":
         cfg = KislapConfig.micro()
     else:
         raise ValueError(f"unknown preset: {args.preset}")
-    if args.vocab_size:
-        # Tokenizer comparisons must build the model for *that* vocabulary;
-        # a 48k head scoring a 32k tokenizer is not a fair comparison.
-        cfg = replace(cfg, vocab_size=int(args.vocab_size))
+    # Ablation overrides. Tokenizer comparisons must build the model for
+    # *that* vocabulary; a 48k head scoring a 32k tokenizer is not fair.
+    overrides = {}
+    if getattr(args, "vocab_size", 0):
+        overrides["vocab_size"] = int(args.vocab_size)
+    for flag in ("embed_scale", "logit_softcap", "local_window"):
+        value = getattr(args, flag, None)
+        if value is not None:
+            overrides[flag] = value
+    if getattr(args, "untie_embeddings", False):
+        overrides["tie_embeddings"] = False
+    if getattr(args, "no_zero_init", False):
+        overrides["zero_init_residual"] = False
+    if getattr(args, "no_wd_exclude_embeddings", False):
+        overrides["wd_exclude_embeddings"] = False
+    if getattr(args, "no_gqa_sdpa", False):
+        overrides["use_gqa_sdpa"] = False
+    if overrides:
+        cfg = replace(cfg, **overrides)
     return cfg
 
 
@@ -136,7 +153,8 @@ def train(args) -> int:
 
     model = KislapTorch(cfg, grad_checkpointing=args.grad_checkpointing).to(device)
     n_params = model.num_params()
-    print(json.dumps({"event": "model", "params": n_params, "device": device}), flush=True)
+    print(json.dumps({"event": "model", "params": n_params, "device": device,
+                      "config": asdict(cfg)}), flush=True)
 
     muon, adamw = model.configure_optimizers(
         lr_matrix=args.lr_matrix, lr_other=args.lr_other, weight_decay=args.weight_decay
@@ -265,10 +283,23 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--bytes-per-token", type=float, default=0.0,
                         help="when set, val events include vocab-invariant val_bpb")
     parser.add_argument("--out-dir", default="/kaggle/working/run")
-    parser.add_argument("--preset", default="pilot", choices=["pilot", "nano", "micro"])
+    parser.add_argument("--preset", default="pilot", choices=["pilot", "nano", "nano_v2", "micro"])
     parser.add_argument("--config-json", default=None, help="path to JSON config (overrides preset)")
     parser.add_argument("--vocab-size", type=int, default=0,
                         help="override the preset vocabulary (must match the tokenizer)")
+    parser.add_argument("--embed-scale", type=float, default=None,
+                        help="scale embeddings after lookup (0 disables; sqrt(dim) is Gemma)")
+    parser.add_argument("--logit-softcap", type=float, default=None,
+                        help="soft-cap logits (0 disables; 30.0 is the modded-nanogpt setting)")
+    parser.add_argument("--local-window", type=int, default=None,
+                        help="override the sliding-window size")
+    parser.add_argument("--untie-embeddings", action="store_true")
+    parser.add_argument("--no-zero-init", action="store_true",
+                        help="disable zero-init of wo/w2 (ablation)")
+    parser.add_argument("--no-wd-exclude-embeddings", action="store_true",
+                        help="apply weight decay to embeddings (ablation)")
+    parser.add_argument("--no-gqa-sdpa", action="store_true",
+                        help="materialise K/V repeats instead of native SDPA GQA")
     parser.add_argument("--seq-len", type=int, default=2048)
     parser.add_argument("--batch-size", type=int, default=8, help="per-device micro batch")
     parser.add_argument("--grad-accum", type=int, default=4)

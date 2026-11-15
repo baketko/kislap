@@ -1,4 +1,5 @@
 """Tests for the architecture blueprint and its derived numbers."""
+import math
 import unittest
 
 from kislap.config import SPECIAL_TOKENS, KislapConfig
@@ -49,6 +50,31 @@ class TestConfig(unittest.TestCase):
             self.assertIn(key, SPECIAL_TOKENS)
             token = SPECIAL_TOKENS[key]
             self.assertTrue(token.startswith("<|") or token.startswith("</|"))
+
+    def test_upgrade_defaults_are_safe(self):
+        cfg = KislapConfig()
+        self.assertTrue(cfg.zero_init_residual)
+        self.assertTrue(cfg.wd_exclude_embeddings)
+        self.assertTrue(cfg.use_gqa_sdpa)
+        self.assertEqual(cfg.embed_scale, 0.0)
+        self.assertEqual(cfg.logit_softcap, 0.0)
+
+    def test_nano_v2_same_size(self):
+        base = KislapConfig()
+        v2 = KislapConfig.nano_v2()
+        self.assertEqual(v2.param_count(), base.param_count())
+        self.assertAlmostEqual(v2.embed_scale, math.sqrt(base.dim))
+        self.assertEqual(v2.logit_softcap, 30.0)
+
+    def test_untied_counts_head(self):
+        from dataclasses import replace
+
+        base = KislapConfig()
+        untied = replace(base, tie_embeddings=False)
+        self.assertEqual(
+            untied.param_count(), base.param_count() + base.dim * base.vocab_size
+        )
+        self.assertEqual(untied.non_embedding_param_count, base.non_embedding_param_count)
 
 
 if __name__ == "__main__":

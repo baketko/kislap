@@ -152,6 +152,8 @@ class ReferenceKislap:
             if any(not (0 <= t < cfg.vocab_size) for t in row):
                 raise ValueError("token id out of range")
             x = [list(self.embedding[t]) for t in row]
+            if cfg.embed_scale:
+                x = [[v * cfg.embed_scale for v in vec] for vec in x]
             for li in range(cfg.n_layers):
                 layer = self.layers[li]
                 # --- attention block ---
@@ -210,6 +212,10 @@ class ReferenceKislap:
             logits_rows: List[Vector] = []
             for p in range(seq):
                 xn = rms_norm(x[p], cfg.rms_norm_eps, self.final_norm)
-                logits_rows.append(self._linear(xn, self.embedding))
+                row_logits = self._linear(xn, self.embedding)
+                if cfg.logit_softcap:
+                    cap = cfg.logit_softcap
+                    row_logits = [cap * math.tanh(v / cap) for v in row_logits]
+                logits_rows.append(row_logits)
             out.append(logits_rows)
         return out

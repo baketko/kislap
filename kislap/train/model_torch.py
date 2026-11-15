@@ -91,8 +91,12 @@ def zeropower_via_newtonschulz5(g, steps: int = 5, eps: float = 1e-7):
 
 if torch is not None:
 
-    def _ce_chunk(hidden_chunk, weight, targets_chunk, ignore_index):
+    def _ce_chunk(hidden_chunk, weight, targets_chunk, ignore_index, softcap=0.0):
         logits = F.linear(hidden_chunk, weight)
+        if softcap:
+            # Gemma / modded-nanogpt soft-cap: bounds the logits, which keeps
+            # fp16 cross-entropy away from overflow and speeds up convergence.
+            logits = softcap * torch.tanh(logits.float() / softcap)
         return F.cross_entropy(
             logits.float(), targets_chunk, ignore_index=ignore_index, reduction="sum"
         )
@@ -103,6 +107,7 @@ if torch is not None:
         targets,
         ignore_index: int = -1,
         logit_budget: int = 32 * 1024 * 1024,
+        softcap: float = 0.0,
     ):
         """Token-mean cross-entropy without materialising (B*T, vocab) logits.
 
@@ -125,10 +130,10 @@ if torch is not None:
                 continue
             if hidden.requires_grad and _grad_checkpoint is not None:
                 part = _grad_checkpoint(
-                    _ce_chunk, h, weight, t, ignore_index, use_reentrant=False
+                    _ce_chunk, h, weight, t, ignore_index, softcap, use_reentrant=False
                 )
             else:
-                part = _ce_chunk(h, weight, t, ignore_index)
+                part = _ce_chunk(h, weight, t, ignore_index, softcap)
             total = part if total is None else total + part
             count += valid
         if total is None:
@@ -155,6 +160,8 @@ if torch is not None:
             self.head_dim = cfg.head_dim
             self.kind = kind
             self.nope = nope
+            self.use_gqa = bool(cfg.use_gqa_sdpa) and cfg.n_heads != cfg.n_kv_heads
+            self._gqa_unavailable = False
             self.wq = nn.Linear(cfg.dim, cfg.n_heads * cfg.head_dim, bias=False)
             self.wk = nn.Linear(cfg.dim, cfg.n_kv_heads * cfg.head_dim, bias=False)
             self.wv = nn.Linear(cfg.dim, cfg.n_kv_heads * cfg.head_dim, bias=False)
@@ -178,16 +185,25 @@ if torch is not None:
             q = q.transpose(1, 2)  # (B, H, T, D)
             k = k.transpose(1, 2)
             v = v.transpose(1, 2)
+            kwargs = {"is_causal": True} if self.kind == "global" else {"attn_mask": mask}
             rep = self.n_heads // self.n_kv
-            if rep > 1:
-                k = k.repeat_interleave(rep, dim=1)
-                v = v.repeat_interleave(rep, dim=1)
-            if self.kind == "global":
-                # Plain causal: is_causal=True keeps the flash-attention backend
-                # (an explicit bool mask would drop SDPA to the math kernel).
-                y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            # Native GQA avoids materialising K/V repeats (memory + bandwidth).
+            # Falls back to repeat_interleave on backends that reject it.
+            if self.use_gqa and not self._gqa_unavailable:
+                try:
+                    y = F.scaled_dot_product_attention(q, k, v, enable_gqa=True, **kwargs)
+                except (RuntimeError, NotImplementedError):
+                    self._gqa_unavailable = True
+                    y = None
+                if y is None:
+                    k = k.repeat_interleave(rep, dim=1)
+                    v = v.repeat_interleave(rep, dim=1)
+                    y = F.scaled_dot_product_attention(q, k, v, **kwargs)
             else:
-                y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+                if rep > 1:
+                    k = k.repeat_interleave(rep, dim=1)
+                    v = v.repeat_interleave(rep, dim=1)
+                y = F.scaled_dot_product_attention(q, k, v, **kwargs)
             y = y.transpose(1, 2).contiguous().view(B, T, -1)
             return self.wo(y)
 
@@ -230,6 +246,13 @@ if torch is not None:
                 self.lm_head = nn.Linear(cfg.dim, cfg.vocab_size, bias=False)
             self._rope_cache: dict = {}
             self.apply(self._init_weights)
+            if cfg.zero_init_residual:
+                # Start every block as an identity map. The residual stream is
+                # exactly zero at init, so the first loss equals ln(vocab) and
+                # the output projections receive a clean gradient signal.
+                for block in self.blocks:
+                    nn.init.zeros_(block.attn.wo.weight)
+                    nn.init.zeros_(block.mlp.w2.weight)
 
         @staticmethod
         def _init_weights(module):
@@ -261,6 +284,10 @@ if torch is not None:
             if T > cfg.max_seq_len:
                 raise ValueError(f"seq {T} exceeds max_seq_len {cfg.max_seq_len}")
             x = self.embed(idx)
+            if cfg.embed_scale:
+                # Gemma-3 style: keep the residual stream at a fixed magnitude
+                # instead of letting it grow with the embedding table.
+                x = x * cfg.embed_scale
             cos, sin = self._rope(T, idx.device)
             masks = self._masks(T, idx.device)
             for block in self.blocks:
@@ -275,9 +302,13 @@ if torch is not None:
             out_weight = self.embed.weight if self.tie_embeddings else self.lm_head.weight
             want_logits = return_logits or targets is None
             logits = F.linear(x, out_weight) if want_logits else None
+            if logits is not None and cfg.logit_softcap:
+                logits = cfg.logit_softcap * torch.tanh(logits / cfg.logit_softcap)
             loss = None
             if targets is not None:
-                loss = chunked_lm_loss(x, out_weight, targets, ignore_index=-1)
+                loss = chunked_lm_loss(
+                    x, out_weight, targets, ignore_index=-1, softcap=cfg.logit_softcap
+                )
             return logits, loss
 
         # ---- helpers -----------------------------------------------------
@@ -288,21 +319,49 @@ if torch is not None:
                 total -= self.embed.weight.numel()
             return total
 
-        def configure_optimizers(self, lr_matrix: float, lr_other: float, weight_decay: float):
-            """Muon for 2D hidden weights, AdamW for embeddings/norms/scalars."""
-            matrix_params = []
-            other_params = []
+        def _split_params(self):
+            """(muon matrices, adamw-with-decay, adamw-no-decay) name/param pairs."""
+            matrix, decay, no_decay = [], [], []
             for name, p in self.named_parameters():
                 if not p.requires_grad:
                     continue
-                if p.ndim == 2 and "embed" not in name and "lm_head" not in name:
-                    matrix_params.append(p)
+                is_embed = "embed" in name or "lm_head" in name
+                if p.ndim == 2 and not is_embed:
+                    matrix.append((name, p))
+                elif p.ndim < 2 or (self.cfg.wd_exclude_embeddings and is_embed):
+                    no_decay.append((name, p))
                 else:
-                    other_params.append(p)
-            muon = Muon(matrix_params, lr=lr_matrix, momentum=0.95)
-            adamw = torch.optim.AdamW(
-                other_params, lr=lr_other, betas=(0.9, 0.95), weight_decay=weight_decay
+                    decay.append((name, p))
+            return matrix, decay, no_decay
+
+        def optimizer_groups(self) -> dict:
+            """Names per optimizer group — asserted by the selftest."""
+            matrix, decay, no_decay = self._split_params()
+            return {
+                "muon": [n for n, _ in matrix],
+                "adamw_decay": [n for n, _ in decay],
+                "adamw_no_decay": [n for n, _ in no_decay],
+            }
+
+        def configure_optimizers(self, lr_matrix: float, lr_other: float, weight_decay: float):
+            """Muon for 2D hidden weights, AdamW for embeddings/norms/scalars.
+
+            Weight decay rides on **Muon** for the block matrices (decoupled,
+            the reference's hook) and is zero for embeddings and norms: decaying
+            the token table shrinks rare-token vectors toward zero and was
+            measured to destabilise training (SmolLM3 ablation).
+            """
+            matrix, decay, no_decay = self._split_params()
+            muon = Muon(
+                [p for _, p in matrix], lr=lr_matrix, momentum=0.95,
+                weight_decay=weight_decay,
             )
+            groups = []
+            if decay:
+                groups.append({"params": [p for _, p in decay], "weight_decay": weight_decay})
+            if no_decay:
+                groups.append({"params": [p for _, p in no_decay], "weight_decay": 0.0})
+            adamw = torch.optim.AdamW(groups, lr=lr_other, betas=(0.9, 0.95))
             return muon, adamw
 
     class Muon(torch.optim.Optimizer):
