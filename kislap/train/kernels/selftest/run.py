@@ -302,6 +302,39 @@ def t_muon_step_descends():
     return {"first": round(losses[0], 5), "last": round(losses[-1], 5)}
 
 
+def t_muon_matches_reference():
+    """Muon must implement EMA + Nesterov + NS5 + sqrt(rows/cols) exactly."""
+    torch.manual_seed(9)
+    from kislap.train.model_torch import Muon, zeropower_via_newtonschulz5
+
+    rows, cols = 8, 12
+    lr, mu = 0.05, 0.9
+    p0 = torch.randn(rows, cols)
+    g1 = torch.randn(rows, cols)
+    g2 = torch.randn(rows, cols)
+    p = torch.nn.Parameter(p0.clone())
+    opt = Muon([p], lr=lr, momentum=mu, nesterov=True)
+
+    scale = max(1.0, rows / cols) ** 0.5
+
+    p.grad = g1.clone()
+    opt.step()
+    buf = (1 - mu) * g1
+    upd = torch.lerp(g1, buf, mu)
+    want1 = p0 - lr * zeropower_via_newtonschulz5(upd) * scale
+    err1 = float((p.detach() - want1).abs().max())
+
+    p.grad = g2.clone()
+    opt.step()
+    buf = (1 - mu) * g2 + mu * buf
+    upd = torch.lerp(g2, buf, mu)
+    want2 = want1 - lr * zeropower_via_newtonschulz5(upd) * scale
+    err2 = float((p.detach() - want2).abs().max())
+
+    assert err1 < 1e-5 and err2 < 1e-5, f"muon mismatch {err1}, {err2}"
+    return {"step1_err": err1, "step2_err": err2}
+
+
 # ---------------------------------------------------------------------------
 # G. shard loading
 # ---------------------------------------------------------------------------
@@ -361,6 +394,7 @@ CHECKS = [
     ("E1_checkpoint_equiv", t_checkpointing_equivalence),
     ("F1_loss_decreases", t_training_reduces_loss),
     ("F2_muon_descends", t_muon_step_descends),
+    ("F3_muon_reference", t_muon_matches_reference),
     ("G1_shard_loader", t_shard_loader),
     ("H1_tokenizer", t_tokenizer),
 ]

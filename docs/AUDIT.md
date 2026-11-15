@@ -39,6 +39,7 @@ the evidence behind "all green" — not a claim of perfection.
 | `BpeTrainer(vocab_size=N)` counts specials inside N | selftest `H1`: vocab == 48000 exactly |
 | Kaggle push is `POST /api/v1/kernels/push` | DeepWiki `Kaggle/kaggle-api` + live push |
 | HF `/upload/` is gone; `/commit/` takes NDJSON | huggingface_hub source (Context7) + live uploads |
+| Muon step = EMA momentum → Nesterov → NS5 → `sqrt(rows/cols)` scaling | modded-nanogpt reference (DeepWiki); selftest `F3` matches a hand-computed step to < 1e-5 |
 
 ## Findings and fixes
 
@@ -59,17 +60,19 @@ the evidence behind "all green" — not a claim of perfection.
 | A13 | low | `sandbox/t0.py` | Secrets named `*_API_KEY` / `*_PASSWORD` survived the env scrub | suffix deny-list + test |
 | A14 | low | `hf_hub.py` | Docstring still documented the dead `/upload/` route | corrected to `/commit/` NDJSON |
 | A15 | low | repo-wide | 6 dead imports, no lint gate | removed; `pyflakes` + `compileall` added to `check.sh` |
+| A16 | med | `model_torch.py` | Muon diverged from the reference: raw-sum momentum instead of EMA, no Nesterov, Newton–Schulz run in fp16 (overflow risk), no weight-decay hook | EMA + Nesterov + fp32 NS + optional decoupled wd, per `KellerJordan/modded-nanogpt` (DeepWiki); selftest `F3` pins the exact step |
 
 ## Verification runs
 
 ```
-selftest (T4, torch 2.11.0+cu130): 13/13 passed
+selftest (T4, torch 2.11.0+cu130): 14/14 passed
   A1 params 52,768,512           A2 fwd/bwd all grads
   B1 chunked vs naive rel 6e-8   B2 ignore_index exact
   C1 rope err 0.0                C2 mask parity all positions
   D1 is_causal err 2.2e-16       D2 bool-mask exact
   E1 ckpt grad diff 0.0          F1 fp16 loss 5.5414 -> 5.3346
-  F2 muon 0.9124 -> 0.7461       G1 shards shift OK
+  F2 muon 0.9124 -> 0.7461       F3 muon matches reference step
+  G1 shards shift OK
   H1 tokenizer vocab 48000, 3.81 chars/token, roundtrip exact
 ```
 

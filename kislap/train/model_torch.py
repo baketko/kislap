@@ -66,8 +66,15 @@ def build_attention_mask(seq_len: int, kind: str, window: int, device, dtype=Non
 
 
 def zeropower_via_newtonschulz5(g, steps: int = 5, eps: float = 1e-7):
-    """Newton–Schulz orthogonalization used by Muon."""
+    """Newton–Schulz orthogonalization used by Muon.
+
+    Runs in fp32 regardless of the gradient dtype: the iteration multiplies
+    matrices repeatedly, and fp16 overflows/underflows here (the reference
+    implementation deliberately uses a wide dtype too).
+    """
     assert g.ndim == 2
+    dtype = g.dtype
+    g = g.float()
     a, b, c = 3.4445, -4.7750, 2.0315
     x = g / (g.norm() + eps)
     transposed = g.size(0) > g.size(1)
@@ -79,7 +86,7 @@ def zeropower_via_newtonschulz5(g, steps: int = 5, eps: float = 1e-7):
         x = a * x + b_mat @ x
     if transposed:
         x = x.T
-    return x
+    return x.to(dtype)
 
 
 if torch is not None:
@@ -299,10 +306,33 @@ if torch is not None:
             return muon, adamw
 
     class Muon(torch.optim.Optimizer):
-        """Minimal Muon: momentum + Newton–Schulz orthogonalization for 2D weights."""
+        """Muon: momentum + Newton–Schulz orthogonalization for 2D weights.
 
-        def __init__(self, params, lr: float = 0.02, momentum: float = 0.95, ns_steps: int = 5):
-            super().__init__(params, dict(lr=lr, momentum=momentum, ns_steps=ns_steps))
+        Matches the reference implementation (KellerJordan/modded-nanogpt):
+        EMA momentum ``buf.lerp_(g, 1 - mu)``, optional Nesterov,
+        orthogonalized update scaled by ``max(1, rows/cols) ** 0.5``,
+        optional decoupled weight decay.
+        """
+
+        def __init__(
+            self,
+            params,
+            lr: float = 0.02,
+            momentum: float = 0.95,
+            ns_steps: int = 5,
+            nesterov: bool = True,
+            weight_decay: float = 0.0,
+        ):
+            super().__init__(
+                params,
+                dict(
+                    lr=lr,
+                    momentum=momentum,
+                    ns_steps=ns_steps,
+                    nesterov=nesterov,
+                    weight_decay=weight_decay,
+                ),
+            )
 
         @torch.no_grad()
         def step(self, closure=None):
@@ -314,16 +344,23 @@ if torch is not None:
                 lr = group["lr"]
                 momentum = group["momentum"]
                 ns_steps = group["ns_steps"]
+                nesterov = group["nesterov"]
+                weight_decay = group["weight_decay"]
                 for p in group["params"]:
                     if p.grad is None:
                         continue
                     g = p.grad
+                    if g.ndim != 2:
+                        raise ValueError(f"Muon expects 2D params, got shape {tuple(g.shape)}")
                     state = self.state[p]
                     if "momentum_buffer" not in state:
                         state["momentum_buffer"] = torch.zeros_like(g)
                     buf = state["momentum_buffer"]
-                    buf.mul_(momentum).add_(g)
-                    update = zeropower_via_newtonschulz5(buf, steps=ns_steps)
-                    update *= max(1.0, p.size(0) / p.size(1)) ** 0.5
-                    p.add_(update, alpha=-lr)
+                    buf.lerp_(g, 1 - momentum)
+                    update = torch.lerp(g, buf, momentum) if nesterov else buf
+                    update = zeropower_via_newtonschulz5(update, steps=ns_steps)
+                    update = update * max(1.0, p.size(0) / p.size(1)) ** 0.5
+                    if weight_decay:
+                        p.mul_(1 - lr * weight_decay)
+                    p.add_(update.to(p.dtype), alpha=-lr)
             return loss

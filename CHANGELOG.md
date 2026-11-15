@@ -29,6 +29,8 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
 - uint16 guard in the tokenizer-loss kernel.
 - `bakeoff.py` guarded-import `NameError`; dead imports removed.
 - NIM client retries connection resets; T0 scrubs `*_KEY`/`*_PASSWORD` env vars.
+- Muon now matches the reference implementation: EMA momentum, Nesterov, fp32
+  Newton–Schulz, optional decoupled weight decay (was raw-sum momentum, no Nesterov).
 
 ## [0.0.1] — 2026-11-11
 
