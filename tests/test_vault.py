@@ -51,5 +51,25 @@ class TestVault(unittest.TestCase):
             clean_tmp(tmp)
 
 
+class TestVaultPathOverride(unittest.TestCase):
+    def test_env_override(self):
+        import importlib
+        import os
+
+        from kislap.console import vault as vault_mod
+
+        old = os.environ.get("KISLAP_VAULT")
+        os.environ["KISLAP_VAULT"] = "/tmp/kislap-test-vault.json"
+        try:
+            reloaded = importlib.reload(vault_mod)
+            self.assertEqual(reloaded.VAULT_FILE, "/tmp/kislap-test-vault.json")
+        finally:
+            if old is None:
+                os.environ.pop("KISLAP_VAULT", None)
+            else:
+                os.environ["KISLAP_VAULT"] = old
+            importlib.reload(vault_mod)
+
+
 if __name__ == "__main__":
     unittest.main()

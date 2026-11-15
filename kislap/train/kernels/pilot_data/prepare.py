@@ -22,7 +22,7 @@ except ImportError:
 
 TOKENIZER_URL = os.environ.get(
     "KISLAP_TOKENIZER_URL",
-    "https://huggingface.co/caasiyatnilab/kislap-tokenizers/resolve/main/bpe48k.json",
+    "https://huggingface.co/Caasiyatnilab/kislap-tokenizers/resolve/main/bpe48k.json",
 )
 WORKDIR = "/kaggle/working"
 SHARD_TOKENS = 100_000_000  # ~200 MB per shard (uint16)
@@ -73,9 +73,11 @@ def main() -> int:
 
     shard_idx = 0
     buf = array("H")
+    val_buf = array("H")
     counts = {}
     shard_counts = []
     written_tokens = 0
+    eos_id = tok.token_to_id("<|eos|>")
 
     def flush_shard():
         nonlocal shard_idx, buf, written_tokens
@@ -101,31 +103,50 @@ def main() -> int:
 
     for group, dataset, config, share in MIX:
         quota = int(TARGET_TOKENS * share)
+        val_quota = int(VAL_TOKENS * share)
         got = 0
+        val_got = 0
         batch_texts = []
         batch_bytes = 0
         stream = iter_texts(dataset, config)
         for text in stream:
             batch_texts.append(text)
-            batch_bytes += len(text)
+            batch_bytes += len(text.encode("utf-8"))
             if batch_bytes < 8_000_000:
                 continue
             enc = tok.encode_batch(batch_texts)
             for e in enc:
-                add_ids(e.ids)
-            got += sum(len(e.ids) for e in enc)
+                ids = e.ids
+                if eos_id is not None:
+                    ids = ids + [eos_id]  # documents must not run together
+                # Hold out the *same mix* for validation, per source.
+                if val_got < val_quota:
+                    take = min(len(ids), val_quota - val_got)
+                    val_buf.extend(ids[:take])
+                    val_got += take
+                    ids = ids[take:]
+                if ids:
+                    add_ids(ids)
+                    got += len(ids)
             batch_texts, batch_bytes = [], 0
             if got >= quota:
                 break
         counts[group + ":" + dataset] = got
-        log(event="source_done", dataset=dataset, tokens=got, quota=quota)
+        log(event="source_done", dataset=dataset, tokens=got, val_tokens=val_got, quota=quota)
 
     flush_shard()
+    val_dir = os.path.join(WORKDIR, "val")
+    os.makedirs(val_dir, exist_ok=True)
+    val_path = os.path.join(val_dir, "val_00000.bin")
+    with open(val_path, "wb") as f:
+        val_buf.tofile(f)
+    log(event="val_shard", path=val_path, tokens=len(val_buf))
     meta = {
         "tokenizer_url": TOKENIZER_URL,
         "vocab_size": vocab,
         "target_tokens": TARGET_TOKENS,
         "written_tokens": written_tokens,
+        "val_tokens": len(val_buf),
         "shards": shard_counts,
         "source_tokens": counts,
         "elapsed_s": round(time.monotonic() - t0, 1),

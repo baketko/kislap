@@ -1,7 +1,8 @@
 """Credential vault: local, private storage for API keys.
 
 Design:
-- one JSON file at ``~/.kislap/vault.json``
+- one JSON file at ``~/.kislap/vault.json`` (override with ``KISLAP_VAULT``;
+  ``KISLAP_HOME`` moves the whole directory)
 - directory 0700, file 0600, atomic writes (tempfile + os.replace)
 - values are never logged, never printed by ``status()`` (lengths only)
 - encryption-at-rest is a later upgrade; permissions are the M0 guarantee
@@ -13,8 +14,8 @@ import os
 import tempfile
 from typing import Dict, List, Optional
 
-VAULT_DIR = os.path.join(os.path.expanduser("~"), ".kislap")
-VAULT_FILE = os.path.join(VAULT_DIR, "vault.json")
+VAULT_DIR = os.environ.get("KISLAP_HOME") or os.path.join(os.path.expanduser("~"), ".kislap")
+VAULT_FILE = os.environ.get("KISLAP_VAULT") or os.path.join(VAULT_DIR, "vault.json")
 
 
 class Vault:

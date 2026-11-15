@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish a file to a private HF repo (creates the repo if needed).
+"""Publish a file to an HF repo (creates it if needed; private by default).
 
 Usage:
   python3 scripts/hf_publish.py <repo_id> <local_file> \

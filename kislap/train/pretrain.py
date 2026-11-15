@@ -17,7 +17,7 @@ import json
 import math
 import os
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -107,14 +107,20 @@ class ShardLoader:
 def _config_from_args(args) -> KislapConfig:
     if args.config_json:
         raw = Path(args.config_json).read_text(encoding="utf-8")
-        return KislapConfig(**json.loads(raw))
-    if args.preset == "pilot":
-        return KislapConfig.pilot()
-    if args.preset == "nano":
-        return KislapConfig()
-    if args.preset == "micro":
-        return KislapConfig.micro()
-    raise ValueError(f"unknown preset: {args.preset}")
+        cfg = KislapConfig(**json.loads(raw))
+    elif args.preset == "pilot":
+        cfg = KislapConfig.pilot()
+    elif args.preset == "nano":
+        cfg = KislapConfig()
+    elif args.preset == "micro":
+        cfg = KislapConfig.micro()
+    else:
+        raise ValueError(f"unknown preset: {args.preset}")
+    if args.vocab_size:
+        # Tokenizer comparisons must build the model for *that* vocabulary;
+        # a 48k head scoring a 32k tokenizer is not a fair comparison.
+        cfg = replace(cfg, vocab_size=int(args.vocab_size))
+    return cfg
 
 
 def train(args) -> int:
@@ -261,6 +267,8 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--out-dir", default="/kaggle/working/run")
     parser.add_argument("--preset", default="pilot", choices=["pilot", "nano", "micro"])
     parser.add_argument("--config-json", default=None, help="path to JSON config (overrides preset)")
+    parser.add_argument("--vocab-size", type=int, default=0,
+                        help="override the preset vocabulary (must match the tokenizer)")
     parser.add_argument("--seq-len", type=int, default=2048)
     parser.add_argument("--batch-size", type=int, default=8, help="per-device micro batch")
     parser.add_argument("--grad-accum", type=int, default=4)

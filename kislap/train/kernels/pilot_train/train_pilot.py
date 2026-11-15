@@ -35,6 +35,14 @@ def main() -> int:
         return 3
     print("data dir:", data_dir)
 
+    # The data kernel writes a held-out mix to <data_dir>/val.
+    val_dir = os.path.join(os.path.dirname(data_dir.rstrip("/")), "val")
+    if not os.path.isdir(val_dir):
+        val_dir = os.path.join(data_dir, "val")
+    if not os.path.isdir(val_dir):
+        val_dir = None
+    print("val dir:", val_dir)
+
     try:
         import torch
 
@@ -64,6 +72,8 @@ def main() -> int:
         "--eval-every", "100",
         "--val-batches", "4",
     ]
+    if val_dir:
+        argv += ["--val-data-dir", val_dir]
     print("pretrain argv:", argv, flush=True)
     return pretrain.main(argv)
 

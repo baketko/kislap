@@ -7,6 +7,7 @@ Usage:
 """
 from __future__ import annotations
 
+import getpass
 import sys
 from pathlib import Path
 
@@ -22,7 +23,15 @@ def main(argv) -> int:
         print("usage: python3 scripts/set_credential.py <name>  # value on stdin")
         return 2
     name = argv[0]
-    value = sys.stdin.read().strip()
+    # Never echo a secret: getpass on a TTY, plain read when piped.
+    if sys.stdin.isatty():
+        try:
+            value = getpass.getpass(f"value for '{name}' (hidden): ")
+        except (EOFError, KeyboardInterrupt):
+            print("\naborted")
+            return 2
+    else:
+        value = sys.stdin.read().strip()
     if not value:
         print("error: empty value")
         return 2

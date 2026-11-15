@@ -6,6 +6,26 @@ import unittest
 from kislap.train.pretrain import bits_per_byte, wsd_lr
 
 
+class TestConfigFromArgs(unittest.TestCase):
+    def _args(self, **kw):
+        from argparse import Namespace
+
+        base = dict(config_json=None, preset="pilot", vocab_size=0)
+        base.update(kw)
+        return Namespace(**base)
+
+    def test_vocab_override_matches_tokenizer(self):
+        from kislap.train.pretrain import _config_from_args
+
+        cfg = _config_from_args(self._args(vocab_size=32000))
+        self.assertEqual(cfg.vocab_size, 32000)
+
+    def test_vocab_default_kept(self):
+        from kislap.train.pretrain import _config_from_args
+
+        self.assertEqual(_config_from_args(self._args()).vocab_size, 48000)
+
+
 class TestBitsPerByte(unittest.TestCase):
     def test_conversion(self):
         # ln(2) nats/token over 1 byte/token == exactly 1.0 bit/byte

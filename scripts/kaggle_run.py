@@ -34,6 +34,11 @@ def main() -> int:
     parser.add_argument("--gpu", action="store_true", help="enable GPU on the kernel")
     parser.add_argument("--timeout-min", type=int, default=90)
     parser.add_argument(
+        "--no-download",
+        action="store_true",
+        help="do not download output files (multi-GB shards); fetch the log only",
+    )
+    parser.add_argument(
         "--bundle",
         default="",
         help="comma-separated repo-relative module paths to embed into the kernel "
@@ -44,6 +49,13 @@ def main() -> int:
         action="append",
         default=[],
         help="attach another kernel's output as input (owner/slug); repeatable",
+    )
+    parser.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="set an environment variable inside the kernel; repeatable",
     )
     args = parser.parse_args()
 
@@ -86,6 +98,13 @@ def main() -> int:
             kernel_sources=args.kernel_source,
         )
         code = py_files[0].read_text(encoding="utf-8")
+        if args.env:
+            prefix = ["import os as _kislap_os"]
+            for item in args.env:
+                key, _, value = item.partition("=")
+                prefix.append(f"_kislap_os.environ[{key!r}] = {value!r}")
+            code = "\n".join(prefix) + "\n" + code
+            print("env:", args.env)
         bundle_paths = [p.strip() for p in args.bundle.split(",") if p.strip()]
         if bundle_paths:
             code = jobs.bundle_sources(code, bundle_paths, root=str(ROOT))
@@ -124,6 +143,23 @@ def main() -> int:
             return 6
         time.sleep(delay)
         delay = min(delay * 1.5, 60.0)
+
+    if args.no_download:
+        print("fetching log only (--no-download) ...")
+        try:
+            resp = api.kernel_output(owner, slug)
+            log_path = art / "output" / f"{slug}.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text(resp.get("log") or "", encoding="utf-8")
+            print("  wrote", log_path)
+            lines = (resp.get("log") or "").splitlines()
+            print("log tail:")
+            for line in lines[-10:]:
+                print("  ", line)
+        except KaggleApiError as e:
+            print("log fetch failed:", str(e)[:140])
+            return 7
+        return 0
 
     print("downloading output ...")
     files = None

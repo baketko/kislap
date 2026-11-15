@@ -61,6 +61,8 @@ the evidence behind "all green" — not a claim of perfection.
 | A14 | low | `hf_hub.py` | Docstring still documented the dead `/upload/` route | corrected to `/commit/` NDJSON |
 | A15 | low | repo-wide | 6 dead imports, no lint gate | removed; `pyflakes` + `compileall` added to `check.sh` |
 | A16 | med | `model_torch.py` | Muon diverged from the reference: raw-sum momentum instead of EMA, no Nesterov, Newton–Schulz run in fp16 (overflow risk), no weight-decay hook | EMA + Nesterov + fp32 NS + optional decoupled wd, per `KellerJordan/modded-nanogpt` (DeepWiki); selftest `F3` pins the exact step |
+| A17 | med | `tokenizer_loss` kernel | Every candidate was trained with a 48k vocabulary, so the 32k tokenizer was scored against 16k unused embedding rows (unfair comparison) | `pretrain --vocab-size` override; the kernel now builds each model for its tokenizer's exact vocab |
+| A18 | med | `pilot_data` kernel | No validation split (the pilot would validate on training text) and no EOS between documents | per-source held-out val mix (`val/val_00000.bin`, same 50/20/25/5 ratios) + `<|eos|>` after each document |
 
 ## Verification runs
 

@@ -123,10 +123,15 @@ def tokenize_candidate(tok, texts, out_dir):
     with open(os.path.join(out_dir, "train_00000.bin"), "wb") as f:
         train_ids.tofile(f)
     bpt = val_bytes / max(1, len(val_ids))
-    return {"val_tokens": len(val_ids), "train_tokens": len(train_ids), "bytes_per_token": round(bpt, 6)}
+    return {
+        "val_tokens": len(val_ids),
+        "train_tokens": len(train_ids),
+        "bytes_per_token": round(bpt, 6),
+        "vocab": tok.get_vocab_size(),
+    }
 
 
-def train_candidate(name, data_dir, bpt):
+def train_candidate(name, data_dir, bpt, vocab):
     from kislap.train import pretrain
 
     argv = [
@@ -134,6 +139,7 @@ def train_candidate(name, data_dir, bpt):
         "--val-data-dir", os.path.join(data_dir, "val"),
         "--out-dir", os.path.join(WORK, "run_" + name),
         "--preset", "pilot",
+        "--vocab-size", str(vocab),
         "--seq-len", "1024",
         "--batch-size", "8",
         "--grad-accum", "8",
@@ -191,7 +197,7 @@ def main() -> int:
         stats = tokenize_candidate(tok, texts, data_dir)
         stats["tokenize_s"] = round(time.monotonic() - t1, 1)
         log(event="tokenized", name=name, **stats)
-        trained = train_candidate(name, data_dir, stats["bytes_per_token"])
+        trained = train_candidate(name, data_dir, stats["bytes_per_token"], stats["vocab"])
         torch.cuda.empty_cache()
         stats.update(trained)
         stats["total_s"] = round(time.monotonic() - t1, 1)
@@ -202,10 +208,10 @@ def main() -> int:
     with open(os.path.join(WORK, "report.json"), "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
     lines = ["# Kislap tokenizer loss bake-off", "", f"steps={STEPS} corpus={CORPUS_MB}MB", "",
-             "| tokenizer | val_bpb | bytes/token | val tokens | train tokens |", "|---|---:|---:|---:|---:|"]
+             "| tokenizer | val_bpb | bytes/token | vocab | val tokens | train tokens |", "|---|---:|---:|---:|---:|---:|"]
     for name, r in results.items():
         lines.append(
-            f"| {name} | {r.get('val_bpb')} | {r.get('bytes_per_token')} | "
+            f"| {name} | {r.get('val_bpb')} | {r.get('bytes_per_token')} | {r.get('vocab')} | "
             f"{r.get('val_tokens')} | {r.get('train_tokens')} |"
         )
     with open(os.path.join(WORK, "report.md"), "w", encoding="utf-8") as f:
