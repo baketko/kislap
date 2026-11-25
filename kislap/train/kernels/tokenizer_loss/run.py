@@ -30,6 +30,7 @@ from tokenizers import Tokenizer  # noqa: E402
 CANDIDATES = [
     ("bpe32k", "https://huggingface.co/Caasiyatnilab/kislap-tokenizers/resolve/main/bpe32k.json"),
     ("bpe48k", "https://huggingface.co/Caasiyatnilab/kislap-tokenizers/resolve/main/bpe48k.json"),
+    ("bpe64k", "https://huggingface.co/Caasiyatnilab/kislap-tokenizers/resolve/main/bpe64k.json"),
     ("bpe48k_nopretok", "https://huggingface.co/Caasiyatnilab/kislap-tokenizers/resolve/main/bpe48k_nopretok.json"),
 ]
 MIX = [

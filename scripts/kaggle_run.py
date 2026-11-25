@@ -137,16 +137,28 @@ def main() -> int:
     deadline = time.monotonic() + args.timeout_min * 60
     delay = 10.0
     consecutive_errors = 0
+    # The kernel keeps running on Kaggle whether or not this watcher can reach
+    # the network, so a mobile-network outage must not abort the watch: retry
+    # with backoff, and only give up after sustained failure past the deadline.
+    max_errors = 40
     while True:
         try:
             data = api.kernel_status(owner, slug)
+            if consecutive_errors:
+                print(f"status recovered after {consecutive_errors} error(s)", flush=True)
             consecutive_errors = 0
         except KaggleApiError as e:
             consecutive_errors += 1
-            print(f"status error ({consecutive_errors}/5):", str(e)[:140], flush=True)
-            if consecutive_errors >= 5:
+            print(f"status error ({consecutive_errors}/{max_errors}):", str(e)[:140], flush=True)
+            if consecutive_errors >= max_errors:
+                print("giving up: network unreachable for too long "
+                      "(the kernel may still be running on Kaggle)", flush=True)
                 return 5
-            time.sleep(delay)
+            if time.monotonic() > deadline:
+                print("timed out waiting for kernel (network errors)")
+                return 6
+            time.sleep(min(delay, 30.0))
+            delay = min(delay * 1.5, 60.0)
             continue
         status = str(data.get("status", ""))
         failure = data.get("failureMessage")
