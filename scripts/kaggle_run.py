@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from kislap.console.vault import Vault  # noqa: E402
-from kislap.train import jobs  # noqa: E402
+from kislap.train import jobs, secrets  # noqa: E402
 from kislap.train.kaggle_api import KaggleApi, KaggleApiError  # noqa: E402
 
 KERNELS_DIR = ROOT / "kislap" / "train" / "kernels"
@@ -114,12 +114,22 @@ def main() -> int:
             args.env.append("KISLAP_CONFIG_JSON=" + abl_path.read_text(encoding="utf-8"))
             print("ablation:", abl_path)
         if args.env:
+            # A value here is embedded in the *source* of a pushed kernel, and
+            # pushed source is retrievable via kernels_pull. Refuse credentials.
+            leaked = secrets.find_secret_env(args.env)
+            if leaked:
+                for key, reason in leaked:
+                    print(f"refusing to push: env {key} looks like a secret ({reason})")
+                print("Kaggle has no API for kernel secrets, and pushed source is")
+                print("retrievable. Attach the secret in the Kaggle UI (Settings >")
+                print("Secrets) and read it with os.environ inside the kernel.")
+                return 2
             prefix = ["import os as _kislap_os"]
             for item in args.env:
                 key, _, value = item.partition("=")
                 prefix.append(f"_kislap_os.environ[{key!r}] = {value!r}")
             code = "\n".join(prefix) + "\n" + code
-            print("env:", args.env)
+            print("env keys:", secrets.env_keys(args.env))
         bundle_paths = [p.strip() for p in args.bundle.split(",") if p.strip()]
         if bundle_paths:
             code = jobs.bundle_sources(code, bundle_paths, root=str(ROOT))

@@ -21,6 +21,20 @@ Binding to loopback is not access control. The server therefore:
 
 If you add a route, keep those invariants and add a test.
 
+## Never put a secret in a pushed kernel
+
+`scripts/kaggle_run.py --env KEY=VALUE` writes the value into the **source
+code** of the kernel it pushes. Kaggle's `kernels_push` payload has no secret
+field and no API operation attaches a secret to a kernel version, while
+`kernels_pull` retrieves the pushed `blob.source`. A credential passed through
+`--env` is therefore a credential published, and it also lands in your shell
+history and the process list.
+
+`kislap/train/secrets.py` refuses to push when a variable name or value looks
+like a credential, and only variable *names* are ever printed. Attach secrets
+in the Kaggle web UI (Settings > Secrets) and read them with `os.environ`
+inside the kernel — the kernel code needs no change.
+
 ## Reporting
 
 Open a private report to the maintainer rather than a public issue. Include the
