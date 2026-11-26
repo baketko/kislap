@@ -65,6 +65,19 @@ def build_attention_mask(seq_len: int, kind: str, window: int, device, dtype=Non
     return allowed
 
 
+def softcap_logits(logits, cap: float):
+    """Logit soft-cap — **one** definition, used by both the loss and the API.
+
+    The math is always done in fp32. Doing it in the autocast dtype (fp16)
+    makes the logits a caller sees differ from the logits the loss was
+    computed on: ``tanh`` saturates near +-1, so fp16 loses ~5e-4 absolute
+    there, and the two paths then disagree about the same model.
+    """
+    if not cap:
+        return logits
+    return cap * torch.tanh(logits.float() / cap)
+
+
 def zeropower_via_newtonschulz5(g, steps: int = 5, eps: float = 1e-7):
     """Newton–Schulz orthogonalization used by Muon.
 
@@ -96,7 +109,8 @@ if torch is not None:
         if softcap:
             # Gemma / modded-nanogpt soft-cap: bounds the logits, which keeps
             # fp16 cross-entropy away from overflow and speeds up convergence.
-            logits = softcap * torch.tanh(logits.float() / softcap)
+            # Same helper as the public logits path -> the two cannot drift.
+            logits = softcap_logits(logits, softcap)
         return F.cross_entropy(
             logits.float(), targets_chunk, ignore_index=ignore_index, reduction="sum"
         )
@@ -234,10 +248,15 @@ if torch is not None:
     class KislapTorch(nn.Module):
         """The Kislap architecture in PyTorch (config-driven)."""
 
-        def __init__(self, cfg: KislapConfig, grad_checkpointing: bool = False):
+        def __init__(self, cfg: KislapConfig, grad_checkpointing: bool = False,
+                     logit_budget: int = 32 * 1024 * 1024):
             super().__init__()
             self.cfg = cfg
             self.grad_checkpointing = grad_checkpointing
+            # Bytes of fp32 logits allowed per chunk in the loss. Larger
+            # chunks = fewer, bigger matmuls (faster); smaller = less peak
+            # memory. 32 MB is the safe default for a 16 GB T4.
+            self.logit_budget = int(logit_budget)
             self.embed = nn.Embedding(cfg.vocab_size, cfg.dim)
             self.blocks = nn.ModuleList([Block(cfg, i) for i in range(cfg.n_layers)])
             self.norm = RMSNorm(cfg.dim, cfg.rms_norm_eps)
@@ -303,11 +322,12 @@ if torch is not None:
             want_logits = return_logits or targets is None
             logits = F.linear(x, out_weight) if want_logits else None
             if logits is not None and cfg.logit_softcap:
-                logits = cfg.logit_softcap * torch.tanh(logits / cfg.logit_softcap)
+                logits = softcap_logits(logits, cfg.logit_softcap)
             loss = None
             if targets is not None:
                 loss = chunked_lm_loss(
-                    x, out_weight, targets, ignore_index=-1, softcap=cfg.logit_softcap
+                    x, out_weight, targets, ignore_index=-1,
+                    softcap=cfg.logit_softcap, logit_budget=self.logit_budget,
                 )
             return logits, loss
 
@@ -316,7 +336,12 @@ if torch is not None:
         def num_params(self, non_embedding: bool = False) -> int:
             total = sum(p.numel() for p in self.parameters())
             if non_embedding:
+                # Same convention as KislapConfig.non_embedding_param_count:
+                # the tied table is counted once, and an untied output head
+                # counts as embedding-side, not transformer-side.
                 total -= self.embed.weight.numel()
+                if not self.tie_embeddings and hasattr(self, "lm_head"):
+                    total -= self.lm_head.weight.numel()
             return total
 
         def _split_params(self):

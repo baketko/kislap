@@ -35,6 +35,7 @@ from kislap.train.model_torch import (
     apply_rope,
     build_attention_mask,
     chunked_lm_loss,
+    softcap_logits,
 )
 
 WORK = "/kaggle/working"
@@ -225,6 +226,136 @@ def t_chunked_loss_softcap():
 # ---------------------------------------------------------------------------
 # C. parity with the stdlib reference
 # ---------------------------------------------------------------------------
+
+
+def _parity_cfg():
+    """Small config that exercises every branch of the architecture.
+
+    4 layers with the (local, local, local, global) pattern and ``nope_every=4``
+    means layer 3 is both the global layer *and* a NoPE layer, so one config
+    covers causal, sliding-window, RoPE and NoPE attention, GQA, QK-norm,
+    SwiGLU and the tied head.
+    """
+    return KislapConfig(
+        name="parity",
+        vocab_size=97,
+        dim=64,
+        n_layers=4,
+        n_heads=4,
+        n_kv_heads=2,
+        head_dim=16,
+        ffn_hidden=128,
+        rms_norm_eps=1e-6,
+        rope_theta=10_000.0,
+        local_window=8,
+        max_seq_len=32,
+        tie_embeddings=True,
+        use_qk_norm=True,
+        nope_every=4,
+        layer_pattern=("local", "local", "local", "global"),
+    )
+
+
+def _copy_weights_into_reference(ref, model):
+    """Move a torch state_dict into the stdlib reference model."""
+    sd = model.state_dict()
+    ref.embedding = sd["embed.weight"].tolist()
+    ref.final_norm = sd["norm.weight"].tolist()
+    for i, layer in enumerate(ref.layers):
+        p = f"blocks.{i}."
+        layer["attn_norm"] = sd[p + "attn_norm.weight"].tolist()
+        layer["q"] = sd[p + "attn.wq.weight"].tolist()
+        layer["k"] = sd[p + "attn.wk.weight"].tolist()
+        layer["v"] = sd[p + "attn.wv.weight"].tolist()
+        layer["o"] = sd[p + "attn.wo.weight"].tolist()
+        layer["q_norm"] = sd[p + "attn.q_norm.weight"].tolist()
+        layer["k_norm"] = sd[p + "attn.k_norm.weight"].tolist()
+        layer["mlp_norm"] = sd[p + "mlp_norm.weight"].tolist()
+        layer["w1"] = sd[p + "mlp.w1.weight"].tolist()
+        layer["w3"] = sd[p + "mlp.w3.weight"].tolist()
+        layer["w2"] = sd[p + "mlp.w2.weight"].tolist()
+    return ref
+
+
+def t_full_forward_parity():
+    """The torch model must compute the same function as the stdlib oracle.
+
+    This is the check that makes every other torch claim mean something: the
+    reference is the spec, and if the two implementations disagree, the
+    trained model is not the model that was designed.
+    """
+    results = {}
+    from dataclasses import replace
+
+    for label, overrides in (
+        ("base", {}),
+        ("embed_scale+softcap", {"embed_scale": 8.0, "logit_softcap": 30.0}),
+    ):
+        torch.manual_seed(31)
+        cfg = replace(_parity_cfg(), **overrides)
+        model = KislapTorch(cfg)
+        ref = _copy_weights_into_reference(reference.ReferenceKislap(cfg, seed=0), model)
+        ids = torch.randint(0, cfg.vocab_size, (2, 16)).tolist()
+        with torch.no_grad():
+            got, _ = model(torch.tensor(ids, dtype=torch.long))
+        want = ref.forward(ids)
+        worst = 0.0
+        agree = 0
+        total = 0
+        for b in range(len(ids)):
+            for p in range(len(ids[b])):
+                g = got[b, p].tolist()
+                w = want[b][p]
+                worst = max(worst, max(abs(a - c) for a, c in zip(g, w)))
+                agree += int(max(range(len(g)), key=lambda i: g[i]) == max(range(len(w)), key=lambda i: w[i]))
+                total += 1
+        assert worst < 1e-3, f"[{label}] reference/torch logits differ by {worst}"
+        assert agree == total, f"[{label}] argmax disagreement {total - agree}/{total}"
+        results[label] = {"max_abs_err": worst, "argmax_agree": f"{agree}/{total}"}
+    return results
+
+
+def t_softcap_logits_loss_agreement():
+    """The logits a caller sees must be the logits the loss was computed on."""
+    from dataclasses import replace
+
+    torch.manual_seed(32)
+    cfg = replace(_parity_cfg(), logit_softcap=30.0)
+    model = KislapTorch(cfg)
+    idx = torch.randint(0, cfg.vocab_size, (2, 16))
+    x, y = idx[:, :-1], idx[:, 1:]
+
+    with torch.no_grad():
+        logits, loss = model(x, y)
+    manual = torch.nn.functional.cross_entropy(
+        logits.reshape(-1, cfg.vocab_size), y.reshape(-1)
+    )
+    rel = abs(float(loss) - float(manual)) / max(1e-9, abs(float(manual)))
+    assert rel < 1e-5, f"fp32 loss {float(loss)} != CE(logits) {float(manual)} rel={rel}"
+    assert logits.dtype == torch.float32, f"soft-capped logits came back as {logits.dtype}"
+
+    # Under fp16 autocast the soft-cap must still be evaluated in fp32 and the
+    # returned logits must be the same values the loss path saw.
+    if torch.cuda.is_available():
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+            model.cfg = replace(cfg, logit_softcap=0.0)
+            raw16, _ = model(x, y)
+            model.cfg = cfg
+            capped16, loss16 = model(x, y)
+        expected = softcap_logits(raw16, cfg.logit_softcap)
+        cap_err = float((capped16 - expected).abs().max())
+        assert cap_err == 0.0, f"softcap path diverged from the helper ({cap_err})"
+        assert capped16.dtype == torch.float32, "fp16 path returned fp16 logits"
+        manual16 = torch.nn.functional.cross_entropy(
+            capped16.reshape(-1, cfg.vocab_size), y.reshape(-1)
+        )
+        rel16 = abs(float(loss16) - float(manual16)) / max(1e-9, abs(float(manual16)))
+        # Chunked vs full-sequence matmuls differ at fp16 kernel granularity.
+        assert rel16 < 5e-3, f"fp16 loss {float(loss16)} != CE(logits) {float(manual16)}"
+    else:
+        cap_err = None
+        rel16 = None
+    return {"fp32_rel": rel, "fp16_rel": rel16, "fp16_softcap_helper_err": cap_err}
 
 
 def t_rope_matches_reference():
@@ -558,6 +689,8 @@ CHECKS = [
     ("B3_softcap_loss", t_chunked_loss_softcap),
     ("C1_rope_parity", t_rope_matches_reference),
     ("C2_mask_parity", t_mask_matches_reference),
+    ("C3_full_forward_parity", t_full_forward_parity),
+    ("C4_softcap_logits_loss", t_softcap_logits_loss_agreement),
     ("D1_sdpa_is_causal", t_sdpa_is_causal),
     ("D2_sdpa_bool_mask", t_sdpa_bool_mask_semantics),
     ("D3_gqa_equivalence", t_gqa_equivalence),

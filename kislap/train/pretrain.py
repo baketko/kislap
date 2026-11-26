@@ -163,6 +163,8 @@ def train(args) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     model = KislapTorch(cfg, grad_checkpointing=args.grad_checkpointing).to(device)
+    if getattr(args, "logit_budget", 0):
+        model.logit_budget = int(args.logit_budget)
     n_params = model.num_params()
     print(json.dumps({"event": "model", "params": n_params, "device": device,
                       "config": asdict(cfg)}), flush=True)
@@ -171,6 +173,13 @@ def train(args) -> int:
         lr_matrix=args.lr_matrix, lr_other=args.lr_other, weight_decay=args.weight_decay
     )
     use_fp16 = device == "cuda" and not args.bf16
+    if args.bf16 and device == "cuda" and not torch.cuda.is_bf16_supported():
+        # T4 (sm_75) has no native bf16: PyTorch would silently emulate it
+        # (or fail) and the run would be slow at best, wrong at worst.
+        raise RuntimeError(
+            "--bf16 requested but this GPU has no native bf16 support "
+            f"({torch.cuda.get_device_name(0)}). Drop --bf16 for fp16 AMP."
+        )
     amp_dtype = torch.bfloat16 if args.bf16 else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
 
@@ -189,8 +198,19 @@ def train(args) -> int:
         state = torch.load(ckpt_path, map_location=device, weights_only=False)
         diff = config_mismatches(state.get("config") or {}, asdict(cfg))
         if diff:
-            print(json.dumps({"event": "resume_skipped", "reason": "config mismatch",
+            # Refuse rather than silently train from scratch: the next save
+            # would overwrite the other variant's checkpoint, and the log
+            # would still look like a successful run.
+            print(json.dumps({"event": "resume_refused", "reason": "config mismatch",
                               "fields": diff}), flush=True)
+            if not getattr(args, "force_restart", False):
+                print(
+                    "refusing to train: a mismatched checkpoint would be overwritten.\n"
+                    "Use --force-restart to start over deliberately, or a different --out-dir.",
+                    flush=True,
+                )
+                return 2
+            print(json.dumps({"event": "restart_forced", "fields": diff}), flush=True)
         else:
             model.load_state_dict(state["model"])
             muon.load_state_dict(state["muon"])
@@ -198,7 +218,21 @@ def train(args) -> int:
             scaler.load_state_dict(state["scaler"])
             start_step = int(state["step"])
             tokens_seen = int(state.get("tokens", 0))
+            # Restore the data stream too: without the RNG state a resumed run
+            # replays the exact windows the first run saw.
+            rng_state = state.get("rng") or {}
+            try:
+                if rng_state.get("numpy"):
+                    loader.rng.bit_generator.state = rng_state["numpy"]
+                if rng_state.get("torch") is not None:
+                    torch.set_rng_state(rng_state["torch"].cpu())
+                if device == "cuda" and rng_state.get("cuda"):
+                    torch.cuda.set_rng_state_all([s.cpu() for s in rng_state["cuda"]])
+            except Exception as e:  # noqa: BLE001
+                print(json.dumps({"event": "rng_restore_failed", "error": str(e)}), flush=True)
             print(json.dumps({"event": "resumed", "step": start_step}), flush=True)
+
+    tokens_at_start = tokens_seen
 
     def save(step: int) -> None:
         state = {
@@ -209,6 +243,11 @@ def train(args) -> int:
             "step": step,
             "tokens": tokens_seen,
             "config": asdict(cfg),
+            "rng": {
+                "numpy": loader.rng.bit_generator.state,
+                "torch": torch.get_rng_state(),
+                "cuda": torch.cuda.get_rng_state_all() if device == "cuda" else None,
+            },
         }
         tmp = out_dir / "latest.pt.tmp"
         torch.save(state, tmp)
@@ -258,7 +297,7 @@ def train(args) -> int:
                         "lr_m": round(muon.param_groups[0]["lr"], 6),
                         "lr_w": round(adamw.param_groups[0]["lr"], 6),
                         "tokens": tokens_seen,
-                        "tok_per_s": int(tokens_seen / max(1e-9, elapsed)),
+                        "tok_per_s": int((tokens_seen - tokens_at_start) / max(1e-9, elapsed)),
                         "elapsed_s": round(elapsed, 1),
                     }
                 ),
@@ -320,6 +359,9 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--batch-size", type=int, default=8, help="per-device micro batch")
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--grad-checkpointing", action="store_true")
+    parser.add_argument("--logit-budget", type=int, default=0,
+                        help="bytes of fp32 logits per loss chunk (0 = 32 MB default); "
+                             "bigger = fewer matmuls, more peak memory")
     parser.add_argument("--steps", type=int, default=5000)
     parser.add_argument("--warmup", type=int, default=100)
     parser.add_argument("--decay-ratio", type=float, default=0.3)
@@ -334,6 +376,9 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--seed", type=int, default=1337)
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--no-resume", dest="resume", action="store_false")
+    parser.add_argument("--force-restart", action="store_true",
+                        help="train from scratch even if an existing checkpoint has a "
+                             "different config (it will be overwritten)")
     args = parser.parse_args(argv)
     return train(args)
 

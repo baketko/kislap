@@ -1,0 +1,447 @@
+# Kislap bench runner (Kaggle GPU kernel, internet on).
+#
+# Scores a Kislap checkpoint on teacher-forced tasks and writes bench.json +
+# bench.md. NO generation: every score is an argmax over candidate
+# continuations under one forward pass, so this needs no inference server and
+# no stop conditions.
+#
+# Protocol + anti-gaming rules: docs/audit/06-bench.md (frozen 2026-11-25).
+# Every score published without a decontamination count is not a result.
+#
+# Inputs (Kaggle datasets attached via --kernel-source):
+#   /kaggle/input/<...>/latest.pt     the checkpoint (pretrain.py's format:
+#                                     {"model", "muon", "adamw", "scaler",
+#                                      "step", "tokens", "config"})
+#   /kaggle/input/<...>/*.bin         uint16 token shards (train + val/)
+# The tokenizer is fetched from the HF Hub by name.
+import glob
+import hashlib
+import json
+import os
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+
+import numpy as np
+import torch
+
+from kislap.config import KislapConfig
+from kislap.train.model_torch import KislapTorch
+
+WORK = "/kaggle/working"
+TOKENIZER_BASE = "https://huggingface.co/Caasiyatnilab/kislap-tokenizers/resolve/main"
+SEED = 1337
+NGRAM = 13
+# Number of windows sampled from our own held-out val shard for cloze scoring.
+CLOZE_WINDOWS = 200
+CLOZE_WINDOW = 1024
+
+
+def log(**kw):
+    print(json.dumps(kw), flush=True)
+
+
+def _ensure_deps():
+    import importlib.util
+
+    missing = [m for m in ("datasets", "tokenizers") if importlib.util.find_spec(m) is None]
+    if missing:
+        os.system(f"{sys.executable} -m pip install --quiet " + " ".join(missing))
+
+
+_ensure_deps()
+from datasets import load_dataset  # noqa: E402
+from tokenizers import Tokenizer  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# inputs
+# ---------------------------------------------------------------------------
+
+
+def find_checkpoint():
+    """The newest/ largest checkpoint under /kaggle/input."""
+    candidates = []
+    for pattern in ("/kaggle/input/**/*.pt", "/kaggle/working/**/*.pt"):
+        for path in glob.glob(pattern, recursive=True):
+            if os.path.basename(path) == "latest.pt":
+                candidates.insert(0, path)
+            else:
+                candidates.append(path)
+    if not candidates:
+        return None
+    return candidates[0]
+
+
+def find_val_shards():
+    """uint16 shards that look like a held-out val split."""
+    hits = []
+    for path in glob.glob("/kaggle/input/**/*.bin", recursive=True):
+        if "val" in path.lower():
+            hits.append(path)
+    return sorted(hits)
+
+
+def sha256_file(path, limit=None):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+            if limit and h.hexdigest() and f.tell() >= limit:
+                break
+    return h.hexdigest()
+
+
+def load_tokenizer(name):
+    path = os.path.join(WORK, f"{name}.json")
+    if not os.path.exists(path):
+        urllib.request.urlretrieve(f"{TOKENIZER_BASE}/{name}.json", path)
+    return Tokenizer.from_file(path)
+
+
+# ---------------------------------------------------------------------------
+# model
+# ---------------------------------------------------------------------------
+
+
+def load_model(ckpt_path, device):
+    state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    cfg_dict = state.get("config")
+    if not cfg_dict:
+        raise SystemExit("checkpoint has no saved config — cannot rebuild the model")
+    cfg = KislapConfig(**cfg_dict)
+    model = KislapTorch(cfg)
+    model.load_state_dict(state["model"])
+    model.to(device).eval()
+    return model, cfg, state
+
+
+# ---------------------------------------------------------------------------
+# scoring
+# ---------------------------------------------------------------------------
+
+
+def choice_logprobs(model, tok, prompt, choices, device, batch_size=8):
+    """Summed and byte-normalised logprob of each choice given the prompt."""
+    prompt_ids = tok.encode(prompt).ids
+    seqs, conts = [], []
+    for choice in choices:
+        choice_ids = tok.encode(choice).ids
+        if not choice_ids:
+            choice_ids = tok.encode(" ").ids
+        seqs.append((prompt_ids + choice_ids)[: model.cfg.max_seq_len])
+        conts.append(len(choice_ids))
+    out = []
+    for start in range(0, len(seqs), batch_size):
+        batch = seqs[start : start + batch_size]
+        width = max(len(s) for s in batch)
+        if width < 2:
+            continue
+        inp = torch.zeros((len(batch), width), dtype=torch.long)
+        for i, s in enumerate(batch):
+            inp[i, : len(s)] = torch.tensor(s, dtype=torch.long)
+        inp = inp.to(device)
+        with torch.no_grad():
+            logits, _ = model(inp)
+        logprobs = torch.log_softmax(logits.float(), dim=-1)
+        for i, s in enumerate(batch):
+            n_cont = conts[start + i]
+            if n_cont <= 0 or len(s) < 2:
+                out.append((-1e9, -1e9))
+                continue
+            total = 0.0
+            for pos in range(len(s) - n_cont, len(s)):
+                total += float(logprobs[i, pos - 1, s[pos]])
+            out.append((total, total / max(1, n_cont)))
+    return out
+
+
+def score_mc(model, tok, items, device, template, task_name):
+    """items: list of dicts with 'prompt', 'choices', 'answer' (index)."""
+    raw_correct = 0
+    norm_correct = 0
+    scored = 0
+    for it in items:
+        choices = it["choices"]
+        if len(choices) < 2:
+            continue
+        prompt = template.format(prompt=it["prompt"], choices="\n".join(choices))
+        scored += 1
+        scores = choice_logprobs(model, tok, prompt, choices, device)
+        raw_idx = max(range(len(scores)), key=lambda i: scores[i][0])
+        norm_idx = max(range(len(scores)), key=lambda i: scores[i][1])
+        raw_correct += int(raw_idx == it["answer"])
+        norm_correct += int(norm_idx == it["answer"])
+    if not scored:
+        return {"task": task_name, "n_items": 0, "accuracy": None, "accuracy_norm": None}
+    return {
+        "task": task_name,
+        "n_items": scored,
+        "accuracy": round(raw_correct / scored, 4),
+        "accuracy_norm": round(norm_correct / scored, 4),
+    }
+
+
+def score_cloze(model, tok, shard_paths, device):
+    """bits/byte and next-token accuracy on our own held-out val shard."""
+    ids = []
+    for path in shard_paths:
+        raw = np.fromfile(path, dtype=np.uint16)
+        ids.append(raw)
+        if sum(len(a) for a in ids) >= CLOZE_WINDOWS * CLOZE_WINDOW:
+            break
+    if not ids:
+        return {"task": "own_cloze", "n_items": 0, "bits_per_byte": None}
+    flat = np.concatenate(ids)[: CLOZE_WINDOWS * CLOZE_WINDOW]
+    windows = flat.reshape(-1, CLOZE_WINDOW)
+    total_nll = 0.0
+    total_tokens = 0
+    correct = 0
+    for row in windows:
+        inp = torch.tensor(row[:-1].astype(np.int64), dtype=torch.long).unsqueeze(0).to(device)
+        with torch.no_grad():
+            logits, _ = model(inp)
+        logprobs = torch.log_softmax(logits.float(), dim=-1)
+        target = torch.tensor(row[1:].astype(np.int64), device=device)
+        picked = logprobs.argmax(dim=-1)
+        correct += int((picked == target).sum())
+        total_nll += float(-logprobs[0, torch.arange(len(target), device=device), target].sum())
+        total_tokens += len(target)
+    # bytes: decode the same windows and measure UTF-8 length
+    sample = windows[: min(20, len(windows))]
+    text = tok.decode([int(t) for t in sample.reshape(-1).tolist()])
+    n_bytes = len(text.encode("utf-8"))
+    n_tok = int(sum(len(w) for w in sample))
+    bpb = None
+    if n_bytes > 0 and total_tokens > 0:
+        bpb = round((total_nll / total_tokens) / np.log(2) / (n_bytes / n_tok), 4)
+    return {
+        "task": "own_cloze",
+        "n_items": int(len(windows)),
+        "tokens": total_tokens,
+        "bytes_per_token": round(n_bytes / max(1, n_tok), 4),
+        "bits_per_byte": bpb,
+        "next_token_accuracy": round(correct / max(1, total_tokens), 4),
+    }
+
+
+# ---------------------------------------------------------------------------
+# decontamination
+# ---------------------------------------------------------------------------
+
+
+def _shingle_hashes(ids, n=NGRAM):
+    """Rolling hashes of every n-gram of a uint16 id array (vectorised).
+
+    Polynomial hash h[i] = sum_j a[i+j] * base**(n-1-j) mod 2**64. Computed
+    with n vectorised multiply-adds, not a Python loop: the training corpus is
+    ~1e9 tokens and a Python loop over that would take hours.
+    """
+    a = np.asarray(ids, dtype=np.uint64)
+    length = len(a) - n + 1
+    if length <= 0:
+        return np.empty(0, dtype=np.uint64)
+    base = np.uint64(1_000_003)
+    out = np.zeros(length, dtype=np.uint64)
+    for j in range(n):
+        out = out * base + a[j : j + length]
+    return out
+
+
+def decontaminate(texts, train_shards, tok, n=NGRAM, chunk=1_000_000):
+    """Drop eval texts whose n-gram shingles appear in the training shards.
+
+    One vectorised pass over the training data: the eval side is small, so it
+    is held in memory as a hash set, and the training side is streamed in
+    chunks and probed against it.
+    """
+    if not train_shards or not texts:
+        return list(texts), 0
+
+    per_text = []
+    hash_to_texts = {}
+    for i, text in enumerate(texts):
+        ids = np.array(tok.encode(text).ids, dtype=np.uint16)
+        hashes = _shingle_hashes(ids, n)
+        per_text.append(hashes)
+        for h in hashes.tolist():
+            hash_to_texts.setdefault(h, []).append(i)
+    if not hash_to_texts:
+        return list(texts), 0
+    eval_hashes = np.fromiter(hash_to_texts.keys(), dtype=np.uint64, count=len(hash_to_texts))
+
+    contaminated = [False] * len(texts)
+    for path in train_shards:
+        raw = np.fromfile(path, dtype=np.uint16)
+        for start in range(0, len(raw), chunk):
+            block = raw[start : start + chunk + n - 1]
+            hashes = _shingle_hashes(block, n)
+            if len(hashes) == 0:
+                continue
+            hit = np.isin(hashes, eval_hashes)
+            if hit.any():
+                for h in hashes[hit].tolist():
+                    for i in hash_to_texts.get(h, ()):
+                        contaminated[i] = True
+        if all(contaminated):
+            break
+    keep = [text for text, bad in zip(texts, contaminated) if not bad]
+    return keep, len(texts) - len(keep)
+
+
+# ---------------------------------------------------------------------------
+# tasks
+# ---------------------------------------------------------------------------
+
+MC_TEMPLATE = "{prompt}\n{choices}\nAnswer:"
+
+
+def build_belebele(tok, config, limit=None):
+    ds = load_dataset("facebook/belebele", config)["test"]
+    items = []
+    texts = []
+    for row in ds:
+        choices = [row["choices"][i] for i in range(len(row["choices"]))]
+        prompt = row["prompt"]
+        items.append({"prompt": prompt, "choices": choices, "answer": int(row["answer"])})
+        texts.append(prompt)
+    return items, texts
+
+
+def build_xnli(tok, limit=1000):
+    ds = load_dataset("facebook/xnli", "fil")["test"]
+    labels = ["entailment", "neutral", "contradiction"]
+    items = []
+    texts = []
+    for row in ds:
+        prompt = f"Premise: {row['premise']}\nHypothesis: {row['hypothesis']}\nLabel:"
+        choices = [f" {lab}" for lab in labels]
+        items.append({"prompt": prompt, "choices": choices, "answer": int(row["label"])})
+        texts.append(row["premise"] + " " + row["hypothesis"])
+    if limit and len(items) > limit:
+        rng = np.random.default_rng(SEED)
+        idx = sorted(rng.choice(len(items), size=limit, replace=False).tolist())
+        items = [items[i] for i in idx]
+        texts = [texts[i] for i in idx]
+    return items, texts
+
+
+def main() -> int:
+    t0 = time.time()
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    log(event="start", torch=torch.__version__, device=device)
+
+    ckpt = find_checkpoint()
+    if not ckpt:
+        log(event="error", message="no checkpoint found under /kaggle/input")
+        return 3
+    log(event="checkpoint", path=ckpt, sha256=sha256_file(ckpt))
+
+    model, cfg, state = load_model(ckpt, device)
+    tok_name = os.environ.get("KISLAP_TOKENIZER", "")
+    if not tok_name:
+        # infer from the model vocabulary: 32k/48k/64k candidates only
+        tok_name = {32000: "bpe32k", 48000: "bpe48k", 64000: "bpe64k"}.get(
+            cfg.vocab_size, "bpe48k"
+        )
+    tok = load_tokenizer(tok_name)
+    tok.save(os.path.join(WORK, "bench_tok.json"))
+    log(event="model", params=model.num_params(), vocab=cfg.vocab_size, tokenizer=tok_name)
+
+    val_shards = find_val_shards()
+    train_shards = [
+        p
+        for p in sorted(glob.glob("/kaggle/input/**/*.bin", recursive=True))
+        if p not in val_shards
+    ]
+    results = []
+
+    # 1. our own held-out cloze (no decontamination needed: it IS our holdout)
+    if val_shards:
+        results.append(score_cloze(model, tok, val_shards, device))
+    else:
+        log(event="warn", message="no val shards found — skipping cloze")
+
+    # 2. Belebele: Filipino (tgl_Latn) + Cebuano (ceb_Latn) as negative control
+    for cfg_name, task in (("tgl_Latn", "belebele_tgl"), ("ceb_Latn", "belebele_ceb")):
+        try:
+            items, texts = build_belebele(tok, cfg_name)
+            keep, dropped = decontaminate(texts, train_shards, tok)
+            kept = set(keep)
+            items = [it for it, tx in zip(items, texts) if tx in kept]
+            row = score_mc(model, tok, items, device, MC_TEMPLATE, task)
+            row["n_dropped_decontam"] = dropped
+            row["dataset"] = "facebook/belebele"
+            row["config"] = cfg_name
+            results.append(row)
+        except Exception as e:  # noqa: BLE001
+            log(event="task_failed", task=task, error=f"{type(e).__name__}: {e}")
+
+    # 3. XNLI Filipino
+    try:
+        items, texts = build_xnli(tok)
+        keep, dropped = decontaminate(texts, train_shards, tok)
+        kept = set(keep)
+        items = [it for it, tx in zip(items, texts) if tx in kept]
+        row = score_mc(model, tok, items, device, MC_TEMPLATE, "xnli_fil")
+        row["n_dropped_decontam"] = dropped
+        row["dataset"] = "facebook/xnli"
+        row["config"] = "fil"
+        results.append(row)
+    except Exception as e:  # noqa: BLE001
+        log(event="task_failed", task="xnli_fil", error=f"{type(e).__name__}: {e}")
+
+    artifact = {
+        "model": {
+            "checkpoint_sha256": sha256_file(ckpt),
+            "checkpoint_path": ckpt,
+            "step": int(state.get("step", 0)),
+            "tokens": int(state.get("tokens", 0)),
+            "config": cfg.__dict__ if hasattr(cfg, "__dict__") else {},
+            "tokenizer_id": tok_name,
+            "vocab_size": cfg.vocab_size,
+            "params": model.num_params(),
+        },
+        "seed": SEED,
+        "ngram": NGRAM,
+        "tasks": results,
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "elapsed_s": round(time.time() - t0, 1),
+    }
+    with open(os.path.join(WORK, "bench.json"), "w", encoding="utf-8") as f:
+        json.dump(artifact, f, indent=2, ensure_ascii=False)
+
+    lines = [
+        "# Kislap bench",
+        "",
+        f"checkpoint `{os.path.basename(ckpt)}` | tokenizer `{tok_name}` | seed {SEED}",
+        "",
+        "| task | dataset | items | decontam dropped | metric | value |",
+        "|---|---|---:|---:|---|---:|",
+    ]
+    for row in results:
+        value = row.get("accuracy")
+        if value is None:
+            value = row.get("bits_per_byte")
+            metric = "bits/byte"
+        else:
+            metric = "acc"
+            if row.get("accuracy_norm") is not None:
+                value = f"{value} (norm {row['accuracy_norm']})"
+        lines.append(
+            f"| {row.get('task')} | {row.get('dataset', 'own')} | {row.get('n_items', 0)} | "
+            f"{row.get('n_dropped_decontam', 0)} | {metric} | {value} |"
+        )
+    with open(os.path.join(WORK, "bench.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    log(event="done", elapsed_s=artifact["elapsed_s"])
+    print("\n".join(lines))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
