@@ -106,8 +106,18 @@ class KaggleApi:
         except urllib.error.HTTPError as e:
             detail = e.read(500).decode("utf-8", "replace")
             raise KaggleApiError(f"HTTP {e.code} {detail}") from e
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
-            # Covers RemoteDisconnected, resets, SSL EOF, timeouts — all transient.
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            ConnectionError,
+            OSError,
+            http.client.HTTPException,
+        ) as e:
+            # Covers RemoteDisconnected, resets, SSL EOF, timeouts — all
+            # transient. ``http.client.HTTPException`` matters here:
+            # ``IncompleteRead`` is an HTTPException, NOT an OSError, so a
+            # truncated API response (very likely on the phone's proxy)
+            # used to escape the retry path entirely.
             raise KaggleApiError(
                 f"unreachable: {type(e).__name__}: {e}"
             ) from e
@@ -233,11 +243,47 @@ class KaggleApi:
         )
 
     def kernel_output(self, owner: str, slug: str) -> Dict[str, Any]:
-        return self._request(
-            "GET",
-            "/api/v1/kernels/output",
-            params={"userName": owner, "kernelSlug": slug},
-        )
+        """Every output file of a kernel, following the API's pagination.
+
+        ``/api/v1/kernels/output`` returns one page of files and a
+        ``nextPageToken`` when there are more. Reading only the first page
+        silently loses every file after it — which is exactly what a
+        multi-file kernel (a checkpoint *and* a log) produces. So the
+        pages are walked to the end and the files are concatenated.
+        """
+        files: List[Dict[str, Any]] = []
+        log = ""
+        page_token: Optional[str] = None
+        seen_tokens = set()
+        while True:
+            params: Dict[str, str] = {"userName": owner, "kernelSlug": slug}
+            if page_token:
+                params["pageToken"] = page_token
+            page = self._request("GET", "/api/v1/kernels/output", params=params)
+            if not isinstance(page, dict):
+                raise KaggleApiError("unexpected output response: not an object")
+            if page.get("log") and not log:
+                log = page["log"]
+            for item in page.get("files") or []:
+                if not isinstance(item, dict):
+                    raise KaggleApiError(f"unexpected file entry: {type(item).__name__}")
+                url = item.get("url")
+                name = item.get("fileName")
+                if not url or not name:
+                    # The other Kaggle listing shape is {"name", ...} with
+                    # no URL. Silently skipping it would look like a
+                    # successful download of an incomplete artifact set.
+                    raise KaggleApiError(
+                        f"unexpected file entry (no fileName/url): {sorted(item)}")
+                files.append({"fileName": name, "url": url})
+            page_token = page.get("nextPageToken") or None
+            if not page_token:
+                break
+            if page_token in seen_tokens:
+                raise KaggleApiError(
+                    f"output pagination loop: token {page_token!r} repeated")
+            seen_tokens.add(page_token)
+        return {"files": files, "log": log}
 
     def download_output(self, owner: str, slug: str, dest_dir: str) -> List[str]:
         """Download all output files + the kernel log into ``dest_dir``."""

@@ -92,6 +92,30 @@ def find_secret_env(items: Iterable[str]) -> List[Tuple[str, str]]:
     return found
 
 
+def secret_source_reason(source: str) -> Optional[str]:
+    """Why ``source`` looks like it carries a credential, or ``None``.
+
+    This is the *text* scan — for source code that is about to be published.
+    A pushed kernel's source is retrievable through the API, so a credential
+    inside a bundled module is a published credential, exactly like one
+    passed through ``--env``.
+
+    Only the **kind** of credential is returned; the value never is.
+    """
+    for label, pattern in VALUE_PATTERNS:
+        if pattern.search(source or ""):
+            return label
+    # A credential-shaped assignment whose *value* is not a known shape
+    # (a short token, a local password) is still worth refusing.
+    for match in re.finditer(
+        r"(?im)^\s*[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)"
+        r"[A-Za-z0-9_]*\s*=\s*['\"][^'\"\n]{8,}['\"]",
+        source or "",
+    ):
+        return "a credential-shaped assignment"
+    return None
+
+
 def mask_value(value: str) -> str:
     """A safe stand-in for a value: length only, never the content."""
     return f"***redacted(len={len(value or '')})"

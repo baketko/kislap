@@ -17,6 +17,8 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence
 
+from .secrets import secret_source_reason
+
 TOKEN_RE = re.compile(r"^KGAT_[0-9a-fA-F]{32}$")
 ACCESS_TOKEN_PATH = os.path.join(os.path.expanduser("~"), ".kaggle", "access_token")
 
@@ -197,12 +199,46 @@ def bundle_sources(main_code: str, module_paths: Sequence[str], root: str = ".")
 
     The modules are installed into ``sys.modules`` in the given order, so
     ``from kislap.train.pretrain import train`` works inside the main code.
+
+    Two rules make this safe to push (audit finding P8):
+
+    * **containment** — every path must resolve *inside* the repository.
+      An absolute path or a ``../`` escape would publish an arbitrary local
+      file's contents to a third party.
+    * **no credentials** — the bundled source and the main code are
+      scanned. A pushed kernel's source is retrievable through the API, so
+      a credential inside it is a published credential.
     """
+    repo_root = Path(root).resolve()
     chunks = [_BUNDLE_HEADER.format(pkgs=_PKG_MODULES)]
     for rel in module_paths:
-        source = Path(root, rel).read_text(encoding="utf-8")
+        path = Path(rel)
+        if path.is_absolute():
+            raise ValueError(
+                f"refusing to bundle {rel!r}: an absolute path is outside the "
+                f"repository ({repo_root})")
+        resolved = (repo_root / path).resolve()
+        try:
+            resolved.relative_to(repo_root)
+        except ValueError:
+            raise ValueError(
+                f"refusing to bundle {rel!r}: the path is outside the "
+                f"repository ({repo_root})") from None
+        if not resolved.is_file():
+            raise ValueError(f"refusing to bundle {rel!r}: not a file")
+        source = resolved.read_text(encoding="utf-8")
+        reason = secret_source_reason(source)
+        if reason:
+            raise ValueError(
+                f"refusing to bundle {rel!r}: it contains a credential "
+                f"({reason}); the value was not printed")
         name = module_name_from_path(rel)
         chunks.append(repr((name, source)) + ",\n")
+    reason = secret_source_reason(main_code)
+    if reason:
+        raise ValueError(
+            f"refusing to push: the kernel source contains a credential "
+            f"({reason}); the value was not printed")
     chunks.append("]\n_kislap_install(_kislap_MODULES)\ndel _kislap_MODULES\n\n# --- main ---\n")
     chunks.append(main_code)
     return "".join(chunks)
