@@ -6,47 +6,150 @@
 #
 # Phase 1 (this version): short smoke run to validate the full loop on GPU.
 import glob
+import json
 import os
+import re
+
+# A directory named like "tokens/bpe64k" was tokenized with a 64k vocabulary.
+TOKENIZER_NAME_RE = re.compile(r"bpe(\d+)k", re.IGNORECASE)
 
 
-def find_shards():
-    """Locate the training shard directory.
+def _tokenizer_vocab_hint(path):
+    """The vocabulary size a data directory was tokenized with.
 
-    Explicit beats clever: ``KISLAP_DATA_DIR`` wins if it exists. Otherwise
-    pick the directory with the most data — but *deterministically*, because
-    an attached output can hold several tokenized corpora (one per
-    tokenizer) with byte-identical sizes, and "max by bytes" alone resolves
-    that by dict order, i.e. by luck.
-
-    The validation subdirectory is never chosen as the training directory.
+    Two sources, in order of authority: a ``meta.json`` next to the shards
+    (written by pilot_data), then the directory name (``tokens/bpe64k``).
+    ``None`` means "unknown" — and unknown is not the same as "wrong", so
+    the caller decides what to do with it.
     """
+    for candidate in (os.path.join(path, "meta.json"),
+                      os.path.join(os.path.dirname(path.rstrip("/")), "meta.json")):
+        try:
+            with open(candidate, encoding="utf-8") as fh:
+                meta = json.load(fh)
+            if isinstance(meta, dict):
+                vocab = meta.get("vocab_size")
+                if isinstance(vocab, int):
+                    return vocab
+        except (OSError, json.JSONDecodeError):
+            continue
+    match = TOKENIZER_NAME_RE.search(path)
+    if match:
+        return int(match.group(1)) * 1000
+    return None
+
+
+def discover_candidate_dirs(roots=("/kaggle/input", "/kaggle/working")):
+    """Every directory that holds training shards (never a ``val`` dir)."""
+    sizes = {}
+    for root in roots:
+        for p in glob.glob(root + "/**/*.bin", recursive=True):
+            directory = os.path.dirname(p)
+            sizes[directory] = sizes.get(directory, 0) + os.path.getsize(p)
+    return sorted(d for d in sizes
+                  if os.path.basename(d.rstrip("/")).lower() != "val")
+
+
+def resolve_data_dir(model_vocab=None,
+                     roots=("/kaggle/input", "/kaggle/working"),
+                     allow_any=None):
+    """Resolve the training shard directory. Returns ``(path, error)``.
+
+    The rule is *explicit beats clever, and never guess*:
+
+    * ``KISLAP_DATA_DIR`` wins if it exists — and if it does **not** exist,
+      the run fails. Silently training on a different corpus than the one
+      that was asked for is how the first pilot run ended up training a
+      64k-vocabulary model on 32k-tokenizer data.
+    * with several tokenizers attached, exactly one whose vocabulary
+      matches the model is chosen; otherwise the run fails and says which
+      directories it found.
+    * a vocabulary mismatch between the data and the model is fatal.
+
+    ``allow_any`` (or ``KISLAP_ALLOW_ANY_DATA_DIR=1``) relaxes the
+    ambiguity check — but it never relaxes the *mismatch* check.
+    """
+    if allow_any is None:
+        allow_any = os.environ.get("KISLAP_ALLOW_ANY_DATA_DIR") == "1"
     explicit = os.environ.get("KISLAP_DATA_DIR")
     if explicit:
         if os.path.isdir(explicit):
-            return explicit
-        print("KISLAP_DATA_DIR does not exist:", explicit, flush=True)
+            return explicit, None
+        return None, (
+            "KISLAP_DATA_DIR=%s does not exist — refusing to train on a "
+            "different corpus than the one that was asked for" % explicit
+        )
 
-    sizes = {}
-    for root in ("/kaggle/input", "/kaggle/working"):
-        for pattern in (root + "/**/*.bin",):
-            for p in glob.glob(pattern, recursive=True):
-                d = os.path.dirname(p)
-                sizes[d] = sizes.get(d, 0) + os.path.getsize(p)
-    if not sizes:
+    candidates = discover_candidate_dirs(roots)
+    if not candidates:
+        return None, ("no .bin shards found under /kaggle/input — attach the "
+                      "data kernel")
+    if len(candidates) == 1:
+        data_dir = candidates[0]
+    elif model_vocab:
+        matching = [d for d in candidates
+                    if _tokenizer_vocab_hint(d) == model_vocab]
+        if len(matching) == 1:
+            data_dir = matching[0]
+        elif allow_any:
+            data_dir = sorted(candidates)[0]
+        else:
+            return None, (
+                "ambiguous data directories (several tokenizers attached): "
+                + "; ".join(candidates)
+                + " — set KISLAP_DATA_DIR explicitly"
+            )
+    elif allow_any:
+        data_dir = sorted(candidates)[0]
+    else:
+        return None, (
+            "ambiguous data directories: " + "; ".join(candidates)
+            + " — set KISLAP_DATA_DIR explicitly"
+        )
+
+    hint = _tokenizer_vocab_hint(data_dir)
+    if model_vocab and hint and hint != model_vocab:
+        return None, (
+            "data at %s was tokenized with a %d-token vocabulary, but the "
+            "model has %d — the corpus and the model must match"
+            % (data_dir, hint, model_vocab)
+        )
+    return data_dir, None
+
+
+def model_vocab_for(preset, config_json=None):
+    """The vocabulary size of the model this kernel is about to train."""
+    if config_json:
+        try:
+            parsed = json.loads(config_json)
+            if isinstance(parsed, dict) and isinstance(parsed.get("vocab_size"), int):
+                return int(parsed["vocab_size"])
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+    try:
+        from kislap.config import KislapConfig
+
+        if preset == "pilot":
+            return KislapConfig.pilot().vocab_size
+        return KislapConfig().vocab_size
+    except Exception:
         return None
 
-    def is_val_dir(d):
-        return os.path.basename(d.rstrip("/")).lower() == "val"
 
-    # Prefer a directory that has a val/ sibling layout, never a val dir
-    # itself, and break ties by name so the choice is reproducible.
-    def rank(d):
-        has_val = 1 if os.path.isdir(os.path.join(d, "val")) else 0
-        return (has_val, sizes[d])
+def find_val_dir(data_dir):
+    """The validation shards for a data directory.
 
-    candidates = [d for d in sizes if not is_val_dir(d)] or list(sizes)
-    best = max(candidates, key=lambda d: (rank(d), [-ord(c) for c in d]))
-    return best
+    Two layouts exist in the wild: the val dir *inside* the data dir
+    (pilot_data, and tokenizer_loss writes ``<data>/<tokenizer>/val``), or
+    beside it. Inside wins — it is the one that belongs to this corpus.
+    """
+    inside = os.path.join(data_dir, "val")
+    if os.path.isdir(inside):
+        return inside
+    beside = os.path.join(os.path.dirname(data_dir.rstrip("/")), "val")
+    if os.path.isdir(beside):
+        return beside
+    return None
 
 
 def main() -> int:
@@ -56,20 +159,20 @@ def main() -> int:
         print("kislap modules not bundled into this kernel:", e)
         return 2
 
-    data_dir = find_shards()
-    if not data_dir:
-        print("no .bin shards found under /kaggle/input — attach kislap-pilot-data")
-        return 3
-    print("data dir:", data_dir)
+    steps = int(os.environ.get("KISLAP_STEPS", "300"))
+    preset = os.environ.get("KISLAP_PRESET", "pilot")
+    seq_len = os.environ.get("KISLAP_SEQ_LEN", "1024")
+    config_json = os.environ.get("KISLAP_CONFIG_JSON")
+    model_vocab = model_vocab_for(preset, config_json)
+    print("model vocab:", model_vocab, flush=True)
 
-    # The data kernel writes a held-out mix to <data_dir>/val. Two layouts
-    # exist in the wild: the val dir *inside* the data dir (pilot_data), or
-    # beside it (tokenizer_loss writes <data>/<tokenizer>/val).
-    val_dir = os.path.join(data_dir, "val")
-    if not os.path.isdir(val_dir):
-        val_dir = os.path.join(os.path.dirname(data_dir.rstrip("/")), "val")
-    if not os.path.isdir(val_dir):
-        val_dir = None
+    data_dir, error = resolve_data_dir(model_vocab=model_vocab)
+    if error or not data_dir:
+        print("data dir error:", error, flush=True)
+        return 3
+    print("data dir:", data_dir, flush=True)
+
+    val_dir = find_val_dir(data_dir)
     print("val dir:", val_dir)
 
     try:

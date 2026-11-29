@@ -142,6 +142,66 @@ class KaggleApi:
                 time.sleep(min(1.0 * (attempt + 1), 5.0))
         raise KaggleApiError(f"download failed: {last}")
 
+    def _download_file(self, url: str, path: str,
+                       timeout: Optional[float] = None) -> str:
+        """Stream a URL to ``path``, resuming if the connection drops.
+
+        A multi-hundred-megabyte checkpoint does not survive one phone
+        connection: the first attempt at the 546 MB pilot checkpoint died
+        with ``IncompleteRead`` after 7.7 MB. So the file is written
+        incrementally and a retry asks for the **remaining bytes** with an
+        HTTP ``Range`` header. If the server ignores the range and replies
+        ``200`` (the whole body), the file is rewritten from scratch
+        rather than silently corrupted.
+        """
+        attempts = max(1, self.max_retries)
+        last: Optional[Exception] = None
+        for attempt in range(attempts):
+            offset = os.path.getsize(path) if os.path.exists(path) else 0
+            headers = {"User-Agent": "kislap/0.0.1"}
+            if offset:
+                headers["Range"] = f"bytes={offset}-"
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+                    status = getattr(resp, "status", None) or resp.getcode()
+                    resumed = offset > 0 and status == 206
+                    mode = "ab" if resumed else "wb"
+                    expected = resp.headers.get("Content-Length")
+                    expected_len = int(expected) if expected and expected.isdigit() else None
+                    written = 0
+                    with open(path, mode) as fh:
+                        while True:
+                            chunk = resp.read(1 << 20)
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                            written += len(chunk)
+                    # A truncated body looks like a clean EOF to a plain
+                    # read, so the announced length is checked explicitly:
+                    # a short read must trigger the resume, not be accepted
+                    # as a complete file.
+                    if expected_len is not None and written != expected_len:
+                        raise http.client.IncompleteRead(
+                            f"expected {expected_len} bytes, received {written}"
+                        )
+                return path
+            except urllib.error.HTTPError as e:
+                if 400 <= e.code < 500:
+                    raise KaggleApiError(f"download failed: {e}") from e
+                last = e
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                ConnectionError,
+                OSError,
+                http.client.HTTPException,
+            ) as e:
+                last = e
+            if attempt + 1 < attempts:
+                time.sleep(min(1.0 * (attempt + 1), 5.0))
+        raise KaggleApiError(f"download failed: {last}")
+
     # ---- kernels ---------------------------------------------------------
 
     def push_kernel(self, metadata: Dict[str, Any], code: str) -> Dict[str, Any]:
@@ -201,8 +261,6 @@ class KaggleApi:
             if not safe:
                 continue
             path = os.path.join(dest_dir, safe)
-            data = self._fetch_bytes(url)
-            with open(path, "wb") as f:
-                f.write(data)
+            self._download_file(url, path)
             written.append(path)
         return written
