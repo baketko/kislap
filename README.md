@@ -6,6 +6,13 @@ sharp enough to be useful — plus its own agent harness.
 > Working name of record: **Kislap** (Filipino: *spark / gleam*).
 > First model: **Kislap 1 Nano** (~275M params, 64k context target).
 
+> **This repo is the reference implementation.** The successor family is
+> **Buntuan** (Filipino: *constellation / cluster of stars*) — see
+> [`docs/MASTER_LOOP.md`](docs/MASTER_LOOP.md) §0.1–0.2 for the name's
+> uniqueness evidence, the naming convention, and the migration checklist.
+> Buntuan inherits the *proven code and the audit trail*, and re-derives its
+> own architecture, vocabulary, corpus and measurements.
+
 ## What this repo contains
 
 | Component | Role |

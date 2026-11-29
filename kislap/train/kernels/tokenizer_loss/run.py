@@ -236,8 +236,6 @@ def train_candidate(name, data_dir, bpt, vocab, config_path=None):
         "--data-dir", data_dir,
         "--val-data-dir", os.path.join(data_dir, "val"),
         "--out-dir", os.path.join(WORK, "run_" + name),
-        "--preset", "pilot",
-        "--vocab-size", str(vocab),
         "--seq-len", "1024",
         "--batch-size", "8",
         "--grad-accum", "8",
@@ -256,9 +254,11 @@ def train_candidate(name, data_dir, bpt, vocab, config_path=None):
     ]
     if config_path:
         # Parameter-parity mode: the FFN width is solved per vocabulary so
-        # every candidate sits on the same parameter budget.
-        argv = [a for a in argv if not a.startswith("--preset")]
+        # every candidate sits on the same parameter budget. The config file
+        # already carries the vocabulary — do not also pass --vocab-size.
         argv += ["--config-json", config_path]
+    else:
+        argv += ["--preset", "pilot", "--vocab-size", str(vocab)]
     buf = io.StringIO()
     with contextlib.redirect_stdout(_Tee(sys.stdout, buf)):
         rc = pretrain.main(argv)

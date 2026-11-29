@@ -1,8 +1,8 @@
-# KISLAP — Master Loop Engineering Prompt
+# BUNTUAN — Master Loop Engineering Prompt
 
-**Build a from-scratch Filipino/English edge LLM family (Kislap 1 Nano ~275M,
-64k context; Mini ~600M later) on free Kaggle/Colab T4 GPUs, plus the agent
-harness that makes it useful.**
+**Build Buntuan — a from-scratch Filipino/English edge LLM family (Buntuan 1
+Nano ~275M, 64k context; Buntuan 1 Mini ~600M later) on free Kaggle/Colab T4
+GPUs, plus the agent harness that makes it useful.**
 
 This file is the operating system for the project. It is designed to be
 **pasted into an agent session** and run repeatedly, or read as the project's
@@ -10,7 +10,8 @@ engineering constitution. It contains everything needed to take the project
 from 0% to 100% without rediscovering context: the spec, the loop, the gates,
 the capability contracts, the failure modes, and the definition of done.
 
-Repo: `/storage/emulated/0/OpenCode.android-projects/kislap`
+Working tree today: `/storage/emulated/0/OpenCode.android-projects/kislap`
+(the proven **Kislap reference implementation** — see §0.2)
 State of truth: this file + `docs/AUDIT.md` + `ROADMAP.md` + `CHANGELOG.md` +
 `docs/decisions/*.md` + `docs/audit/*.md`.
 
@@ -29,12 +30,92 @@ progress on its own, it must end with a *written, evidence-backed* blocker
 
 ---
 
+## 0.1 Identity — the name, and why it is free
+
+**Buntuan** (Filipino: *constellation, a cluster of stars*). Each model in the
+family is a star; the family is the constellation. The metaphor also states
+the thesis: at 275M, one model is not the product — the *constellation* of
+models, harness and tools is.
+
+**Uniqueness verification (2026-11-29, before adoption):**
+
+| Registry | Query | Result |
+|---|---|---|
+| Hugging Face models / datasets / spaces | `buntuan` | **0 hits** (0 / 0 / 0) |
+| PyPI | `buntuan` | free (404) |
+| npm | `buntuan` | free (404) |
+| GitHub | `buntuan` | one unrelated repo (an Australian oyster business) |
+| Web | `"Buntuan" AI model LLM` | no results |
+
+Rejected candidates and why: `ulap` (an existing AI-coder project named
+ULAP), `sindi` (8 HF models, PyPI taken), `tubo` and `sulat` (PyPI + npm
+taken, HF models present), `sinag` (npm taken), `tawag` / `bisang` / `palayok`
+/ `tindig` / `kapat` (6+ GitHub repos each — mostly unrelated student
+projects, but too crowded for a permanent name).
+
+**Naming convention (fixed):**
+
+| Thing | Name |
+|---|---|
+| Family | **Buntuan** |
+| Models | **Buntuan 1 Nano** (~275M), **Buntuan 1 Mini** (~600M) |
+| Serving binary / server | `buntuan-serve` (Buntuan Serve) |
+| Agent harness | `buntuan-core` (Buntuan Core) |
+| Builder workflow | `buntuan-forge` (Buntuan Forge) |
+| Eval suite | `buntuan-bench` (Buntuan Bench) |
+| Python package | `buntuan/` (mirrors `kislap/`) |
+| HF org / repos | `<org>/buntuan-1-nano`, `<org>/buntuan-tokenizers` |
+| Control tokens | `<|mode:flash|>`, `<|think|>`, `</|think|>`, `<|tool_call|>` |
+
+**Rule:** the name is never reused for another project, and any collision
+found later is resolved by renaming the *new* thing, not this one.
+
+---
+
+## 0.2 Lineage — what carries over from Kislap
+
+Buntuan is a **new model family**, not a rename of the old one. It starts
+from the Kislap codebase because that code is *proven*, not because the name
+is convenient.
+
+**Carried over (reuse as-is):** the stdlib correctness oracle and the
+full-forward parity gate, the PyTorch model + chunked-CE training loop, the
+Kaggle push/poll/download loop and the auto-bundler, the data kernels, the
+Bench protocol, the security model (vault + the `--env` credential guard),
+and the whole audit trail in `docs/audit/` + `docs/decisions/`.
+
+**Rebuilt from scratch for Buntuan:** the `buntuan/` package, the model
+config and the tokenizer (re-chosen with Buntuan's own data mix), the corpus,
+the agent harness, the serving layer, the eval suite and every artifact that
+carries the old name.
+
+**The migration checklist (P0 of the Buntuan tree):**
+
+1. Copy `kislap/` → `buntuan/`, keeping the module boundaries identical
+   (the parity tests and the audit trail only transfer if the code does).
+2. Re-point every import; the local gate must stay green with zero behaviour
+   change — the diff is a rename, and the rename is proven by the same
+   133 tests plus the same T4 selftest.
+3. Re-issue the naming tokens: model card, HF repo, server binary, control
+   tokens (`<|tool_call|>` etc. stay stable — they are wire format, not
+   branding).
+4. Start the Buntuan corpus and tokenizer bake-off **from scratch** with the
+   improved protocol (parameter parity + stratified validation), so Buntuan's
+   tokenizer decision rests on Buntuan's own evidence, not on Kislap's.
+
+**Do not carry over:** Kislap's *conclusions* as if they were Buntuan's
+facts. The architecture, the vocabulary and every measured number must be
+re-derived under Buntuan's own protocol. The bake-off result that selected
+bpe64k for Kislap is a prior, not a result for Buntuan.
+
+---
+
 ## 1. Mission and spec (the authoritative requirements)
 
 These are the user's locked requirements. Quote them when judging work; they
 are not negotiable without an explicit new instruction from the user.
 
-1. **Family "Kislap"**: Kislap 1 Nano (~275M params, 64k context), then Mini
+1. **Family "Kislap"**: Buntuan 1 Nano (~275M params, 64k context), then Mini
    ~600M. **Nano first**, and Nano must include the improvements.
 2. **Languages**: must produce **Filipino and English outputs**. Taglish is an
    **input format only** — understand it, never output it.
@@ -81,6 +162,10 @@ are not negotiable without an explicit new instruction from the user.
 
 ## 2. Current state (2026-11-29) — read this first
 
+This is the state of the **Kislap reference implementation** — the code and
+the evidence Buntuan inherits. Buntuan's own ledger starts empty except for
+this table and §0.2's checklist.
+
 | Area | State |
 |---|---|
 | Repo | 22 commits, `133` local stdlib tests green (`bash scripts/check.sh`) |
@@ -91,7 +176,19 @@ are not negotiable without an explicit new instruction from the user.
 | In flight | `kislap-pilot-train` v1 (300 steps, first real end-to-end training), `kislap-tokenizer-loss` v5 (parameter-parity tokenizer confirmation, ~5 GPU-h) |
 | Bench | Protocol **frozen** in `docs/audit/06-bench.md`; minimal loglikelihood runner written (`kislap/train/kernels/bench/run.py`), not yet run |
 | Audit | `02-numerics` (done), `06-bench` (done), `01-security` / `03-protocols` / `05-design` (in progress) |
-| Not started | Kislap Core (agent harness), Forge (builder), Console v2, multimodal path, Nano pretrain, Mini |
+| Not started | Buntuan Core (agent harness), Forge (builder), Console v2, multimodal path, Nano pretrain, Mini |
+
+**Buntuan's first three moves** (from the Kislap state above):
+
+1. **P0 — the rename-and-prove migration** (§0.2): `kislap/` → `buntuan/`,
+   same behaviour, same green gate. Cheap, and it makes every later artifact
+   unambiguous.
+2. **P1 — Buntuan's own tokenizer + corpus bake-off**, under the improved
+   protocol (parameter parity + stratified validation + published parameter
+   counts), so Buntuan's vocabulary rests on Buntuan's evidence.
+3. **P2 — the agent harness core** (tool dialect → tool loop → memory → RAG →
+   compaction → MCP): it needs no trained model, so it compounds while the
+   GPU is busy.
 
 **Two facts that change how you read everything else:**
 
@@ -262,7 +359,7 @@ format, license-gated distillation from the user's NVIDIA NIM teachers
 no thinking block; think emits a bounded one; boost emits a longer one plus
 tool use), and a Taglish-input test shows Filipino/English output.
 
-### P6 — Serving: "Kislap Serve" ⬜ (0%)
+### P6 — Serving: "Buntuan Serve" ⬜ (0%)
 
 One process, two API surfaces: OpenAI-compatible (`/v1/chat/completions`,
 `/v1/models`) for OpenCode/Cline/Kilo/Codex/DeepSeek Harness, plus an
@@ -274,7 +371,7 @@ Ollama: recon only.
 **Gate:** the same model answers through all six harnesses with one prompt and
 one tool call; a 64k context survives a compaction round-trip.
 
-### P7 — Kislap Core (the agent harness) ⬜ (0%)
+### P7 — Buntuan Core (the agent harness) ⬜ (0%)
 
 See §6 for the contracts. Build order: tool schema + registry → tool loop →
 MCP client → memory → RAG → compaction → subagents → sandbox tiers →
@@ -317,7 +414,7 @@ values in any response**.
 **Gate:** a new model variant can be specified, piloted and frozen by a human
 who did not write the pipeline.
 
-### P11 — Kislap 1 Mini ⬜ (0%)
+### P11 — Buntuan 1 Mini ⬜ (0%)
 
 ~600M, applying everything Nano learned. Nano must include the improvements
 (spec 1) — Mini is not where the ideas land for the first time.
@@ -550,7 +647,7 @@ Each of these was a real bug that cost GPU hours or produced wrong numbers.
 - [ ] The tokenizer decision survives a parameter-parity confirmation.
 - [ ] The bench protocol is frozen and every published number carries a
       decontamination count, a checkpoint hash, a seed, and a git commit.
-- [ ] Kislap Serve answers through OpenCode, Cline, Kilo, Claude Code, DeepSeek
+- [ ] Buntuan Serve answers through OpenCode, Cline, Kilo, Claude Code, DeepSeek
       Harness and Codex, with one tool call, at 64k context, surviving
       compaction.
 - [ ] The agent harness completes a scripted coding task end-to-end (tools,
@@ -565,7 +662,7 @@ Each of these was a real bug that cost GPU hours or produced wrong numbers.
       explicitly accepted with a reason.
 - [ ] The model card states what the model is good at, what it is not, and how
       each number was produced.
-- [ ] Mini (~600M) exists and beats Nano on the frozen bench at equal
+- [ ] Buntuan 1 Mini (~600M) exists and beats Nano on the frozen bench at equal
       tokens/param.
 
 ---
@@ -626,3 +723,4 @@ The project's value is not the parameter count — it is that **every claim is
 falsifiable and the agent can actually use the model**. A smaller model with a
 verified harness beats a bigger model with unverifiable claims. Keep building
 toward that, and keep the evidence honest.
+
