@@ -23,7 +23,8 @@ class TestConfigFromArgs(unittest.TestCase):
     def test_vocab_default_kept(self):
         from kislap.train.pretrain import _config_from_args
 
-        self.assertEqual(_config_from_args(self._args()).vocab_size, 48000)
+        # The pilot preset now uses the bake-off winning vocabulary (64k).
+        self.assertEqual(_config_from_args(self._args()).vocab_size, 64000)
 
     def test_nano_v2_preset(self):
         from kislap.train.pretrain import _config_from_args
@@ -52,6 +53,29 @@ class TestConfigFromArgs(unittest.TestCase):
         self.assertEqual(cfg.embed_scale, 32.0)
         self.assertEqual(cfg.logit_softcap, 30.0)
         self.assertEqual(cfg.local_window, 512)
+
+    def test_json_config_keeps_tuple_layer_pattern(self):
+        """A config loaded from JSON must compare equal to the same config.
+
+        JSON has no tuples, so ``layer_pattern`` arrives as a list. The
+        resume guard compares configs field by field, so a list-vs-tuple
+        mismatch would refuse every legitimate resume of a JSON run.
+        """
+        import json
+        import tempfile
+        from dataclasses import asdict
+        from pathlib import Path
+
+        from kislap.config import KislapConfig
+        from kislap.train.pretrain import _config_from_args, config_mismatches
+
+        cfg = KislapConfig.pilot()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cfg.json"
+            path.write_text(json.dumps(asdict(cfg)), encoding="utf-8")
+            loaded = _config_from_args(self._args(config_json=str(path)))
+        self.assertIsInstance(loaded.layer_pattern, tuple)
+        self.assertEqual(config_mismatches(asdict(cfg), asdict(loaded)), [])
 
 
 class TestConfigMismatches(unittest.TestCase):

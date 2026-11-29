@@ -118,7 +118,13 @@ class ShardLoader:
 def _config_from_args(args) -> KislapConfig:
     if args.config_json:
         raw = Path(args.config_json).read_text(encoding="utf-8")
-        cfg = KislapConfig(**json.loads(raw))
+        data = json.loads(raw)
+        # JSON has no tuples: keep layer_pattern a tuple so a config loaded
+        # from JSON compares equal to the same config built in Python
+        # (the resume guard compares them field by field).
+        if isinstance(data.get("layer_pattern"), list):
+            data["layer_pattern"] = tuple(data["layer_pattern"])
+        cfg = KislapConfig(**data)
     elif args.preset == "pilot":
         cfg = KislapConfig.pilot()
     elif args.preset == "nano":

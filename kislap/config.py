@@ -30,16 +30,22 @@ SPECIAL_TOKENS = {
 
 @dataclass(frozen=True)
 class KislapConfig:
-    """Architecture blueprint. Defaults = Kislap 1 Nano (locked)."""
+    """Architecture blueprint. Defaults = Kislap 1 Nano (locked).
+
+    Vocabulary: **64k**, chosen by the val bits/byte bake-off (ADR 0005).
+    The FFN width is re-solved so the *total* stays at the ~275M budget:
+    a bigger vocabulary buys a bigger embedding table, and that budget must
+    come from somewhere.
+    """
 
     name: str = "kislap-1-nano"
-    vocab_size: int = 48_000
+    vocab_size: int = 64_000
     dim: int = 1024
     n_layers: int = 20
     n_heads: int = 16
     n_kv_heads: int = 4
     head_dim: int = 64
-    ffn_hidden: int = 2816
+    ffn_hidden: int = 2544
     rms_norm_eps: float = 1e-6
     rope_theta: float = 1_000_000.0
     local_window: int = 2048
@@ -112,18 +118,42 @@ class KislapConfig:
 
     @classmethod
     def pilot(cls) -> "KislapConfig":
-        """~53M model for the M2 ablation ladder (52,768,512 params)."""
+        """~53M model for the M2 ablation ladder (52,850,432 params).
+
+        Same vocabulary as the shipping model (64k) and the same ~53M
+        parameter budget: the FFN width is re-solved for the bigger embedding
+        table, so a pilot bpb delta is attributable to the change under test
+        and not to a size change.
+        """
         return cls(
             name="kislap-pilot-53m",
-            vocab_size=48_000,
+            vocab_size=64_000,
             dim=512,
             n_layers=10,
             n_heads=8,
             n_kv_heads=2,
             head_dim=64,
-            ffn_hidden=1408,
+            ffn_hidden=880,
             local_window=512,
             max_seq_len=8192,
+        )
+
+    @classmethod
+    def nano_deep_64k(cls) -> "KislapConfig":
+        """Nano at 64k with **22 layers** instead of 20 (same ~275M budget).
+
+        The alternative way to spend the budget a 64k vocabulary frees:
+        depth instead of FFN width. nanochat's "depth is the dial" claim says
+        this should win; the ablation ladder, not this doc, decides.
+        """
+        from dataclasses import replace
+
+        base = cls()
+        return replace(
+            base,
+            name="kislap-1-nano-deep-64k",
+            n_layers=22,
+            ffn_hidden=2240,
         )
 
     @classmethod

@@ -40,10 +40,13 @@ class TestAblationLadder(unittest.TestCase):
         self.assertEqual(cfg.param_count(), base.param_count() + base.dim * base.vocab_size)
 
     def test_solver_lands_near_target(self):
-        target = KislapConfig().param_count()
-        ffn = self.mod.solve_ffn(960, 24, 15, 3, 64, 48000, target, multiple=64)
+        base = KislapConfig()
+        target = base.param_count()
+        # The solver must be given the *same* vocabulary the config uses,
+        # otherwise the embedding table is mispriced.
+        ffn = self.mod.solve_ffn(960, 24, 15, 3, 64, base.vocab_size, target, multiple=64)
         cfg = replace(
-            KislapConfig(), dim=960, n_layers=24, n_heads=15, n_kv_heads=3, ffn_hidden=ffn
+            base, dim=960, n_layers=24, n_heads=15, n_kv_heads=3, ffn_hidden=ffn
         )
         self.assertLess(abs(cfg.param_count() - target) / target, 0.01)
 

@@ -8,8 +8,16 @@ from kislap.config import SPECIAL_TOKENS, KislapConfig
 class TestConfig(unittest.TestCase):
     def test_nano_param_count(self):
         cfg = KislapConfig()
-        self.assertEqual(cfg.param_count(), 274_640_384)
-        self.assertEqual(cfg.non_embedding_param_count, 225_488_384)
+        # 64k vocabulary (ADR 0005), FFN re-solved to hold the ~275M budget.
+        self.assertEqual(cfg.param_count(), 274_312_704)
+        self.assertEqual(cfg.non_embedding_param_count, 208_776_704)
+
+    def test_nano_deep_64k_variant(self):
+        cfg = KislapConfig.nano_deep_64k()
+        self.assertEqual(cfg.n_layers, 22)
+        self.assertEqual(cfg.vocab_size, 64_000)
+        # Same budget as the locked blueprint, spent on depth instead of width.
+        self.assertLess(abs(cfg.param_count() - 274_640_384) / 274_640_384, 0.01)
 
     def test_micro_param_count(self):
         cfg = KislapConfig.micro()
@@ -18,8 +26,8 @@ class TestConfig(unittest.TestCase):
 
     def test_pilot_param_count(self):
         cfg = KislapConfig.pilot()
-        self.assertEqual(cfg.param_count(), 52_768_512)
-        self.assertEqual(cfg.non_embedding_param_count, 28_192_512)
+        self.assertEqual(cfg.param_count(), 52_850_432)
+        self.assertEqual(cfg.non_embedding_param_count, 20_082_432)
 
     def test_layer_pattern(self):
         cfg = KislapConfig()

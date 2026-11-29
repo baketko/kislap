@@ -87,6 +87,9 @@ def _nano_ladder() -> dict:
         ),
         "nano_win512": replace(base, name="kislap-nano-win512", local_window=512),
         "nano_all_rope": replace(base, name="kislap-nano-all-rope", nope_every=0),
+        # 22 layers instead of 20 at the same ~275M budget: the other way to
+        # spend what a 64k vocabulary frees (depth instead of FFN width).
+        "nano_deep64k": KislapConfig.nano_deep_64k(),
         "nano_v2": replace(KislapConfig.nano_v2(), name="kislap-nano-v2"),
         # Untied embeddings: +48M params (+17.5%). Not param-parity; kept only
         # to measure whether the modded-nanogpt speedrun result transfers.

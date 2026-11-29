@@ -12,6 +12,7 @@ import sys
 import time
 import urllib.request
 from array import array
+from dataclasses import asdict
 
 
 def _ensure_deps() -> None:
@@ -49,6 +50,8 @@ STEPS = int(os.environ.get("KISLAP_STEPS", "1000"))
 # estimate must be wide enough to resolve it (see docs/audit/02-numerics.md).
 VAL_BATCHES = int(os.environ.get("KISLAP_VAL_BATCHES", "16"))
 SEED = int(os.environ.get("KISLAP_SEED", "1337"))
+# Every candidate is solved onto this parameter budget (parameter parity).
+TARGET_PARAMS = int(os.environ.get("KISLAP_TARGET_PARAMS", "52850432"))
 # A source that delivers less than this fraction of its quota is broken.
 MIN_SOURCE_RATIO = float(os.environ.get("KISLAP_MIN_SOURCE_RATIO", "0.5"))
 _only = os.environ.get("KISLAP_TOKENIZERS", "")
@@ -201,7 +204,32 @@ def pilot_params(vocab: int) -> int:
         KislapConfig.pilot().dim * vocab
 
 
-def train_candidate(name, data_dir, bpt, vocab):
+def pilot_config_for_vocab(vocab: int, target_params: int):
+    """Pilot shape at this vocabulary, with the FFN solved to the same budget.
+
+    The first bake-off compared tokenizers at a *fixed architecture*, which
+    gave bpe64k +16.4M parameters (+31% of the pilot model) over bpe32k. A
+    bpb win bought partly with capacity is not a tokenizer win. This builds
+    every candidate on the same parameter budget, so the comparison is
+    "what does this vocabulary buy per parameter" — the question the Nano
+    decision actually asks.
+    """
+    from dataclasses import replace
+
+    from kislap.config import KislapConfig
+
+    base = KislapConfig.pilot()
+    d, L, hd = base.dim, base.n_layers, base.head_dim
+    kv_dim = base.n_kv_heads * hd
+    attn = 2 * d * d + 2 * d * kv_dim
+    norms = 2 * d + (2 * hd if base.use_qk_norm else 0)
+    fixed = L * (attn + norms) + d * vocab + d
+    per_row = 3 * d * L
+    ffn = max(16, int(round(((target_params - fixed) / per_row) / 16.0)) * 16)
+    return replace(base, vocab_size=vocab, ffn_hidden=ffn)
+
+
+def train_candidate(name, data_dir, bpt, vocab, config_path=None):
     from kislap.train import pretrain
 
     argv = [
@@ -226,6 +254,11 @@ def train_candidate(name, data_dir, bpt, vocab):
         "--bytes-per-token", f"{bpt:.6f}",
         "--seed", str(SEED),
     ]
+    if config_path:
+        # Parameter-parity mode: the FFN width is solved per vocabulary so
+        # every candidate sits on the same parameter budget.
+        argv = [a for a in argv if not a.startswith("--preset")]
+        argv += ["--config-json", config_path]
     buf = io.StringIO()
     with contextlib.redirect_stdout(_Tee(sys.stdout, buf)):
         rc = pretrain.main(argv)
@@ -312,11 +345,17 @@ def main() -> int:
             stats = tokenize_candidate(tok, groups, data_dir)
             stats["tokenize_s"] = round(time.monotonic() - t1, 1)
             log(event="tokenized", name=name, **stats)
-            # The parameter count belongs next to every bpb number: a bigger
-            # vocabulary buys a bigger embedding table, and that is capacity,
-            # not tokenization quality.
-            stats["params"] = pilot_params(vocab)
-            trained = train_candidate(name, data_dir, stats["bytes_per_token"], stats["vocab"])
+            # Parameter parity: every candidate gets the same budget, with the
+            # FFN width solved per vocabulary.
+            cfg = pilot_config_for_vocab(vocab, TARGET_PARAMS)
+            cfg_path = os.path.join(WORK, f"cfg_{name}.json")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(asdict(cfg), f, indent=2)
+            stats["params"] = cfg.param_count()
+            stats["ffn_hidden"] = cfg.ffn_hidden
+            log(event="config", name=name, params=stats["params"], ffn=cfg.ffn_hidden)
+            trained = train_candidate(name, data_dir, stats["bytes_per_token"], stats["vocab"],
+                                      config_path=cfg_path)
             stats.update(trained)
         except Exception as e:  # noqa: BLE001
             # One candidate failing must not take the others down with it.

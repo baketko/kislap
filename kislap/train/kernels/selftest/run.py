@@ -660,8 +660,8 @@ def t_shard_loader():
 def t_tokenizer():
     from tokenizers import Tokenizer
 
-    url = "https://huggingface.co/Caasiyatnilab/kislap-tokenizers/resolve/main/bpe48k.json"
-    path = os.path.join(WORK, "bpe48k.json")
+    url = "https://huggingface.co/Caasiyatnilab/kislap-tokenizers/resolve/main/bpe64k.json"
+    path = os.path.join(WORK, "bpe64k.json")
     urllib.request.urlretrieve(url, path)
     tok = Tokenizer.from_file(path)
     text = "Kislap ay isang maliit na modelo. It prints JSON, then stops."

@@ -10,7 +10,22 @@ import os
 
 
 def find_shards():
-    """Locate the shard directory with the most data (robust to mount paths)."""
+    """Locate the training shard directory.
+
+    Explicit beats clever: ``KISLAP_DATA_DIR`` wins if it exists. Otherwise
+    pick the directory with the most data — but *deterministically*, because
+    an attached output can hold several tokenized corpora (one per
+    tokenizer) with byte-identical sizes, and "max by bytes" alone resolves
+    that by dict order, i.e. by luck.
+
+    The validation subdirectory is never chosen as the training directory.
+    """
+    explicit = os.environ.get("KISLAP_DATA_DIR")
+    if explicit:
+        if os.path.isdir(explicit):
+            return explicit
+        print("KISLAP_DATA_DIR does not exist:", explicit, flush=True)
+
     sizes = {}
     for root in ("/kaggle/input", "/kaggle/working"):
         for pattern in (root + "/**/*.bin",):
@@ -19,7 +34,19 @@ def find_shards():
                 sizes[d] = sizes.get(d, 0) + os.path.getsize(p)
     if not sizes:
         return None
-    return max(sizes, key=sizes.get)
+
+    def is_val_dir(d):
+        return os.path.basename(d.rstrip("/")).lower() == "val"
+
+    # Prefer a directory that has a val/ sibling layout, never a val dir
+    # itself, and break ties by name so the choice is reproducible.
+    def rank(d):
+        has_val = 1 if os.path.isdir(os.path.join(d, "val")) else 0
+        return (has_val, sizes[d])
+
+    candidates = [d for d in sizes if not is_val_dir(d)] or list(sizes)
+    best = max(candidates, key=lambda d: (rank(d), [-ord(c) for c in d]))
+    return best
 
 
 def main() -> int:
@@ -35,10 +62,12 @@ def main() -> int:
         return 3
     print("data dir:", data_dir)
 
-    # The data kernel writes a held-out mix to <data_dir>/val.
-    val_dir = os.path.join(os.path.dirname(data_dir.rstrip("/")), "val")
+    # The data kernel writes a held-out mix to <data_dir>/val. Two layouts
+    # exist in the wild: the val dir *inside* the data dir (pilot_data), or
+    # beside it (tokenizer_loss writes <data>/<tokenizer>/val).
+    val_dir = os.path.join(data_dir, "val")
     if not os.path.isdir(val_dir):
-        val_dir = os.path.join(data_dir, "val")
+        val_dir = os.path.join(os.path.dirname(data_dir.rstrip("/")), "val")
     if not os.path.isdir(val_dir):
         val_dir = None
     print("val dir:", val_dir)
