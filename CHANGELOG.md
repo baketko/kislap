@@ -6,6 +6,31 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
 ## [Unreleased]
 
 ### Added
+- **Buntuan Core** (`kislap/core/`) — the agent harness, stdlib-only so it runs on
+  the phone and inside the local test gate:
+  - `tools.py` — the **flat tool-call dialect** (`{"tool", "args", "id"}`, one JSON
+    object per line inside `<|tool_call|>`), a registry, a dispatcher that never
+    raises (a crash becomes an error *result*), and code-fence-tolerant parsing.
+  - `modes.py` — think / flash / boost as a **budgeted runtime policy**: Flash
+    cannot emit a thinking block, Think is capped at 512 tokens, Boost at 2048
+    plus a critique; the mode travels as `<|mode:…|>`.
+  - `loop.py` — the model ⇄ tool loop with a **replayable trace**, malformed-call
+    recovery, and model/tool-call budgets.
+  - `memory.py` — durable typed memory (`fact` / `decision` / `artifact` /
+    `preference`) in JSONL, retrieved with BM25 + a bounded recency boost.
+  - `rag.py` — chunk → index → retrieve → **cite**: every retrieved chunk carries a
+    source handle that Verified Mode can check an answer against.
+  - `textindex.py` — a stdlib BM25 index (deterministic, no embeddings needed).
+  - `compaction.py` — **structured** compaction: goal, decisions, open questions,
+    artifacts, next action — written atomically to disk, so the working state
+    survives both the compaction and a process restart.
+  - `mcp.py` — a stdlib MCP client for the current spec (2026-07-28): Streamable
+    HTTP (POST-only endpoint, `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name`
+    headers, JSON *and* SSE replies, legacy `initialize` fallback) and stdio;
+    MCP tools are flattened into the same flat dialect the model uses.
+- **The first real training run** (`kislap-pilot-train` v1, Tesla T4): 300 steps,
+  19.66M tokens, 52,850,432 params, validation loss **5.7823 → 5.1136 → 4.7822**,
+  ~6.5k tok/s, checkpoints published. Report: `artifacts/kislap-pilot-train/`.
 - **`docs/MASTER_LOOP.md`** — the project's operating system: the authoritative
   spec, the work loop (orient → select → implement → verify → record → commit
   → reflect), the 0% → 100% phase map (P0–P12), the capability contracts
@@ -13,19 +38,37 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
   compaction, Verified Mode, multimodal), the verification matrix, the audit
   protocol, the risk register, the failure modes already paid for, and the
   definition of done. Also copied to the phone's Download folder as
-  `KISLAP_MASTER_LOOP.md`.
+  `BUNTUAN_MASTER_LOOP.md`.
 - `kislap/train/kernels/bench/run.py` — the minimal Bench runner: teacher-forced
   loglikelihood scoring (Belebele `tgl_Latn` + `ceb_Latn` negative control,
   XNLI `fil`, own holdout cloze) with 13-gram decontamination against the
   training shards and a published drop count.
 - `kislap/train/secrets.py` — credential guard: refuses to push a kernel whose
   source would contain a secret, and never prints values (only names).
-- `docs/audit/` — the six-track deep audit: `02-numerics` (fix list + the
-  experiment-design warnings), `06-bench` (the frozen measurement protocol),
-  plus security, protocols, design and spec-review reports.
+- `docs/audit/` — the six-track deep audit: `00-spec-review` (every one of the 13
+  requirements, with what is real vs. aspirational), `02-numerics`, `04-kernel-
+  execution`, `06-bench` (the frozen measurement protocol), plus security,
+  protocols and design reports.
 - `kaggle-selftest` grew to **21 checks**: `C3` proves the **full forward pass**
   of the torch model equals the stdlib oracle (both flag sets, argmax
   agreement), `C4` proves the logits a caller sees are the logits the loss saw.
+
+### Fixed
+- **A32** — the pilot kernel silently trained a **64k-vocabulary model on
+  32k-tokenizer data**: an explicit `KISLAP_DATA_DIR` that did not exist was
+  only a warning, and the fallback ("most bytes") picked the 32k corpus
+  because it has more bytes for the same text. An explicit path that is
+  missing is now **fatal**, the corpus whose vocabulary matches the model is
+  chosen, and a mismatch is fatal. 20 regression tests.
+- **A33** — the 546 MB pilot checkpoint could not be downloaded (the phone's
+  connection dropped after 7.7 MB and the whole artifact was lost). Output
+  files are now streamed and **resumed** with an HTTP `Range` request, and
+  the announced length is checked, because a truncated body looks like a
+  clean EOF. 4 regression tests.
+- The training loop refuses `--bf16` on GPUs without native bf16 (T4), refuses
+  to resume across a config mismatch (it used to overwrite the other
+  variant's checkpoint), saves/restores RNG state so a resumed run does not
+  replay the same data windows, and logs per-run throughput.
 
 ### Changed
 - **Tokenizer: bpe64k adopted** (ADR 0005) — the 1000-step bake-off gave
@@ -45,10 +88,9 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
 - `scripts/kaggle_run.py --env` refuses credential-shaped names/values and
   prints only variable names (a pushed kernel's source is retrievable via
   `kernels_pull`).
-- The training loop refuses `--bf16` on GPUs without native bf16 (T4), refuses
-  to resume across a config mismatch (it used to overwrite the other
-  variant's checkpoint), saves/restores RNG state so a resumed run does not
-  replay the same data windows, and logs per-run throughput.
+- The successor family is named **Buntuan** (Filipino: *constellation*);
+  uniqueness was verified against Hugging Face, PyPI, npm, GitHub and the web
+  before adoption. The working tree stays the proven reference implementation.
 
 ### Added
 - `kaggle-selftest` kernel: 19 hardware checks (parity with the stdlib oracle,

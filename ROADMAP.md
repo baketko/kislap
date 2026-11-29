@@ -31,10 +31,28 @@ This file is the checklist view of the same plan.
 - [x] Self-test kernel: 19/19 on Tesla T4; **21 checks** now (C3 parity, C4 softcap) — T4 re-run pending
 - [x] Architecture upgrades adopted (ADR 0004) + ablation ladder generator
 - [x] Tokenizer loss bake-off run: **bpe64k wins by 2.78%** → ADR 0005 (provisional)
-- [🔄] **Parameter-parity confirmation** of the tokenizer (equal budget, stratified val) — Kaggle `kislap-tokenizer-loss` v5
+- [🔄] **Parameter-parity confirmation** of the tokenizer (equal budget, stratified val) — Kaggle `kislap-tokenizer-loss` v6
+- [x] **First real training run**: `kislap-pilot-train` v1 — 300 steps, 19.66M tokens,
+      val_loss 5.78 → 4.78, checkpoints published (report: `artifacts/kislap-pilot-train/`)
+- [x] A32 fixed: the pilot kernel can no longer train on a wrong-vocabulary corpus
+- [🔄] Pilot train v2 on the **bpe64k** corpus (the run that counts for P3)
 - [ ] 1B-token uint16 corpus tokenized with **bpe64k** (pilot_data rerun with the winning tokenizer)
-- [ ] Pilot train kernel: stable 1k-step run, resumable checkpoint — 300-step end-to-end in flight
 - [ ] Ablation ladder: 7 pilot variants at ≥1 token/param, winners frozen into Nano
+
+## M7 exit criteria (Kislap/Buntuan Core — built ahead of the GPU)
+
+- [x] Flat tool-call dialect + registry + dispatcher (errors are results, never crashes)
+- [x] Mode runtime: think (≤512 thinking tokens) / flash (no thinking) / boost (≤2048 + critique)
+- [x] Agent loop with a replayable trace, malformed-call recovery and budgets
+- [x] Durable typed memory (JSONL) with BM25 + bounded recency retrieval
+- [x] RAG with **citations** (source handle per chunk, resolvable by Verified Mode)
+- [x] Structured compaction that survives a compaction *and* a process restart
+- [x] Stdlib MCP client (streamable HTTP 2026-07-28 + stdio) with flat-dialect mapping
+- [ ] Subagent orchestration (own context, token budget, artifact list)
+- [ ] Self-correction loop (bounded retry → critique → escalation)
+- [ ] Verified Mode as a policy layer (verified / flagged)
+- [ ] Sandbox tier model (T0/T1/T2) on top of the existing T0 rlimit sandbox
+- [ ] Output policy: Filipino/English output, Taglish input-only, enforced at runtime
 
 ## Open decisions blocking the next phase
 

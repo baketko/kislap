@@ -91,6 +91,8 @@ the evidence behind "all green" — not a claim of perfection.
 | A29 | low | `pretrain.py` | `tok_per_s` divided total tokens (including pre-resume tokens) by this run's elapsed time | per-run baseline |
 | A30 | **high** | *experiment design* | The decisive tokenizer bake-off was **not parameter-parity matched**: at pilot scale bpe64k carried +16.4M parameters (+31% of the model) over bpe32k, so part of its win was capacity. Its validation slice was also **English-only** (a prefix of the first mix group), and the estimate covered only 32,768 tokens against a 0.5% decision margin | ADR 0005 adopts bpe64k per the pre-registered rule but marks it **provisional**; a parameter-parity confirmation run (equal budget, stratified validation, 16 val batches, published parameter counts) is in flight. `pilot_config_for_vocab()` is the parity solver |
 | A31 | **high** | `pilot_data/prepare.py`, `tokenizer_loss/run.py` | A dataset that failed to stream was logged and **skipped**: the corpus silently lost a language and the run still reported success. The bake-off also wrote its report only at the very end, so one crash lost every candidate's result | sources now fail the kernel (missing **or** underdelivering); the bake-off writes `report.json` after every candidate and records the step behind each bpb; the validation split is **stratified** to mirror the training mix |
+| A32 | **high** | `pilot_train/train_pilot.py` | The first real pilot run asked for `KISLAP_DATA_DIR=.../tokens/bpe64k`; that path did not exist on the Kaggle mount, so the kernel **warned and fell through** to a "most bytes" heuristic — and the 32k corpus has *more* bytes than the 64k one for the same text. A **64k-vocabulary model was trained on 32k-tokenizer data** and the run reported success | an explicit `KISLAP_DATA_DIR` that does not exist is now **fatal**; with several tokenizers attached, the corpus whose vocabulary matches the model is chosen; a corpus/model vocabulary mismatch is fatal. 20 regression tests (`tests/test_pilot_train_data.py`). Re-run v2 launched |
+| A33 | **high** | `kaggle_api.py` | The published pilot checkpoint is 546 MB. The downloader read it into memory with no resume, and the phone's connection dropped after 7.7 MB (`IncompleteRead`) — the whole artifact was lost, and the log was saved separately only by luck | output files are streamed to disk and **resumed** with an HTTP `Range` request; the announced `Content-Length` is checked, because a truncated body is indistinguishable from a clean EOF to a plain read; a server that ignores the range causes a rewrite, not a corrupt file. 4 regression tests (`tests/test_kaggle_download.py`) |
 
 ## Verification runs
 
@@ -118,7 +120,16 @@ tokenizer bake-off (Kaggle GPU, 1000 steps/candidate, seed 1337):
   caveat: fixed architecture (not param-parity) + English-only val slice
   -> parameter-parity confirmation run in flight (see A30)
 
-local gate: 133 stdlib tests, compileall, pyflakes, end-to-end smoke - ALL GREEN
+pilot training (Kaggle T4, kislap-pilot-train v1) — FIRST real training run:
+  52,850,432 params, vocab 64k, 300 steps, 19,660,800 tokens, 3,002 s
+  val_loss  5.7823 (step 100) -> 5.1136 (200) -> 4.7822 (300)   monotone
+  throughput 6,548 tok/s final on one T4; checkpoints at 100/200/300
+  published run/latest.pt (546 MB)
+  caveat: the corpus was bpe32k, not bpe64k (A32) -> the run proves the LOOP,
+  not the shipping-tokenizer data path. Re-run v2 in flight.
+  artifact: artifacts/kislap-pilot-train/report.md
+
+local gate: 356 stdlib tests, compileall, pyflakes, end-to-end smoke - ALL GREEN
 ```
 
 ## Open risks (tracked, not hidden)
@@ -128,6 +139,14 @@ local gate: 133 stdlib tests, compileall, pyflakes, end-to-end smoke - ALL GREEN
    confirmation run decides; ADR 0006 supersedes ADR 0005 if it contradicts.
 1. **LFS uploads** — `upload_file` inlines base64 and refuses > 24 MB. Checkpoints and
    datasets need the `lfsFile` + preupload flow. Tokenizers are unaffected.
+2. **The pilot corpus must match the model's vocabulary** — now enforced
+   (A32), but the rule only holds if every kernel passes the model's vocab
+   into the resolver. The `selftest` and `bench` kernels do not read corpus
+   shards, so they are unaffected.
+3. **The 546 MB checkpoint is still not on the phone** — the resumable
+   downloader (A33) is written and tested, but the actual download has not
+   been re-attempted. Until it is, "resume from a downloaded checkpoint"
+   is unproven.
 2. **HF commit retries** — a 5xx retry can duplicate a commit (content is identical,
    so this is cosmetic, but it should send `parentCommit` for idempotency).
 3. **T0 output bound** — stdout/stderr are buffered by `subprocess.run` and truncated
