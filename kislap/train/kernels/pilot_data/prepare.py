@@ -28,6 +28,9 @@ WORKDIR = "/kaggle/working"
 SHARD_TOKENS = 100_000_000  # ~200 MB per shard (uint16)
 TARGET_TOKENS = int(os.environ.get("KISLAP_TARGET_TOKENS", "1000000000"))
 VAL_TOKENS = 4_000_000
+# A source that delivers less than this fraction of its quota is treated as
+# broken (renamed, gated, truncated) and fails the kernel.
+MIN_SOURCE_RATIO = float(os.environ.get("KISLAP_MIN_SOURCE_RATIO", "0.5"))
 
 # (group, dataset, config, token share) — intel §5.4 mix, pilot scale.
 MIX = [
@@ -45,11 +48,18 @@ def log(**kw):
 
 
 def iter_texts(dataset, config, text_keys=("text", "content", "code")):
+    """Yield raw text from a streaming dataset.
+
+    A source that cannot be loaded is a **fatal** condition, not a warning:
+    a silently missing dataset removes a language from the corpus and the
+    run still reports success. The caller turns this into a failed kernel.
+    """
     try:
         ds = datasets.load_dataset(dataset, config, split="train", streaming=True)
     except Exception as e:  # noqa: BLE001
-        log(event="skip_source", dataset=dataset, config=config, error=f"{type(e).__name__}: {e}")
-        return
+        raise RuntimeError(
+            f"cannot stream {dataset} (config={config!r}): {type(e).__name__}: {e}"
+        ) from e
     for row in ds:
         for k in text_keys:
             v = row.get(k)
@@ -108,30 +118,41 @@ def main() -> int:
         val_got = 0
         batch_texts = []
         batch_bytes = 0
-        stream = iter_texts(dataset, config)
-        for text in stream:
-            batch_texts.append(text)
-            batch_bytes += len(text.encode("utf-8"))
-            if batch_bytes < 8_000_000:
-                continue
-            enc = tok.encode_batch(batch_texts)
-            for e in enc:
-                ids = e.ids
-                if eos_id is not None:
-                    ids = ids + [eos_id]  # documents must not run together
-                # Hold out the *same mix* for validation, per source.
-                if val_got < val_quota:
-                    take = min(len(ids), val_quota - val_got)
-                    val_buf.extend(ids[:take])
-                    val_got += take
-                    ids = ids[take:]
-                if ids:
-                    add_ids(ids)
-                    got += len(ids)
-            batch_texts, batch_bytes = [], 0
-            if got >= quota:
-                break
+        try:
+            stream = iter_texts(dataset, config)
+            for text in stream:
+                batch_texts.append(text)
+                batch_bytes += len(text.encode("utf-8"))
+                if batch_bytes < 8_000_000:
+                    continue
+                enc = tok.encode_batch(batch_texts)
+                for e in enc:
+                    ids = e.ids
+                    if eos_id is not None:
+                        ids = ids + [eos_id]  # documents must not run together
+                    # Hold out the *same mix* for validation, per source.
+                    if val_got < val_quota:
+                        take = min(len(ids), val_quota - val_got)
+                        val_buf.extend(ids[:take])
+                        val_got += take
+                        ids = ids[take:]
+                    if ids:
+                        add_ids(ids)
+                        got += len(ids)
+                batch_texts, batch_bytes = [], 0
+                if got >= quota:
+                    break
+        except Exception as e:  # noqa: BLE001
+            log(event="fatal", reason="source_failed", dataset=dataset,
+                config=config, error=f"{type(e).__name__}: {e}")
+            return 2
         counts[group + ":" + dataset] = got
+        # A source that delivered far less than its quota is broken (renamed,
+        # gated, truncated). Fail loudly instead of training on a wrong mix.
+        if quota > 0 and got < quota * MIN_SOURCE_RATIO:
+            log(event="fatal", reason="source_underdelivered", dataset=dataset,
+                tokens=got, quota=quota, ratio=round(got / max(1, quota), 3))
+            return 2
         log(event="source_done", dataset=dataset, tokens=got, val_tokens=val_got, quota=quota)
 
     flush_shard()

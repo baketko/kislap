@@ -45,6 +45,12 @@ CORPUS_MB = int(os.environ.get("KISLAP_CORPUS_MB", "700"))
 VAL_TOKENS = int(os.environ.get("KISLAP_VAL_TOKENS", "4000000"))
 TRAIN_TOKENS = int(os.environ.get("KISLAP_TRAIN_TOKENS", "80000000"))
 STEPS = int(os.environ.get("KISLAP_STEPS", "1000"))
+# Validation windows per eval. The decision rule is a 0.5% bpb margin, so the
+# estimate must be wide enough to resolve it (see docs/audit/02-numerics.md).
+VAL_BATCHES = int(os.environ.get("KISLAP_VAL_BATCHES", "16"))
+SEED = int(os.environ.get("KISLAP_SEED", "1337"))
+# A source that delivers less than this fraction of its quota is broken.
+MIN_SOURCE_RATIO = float(os.environ.get("KISLAP_MIN_SOURCE_RATIO", "0.5"))
 _only = os.environ.get("KISLAP_TOKENIZERS", "")
 if _only:
     # Cheap decisive re-runs: e.g. KISLAP_TOKENIZERS=bpe32k,bpe48k
@@ -74,11 +80,17 @@ class _Tee(io.TextIOBase):
 
 
 def iter_texts(dataset, config, text_keys=("text", "content", "code")):
+    """Yield raw text from a streaming dataset.
+
+    Failure is fatal: a source that cannot be loaded would silently remove a
+    language from the corpus and the bake-off would still report a number.
+    """
     try:
         ds = datasets.load_dataset(dataset, config, split="train", streaming=True)
     except Exception as e:  # noqa: BLE001
-        log(event="skip_source", dataset=dataset, error=f"{type(e).__name__}: {e}")
-        return
+        raise RuntimeError(
+            f"cannot stream {dataset} (config={config!r}): {type(e).__name__}: {e}"
+        ) from e
     for row in ds:
         for k in text_keys:
             v = row.get(k)
@@ -88,44 +100,81 @@ def iter_texts(dataset, config, text_keys=("text", "content", "code")):
 
 
 def collect_corpus():
-    texts = []
+    """Collect the corpus **per group** so the validation split can mirror it.
+
+    Keeping the groups separate is what makes a fair held-out set possible:
+    a single prefix would be pure English (the first group in the mix), which
+    measures tokenization on the easiest language only.
+    """
+    groups = []
     for group, dataset, config, share in MIX:
         mb = CORPUS_MB * share
         got = 0.0
-        for t in iter_texts(dataset, config):
-            texts.append(t)
-            got += len(t.encode("utf-8")) / 1e6
-            if got >= mb:
-                break
+        texts = []
+        try:
+            for t in iter_texts(dataset, config):
+                texts.append(t)
+                got += len(t.encode("utf-8")) / 1e6
+                if got >= mb:
+                    break
+        except Exception as e:  # noqa: BLE001
+            log(event="fatal", reason="source_failed", dataset=dataset,
+                error=f"{type(e).__name__}: {e}")
+            raise SystemExit(2)
+        if got < mb * MIN_SOURCE_RATIO:
+            log(event="fatal", reason="source_underdelivered", dataset=dataset,
+                mb=round(got, 1), quota_mb=round(mb, 1))
+            raise SystemExit(2)
         log(event="collected", group=group, dataset=dataset, mb=round(got, 1))
-    total = sum(len(t.encode("utf-8")) for t in texts) / 1e6
-    log(event="corpus", docs=len(texts), mb=round(total, 1))
-    return texts
+        groups.append({"group": group, "dataset": dataset, "share": share, "texts": texts})
+    total = sum(len(t.encode("utf-8")) for g in groups for t in g["texts"]) / 1e6
+    log(event="corpus", docs=sum(len(g["texts"]) for g in groups), mb=round(total, 1))
+    return groups
 
 
-def tokenize_candidate(tok, texts, out_dir):
+def tokenize_candidate(tok, groups, out_dir):
+    """Tokenize, with a **stratified** held-out split (same mix as training).
+
+    Per group: the first ``VAL_TOKENS*share`` tokens are validation, the next
+    ``TRAIN_TOKENS*share`` are training. Documents are separated by EOS, so
+    the token stream is the same shape the shipping pipeline produces.
+    """
     os.makedirs(os.path.join(out_dir, "val"), exist_ok=True)
     val_ids, train_ids = array("H"), array("H")
     val_bytes = 0
-    mode = "val"
-    batch, bbytes = [], 0
-    for t in texts:
-        batch.append(t)
-        bbytes += len(t.encode("utf-8"))
-        if bbytes < 8_000_000:
-            continue
-        for doc, enc in zip(batch, tok.encode_batch(batch)):
-            ids = enc.ids
-            if mode == "val":
-                val_ids.extend(ids)
-                val_bytes += len(doc.encode("utf-8"))
-                if len(val_ids) >= VAL_TOKENS:
-                    mode = "train"
-            elif len(train_ids) < TRAIN_TOKENS:
-                train_ids.extend(ids)
+    eos_id = tok.token_to_id("<|eos|>")
+    per_group = []
+    for g in groups:
+        share = g["share"]
+        val_quota = max(1, int(VAL_TOKENS * share))
+        train_quota = max(1, int(TRAIN_TOKENS * share))
+        g_val = 0
+        g_train = 0
+        mode = "val"
         batch, bbytes = [], 0
-        if mode == "train" and len(train_ids) >= TRAIN_TOKENS:
-            break
+        for t in g["texts"]:
+            batch.append(t)
+            bbytes += len(t.encode("utf-8"))
+            if bbytes < 8_000_000:
+                continue
+            for doc, enc in zip(batch, tok.encode_batch(batch)):
+                ids = enc.ids
+                if eos_id is not None:
+                    ids = ids + [eos_id]  # documents must not run together
+                if mode == "val":
+                    val_ids.extend(ids)
+                    val_bytes += len(doc.encode("utf-8"))
+                    g_val += len(ids)
+                    if g_val >= val_quota:
+                        mode = "train"
+                elif g_train < train_quota:
+                    train_ids.extend(ids)
+                    g_train += len(ids)
+            batch, bbytes = [], 0
+            if mode == "train" and g_train >= train_quota:
+                break
+        per_group.append({"group": g["group"], "dataset": g["dataset"],
+                          "val_tokens": g_val, "train_tokens": g_train})
     with open(os.path.join(out_dir, "val", "val_00000.bin"), "wb") as f:
         val_ids.tofile(f)
     with open(os.path.join(out_dir, "train_00000.bin"), "wb") as f:
@@ -136,7 +185,20 @@ def tokenize_candidate(tok, texts, out_dir):
         "train_tokens": len(train_ids),
         "bytes_per_token": round(bpt, 6),
         "vocab": tok.get_vocab_size(),
+        "per_group": per_group,
     }
+
+
+def pilot_params(vocab: int) -> int:
+    """Parameter count of the pilot model at this vocabulary.
+
+    Published next to every bpb number: a bigger vocabulary buys a bigger
+    embedding table, and that is capacity, not tokenization quality.
+    """
+    from kislap.config import KislapConfig
+
+    return KislapConfig.pilot().param_count() - KislapConfig.pilot().dim * 48000 + \
+        KislapConfig.pilot().dim * vocab
 
 
 def train_candidate(name, data_dir, bpt, vocab):
@@ -160,14 +222,16 @@ def train_candidate(name, data_dir, bpt, vocab):
         "--log-every", "50",
         "--save-every", "250",
         "--eval-every", "250",
-        "--val-batches", "4",
+        "--val-batches", str(VAL_BATCHES),
         "--bytes-per-token", f"{bpt:.6f}",
-        "--seed", "1337",
+        "--seed", str(SEED),
     ]
     buf = io.StringIO()
     with contextlib.redirect_stdout(_Tee(sys.stdout, buf)):
         rc = pretrain.main(argv)
     val_bpb = None
+    val_step = None
+    val_loss = None
     for line in buf.getvalue().splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -178,15 +242,53 @@ def train_candidate(name, data_dir, bpt, vocab):
             continue
         if obj.get("event") == "val" and "val_bpb" in obj:
             val_bpb = obj["val_bpb"]
-    return {"rc": rc, "val_bpb": val_bpb}
+            val_step = obj.get("step")
+            val_loss = obj.get("val_loss")
+    return {"rc": rc, "val_bpb": val_bpb, "val_step": val_step, "val_loss": val_loss}
+
+
+def write_report(results, status="running"):
+    """Write the report **after every candidate**.
+
+    A crash in the last candidate must not cost the whole experiment: the
+    artifact on disk is the experiment's real product.
+    """
+    report = {
+        "steps": STEPS,
+        "corpus_mb": CORPUS_MB,
+        "val_tokens": VAL_TOKENS,
+        "train_tokens": TRAIN_TOKENS,
+        "val_batches": VAL_BATCHES,
+        "seed": SEED,
+        "status": status,
+        "results": results,
+    }
+    with open(os.path.join(WORK, "report.json"), "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+    lines = ["# Kislap tokenizer loss bake-off", "",
+             f"steps={STEPS} corpus={CORPUS_MB}MB seed={SEED} status={status}", "",
+             "| tokenizer | val_bpb | val step | bytes/token | vocab | params | val tokens | train tokens |",
+             "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    for name, r in results.items():
+        lines.append(
+            f"| {name} | {r.get('val_bpb')} | {r.get('val_step')} | {r.get('bytes_per_token')} | "
+            f"{r.get('vocab')} | {r.get('params', '?'):,} | {r.get('val_tokens')} | {r.get('train_tokens')} |"
+            if isinstance(r.get("params"), int)
+            else f"| {name} | {r.get('val_bpb')} | {r.get('val_step')} | {r.get('bytes_per_token')} | "
+                 f"{r.get('vocab')} | {r.get('params', '?')} | {r.get('val_tokens')} | {r.get('train_tokens')} |"
+        )
+    with open(os.path.join(WORK, "report.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return lines
 
 
 def main() -> int:
     t0 = time.monotonic()
     log(event="start", gpu=torch.cuda.get_device_name(0) if torch.cuda.is_available() else None)
-    texts = collect_corpus()
+    groups = collect_corpus()
 
     results = {}
+    write_report(results, status="running")
     for name, url in CANDIDATES:
         tok_path = os.path.join(WORK, f"{name}.json")
         try:
@@ -194,6 +296,8 @@ def main() -> int:
             tok = Tokenizer.from_file(tok_path)
         except Exception as e:  # noqa: BLE001
             log(event="tokenizer_failed", name=name, error=f"{type(e).__name__}: {e}")
+            results[name] = {"error": f"tokenizer: {type(e).__name__}: {e}"}
+            write_report(results, status="running")
             continue
         data_dir = os.path.join(WORK, "tokens", name)
         os.makedirs(data_dir, exist_ok=True)
@@ -201,31 +305,38 @@ def main() -> int:
         vocab = tok.get_vocab_size()
         if vocab > 65535:
             log(event="tokenizer_skipped", name=name, error=f"vocab {vocab} does not fit uint16")
+            results[name] = {"error": "vocab does not fit uint16"}
+            write_report(results, status="running")
             continue
-        stats = tokenize_candidate(tok, texts, data_dir)
-        stats["tokenize_s"] = round(time.monotonic() - t1, 1)
-        log(event="tokenized", name=name, **stats)
-        trained = train_candidate(name, data_dir, stats["bytes_per_token"], stats["vocab"])
-        torch.cuda.empty_cache()
-        stats.update(trained)
+        try:
+            stats = tokenize_candidate(tok, groups, data_dir)
+            stats["tokenize_s"] = round(time.monotonic() - t1, 1)
+            log(event="tokenized", name=name, **stats)
+            # The parameter count belongs next to every bpb number: a bigger
+            # vocabulary buys a bigger embedding table, and that is capacity,
+            # not tokenization quality.
+            stats["params"] = pilot_params(vocab)
+            trained = train_candidate(name, data_dir, stats["bytes_per_token"], stats["vocab"])
+            stats.update(trained)
+        except Exception as e:  # noqa: BLE001
+            # One candidate failing must not take the others down with it.
+            log(event="candidate_failed", name=name, error=f"{type(e).__name__}: {e}")
+            stats.setdefault("vocab", vocab)
+            stats["error"] = f"{type(e).__name__}: {e}"
         stats["total_s"] = round(time.monotonic() - t1, 1)
         results[name] = stats
         log(event="candidate_done", name=name, **stats)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        write_report(results, status="running")
 
-    report = {"steps": STEPS, "corpus_mb": CORPUS_MB, "results": results}
-    with open(os.path.join(WORK, "report.json"), "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2)
-    lines = ["# Kislap tokenizer loss bake-off", "", f"steps={STEPS} corpus={CORPUS_MB}MB", "",
-             "| tokenizer | val_bpb | bytes/token | vocab | val tokens | train tokens |", "|---|---:|---:|---:|---:|---:|"]
-    for name, r in results.items():
-        lines.append(
-            f"| {name} | {r.get('val_bpb')} | {r.get('bytes_per_token')} | {r.get('vocab')} | "
-            f"{r.get('val_tokens')} | {r.get('train_tokens')} |"
-        )
-    with open(os.path.join(WORK, "report.md"), "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
+    lines = write_report(results, status="done")
     print("\n".join(lines))
     log(event="done", elapsed_s=round(time.monotonic() - t0, 1))
+    failed = [n for n, r in results.items() if not r.get("val_bpb")]
+    if failed:
+        log(event="incomplete", candidates=failed)
+        return 1
     return 0
 
 
