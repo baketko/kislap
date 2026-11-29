@@ -1,4 +1,4 @@
-# Deep audit — 2026-11-15
+# Deep audit — 2026-11-15, extended 2026-11-29
 
 Scope: **every module, kernel, script and test in this repo**, cross-checked against
 primary documentation (PyTorch / tokenizers / datasets via Context7, Kaggle SDK and
@@ -7,11 +7,21 @@ Hugging Face client via DeepWiki) and executed on real hardware (Kaggle T4).
 This file records what was verified, what was broken, and what remains open. It is
 the evidence behind "all green" — not a claim of perfection.
 
+> **2026-11-29 update.** A second, deeper audit ran in six tracks (spec, security,
+> numerics, protocols, kernel execution, design, bench). The per-track reports are
+> in **[`docs/audit/`](audit/)** — start at
+> [`audit/02-numerics.md`](audit/02-numerics.md) and
+> [`audit/06-bench.md`](audit/06-bench.md). Findings A22–A31 below are from that
+> round; the fix list, the parameter-parity rule and the experiment-design warnings
+> live there. The tokenizer decision changed as a result (ADR 0005), and the
+> blueprint is now 64k vocab / 274,312,704 params. The full operating loop and the
+> 0% → 100% phase map live in [`docs/MASTER_LOOP.md`](MASTER_LOOP.md).
+
 ## Method
 
 1. **Static**: `python3 -m compileall` + `pyflakes` over `kislap/ tests/ scripts/`
    (now part of `scripts/check.sh`).
-2. **Unit**: 100+ stdlib tests (`tests/`), no network, no torch.
+2. **Unit**: 133 stdlib tests (`tests/`), no network, no torch.
 3. **Documentation cross-check** (MCP):
    - Context7 `/pytorch/pytorch` — SDPA mask semantics, `is_causal`, `GradScaler`
      multi-optimizer flow, `checkpoint(use_reentrant=False)`.
@@ -21,9 +31,14 @@ the evidence behind "all green" — not a claim of perfection.
    - DeepWiki `Kaggle/kaggle-api` — `kernels_push` endpoint + output response.
    - DeepWiki `pytorch/pytorch` — same SDPA/checkpoint questions, independently.
 4. **Runtime**: `kaggle-selftest` kernel on **Tesla T4, torch 2.11.0+cu130** —
-   13/13 checks (see `artifacts/kaggle-kislap-selftest/output/selftest.md`).
+   19/19 checks (see `artifacts/kaggle-kislap-selftest/output/selftest.md`); the
+   suite is now **21 checks** (added: full-forward oracle↔torch parity `C3`,
+   softcap/logits agreement `C4`) and needs a T4 re-run.
 5. **Live API**: HF tokenizer repo verified by tree listing + download; Kaggle
    kernel push/status/output exercised end-to-end.
+6. **Experiments**: the tokenizer bake-off (1000 steps × 3 candidates) and the
+   parameter-parity confirmation run — the first *training* evidence in the
+   project's history.
 
 ## Verified correct (no change needed)
 
@@ -67,6 +82,15 @@ the evidence behind "all green" — not a claim of perfection.
 | A20 | med | `config.py` | `param_count()` counted a tied embedding once even with `tie_embeddings=False`, so the untied ablation looked parameter-free | head is counted when untied; `non_embedding_param_count` subtracts both tables. Test pins `+dim*vocab` |
 | A21 | low | `selftest` | My own first invariant for zero-init was wrong ("loss == ln(vocab)"); a zero-init block is an **identity**, not a zero map, so the output is the 0-layer model | `A3` now asserts the stack equals `final_norm(embed(x)) @ embed.T` to < 1e-6 and reports the delta from the uniform prior |
 | A22 | **high** | `scripts/kaggle_run.py` | `--env KEY=VALUE` embedded the value **verbatim into the source code of the pushed kernel**, and also printed it to the terminal. Kaggle's `kernels_push` has no secret field and no API attaches a secret to a kernel version, while `kernels_pull` retrieves `blob.source` — so a credential passed this way is a credential published | `kislap/train/secrets.py` refuses credential-shaped names/values and refuses to push; values are never printed (keys only). Supported path: Kaggle UI secrets + `os.environ` in the kernel. 9 regression tests |
+| A23 | **high** | `model_torch.py` | The logit soft-cap was computed in **two different precisions**: fp32 in the loss path, fp16 in the public logits path. `tanh` saturates at ±1, so the logits a caller saw were not the logits the loss was computed on — a silent train/eval mismatch that also corrupted the bench runner's `log_softmax` | one `softcap_logits()` helper, always fp32, used by both paths. New selftest `C4` proves CE(returned logits) == the model's own loss (fp32 rel < 1e-5) and that the fp16 path returns fp32 logits |
+| A24 | **high** | `pretrain.py` | `--bf16` was accepted on any GPU. T4 (sm_75) has **no native bf16** — PyTorch emulates it or fails | hard error unless `torch.cuda.is_bf16_supported()`, with the GPU name in the message |
+| A25 | **high** | `pretrain.py` | A checkpoint with a mismatched config was *skipped*, not refused: the loop continued from step 0 and then **overwrote the other variant's `latest.pt`** at the first save | `resume_refused` event + exit code 2; `--force-restart` required to overwrite deliberately |
+| A26 | med | `pretrain.py` | Checkpoints stored no RNG state, so a resumed run replayed the exact data windows it had already trained on | numpy/torch/CUDA RNG state saved in the checkpoint and restored |
+| A27 | med | `bench/run.py` | `torch.load(..., weights_only=False)` on a checkpoint read from `/kaggle/input` (an attached dataset = untrusted input) is a pickle-execution path | `weights_only=True`; our own checkpoints contain only tensors and primitives |
+| A28 | med | `config.py` / `model_torch.py` | `num_params(non_embedding=True)` subtracted only the input table, so an untied output head counted as transformer-side — inconsistent with `KislapConfig.non_embedding_param_count` | both conventions agree; test pins it |
+| A29 | low | `pretrain.py` | `tok_per_s` divided total tokens (including pre-resume tokens) by this run's elapsed time | per-run baseline |
+| A30 | **high** | *experiment design* | The decisive tokenizer bake-off was **not parameter-parity matched**: at pilot scale bpe64k carried +16.4M parameters (+31% of the model) over bpe32k, so part of its win was capacity. Its validation slice was also **English-only** (a prefix of the first mix group), and the estimate covered only 32,768 tokens against a 0.5% decision margin | ADR 0005 adopts bpe64k per the pre-registered rule but marks it **provisional**; a parameter-parity confirmation run (equal budget, stratified validation, 16 val batches, published parameter counts) is in flight. `pilot_config_for_vocab()` is the parity solver |
+| A31 | **high** | `pilot_data/prepare.py`, `tokenizer_loss/run.py` | A dataset that failed to stream was logged and **skipped**: the corpus silently lost a language and the run still reported success. The bake-off also wrote its report only at the very end, so one crash lost every candidate's result | sources now fail the kernel (missing **or** underdelivering); the bake-off writes `report.json` after every candidate and records the step behind each bpb; the validation split is **stratified** to mirror the training mix |
 
 ## Verification runs
 
@@ -82,10 +106,26 @@ selftest (T4, torch 2.11.0+cu130): 19/19 passed
   F2 muon 0.9124 -> 0.7461       F3 muon matches reference step 1.2e-7
   F4 muon wd 0.1, adamw wd 0.0   G1 shards shift OK
   H1 tokenizer vocab 48000, 3.81 chars/token, roundtrip exact
+
+selftest v2 (pending T4 run): 21 checks
+  C3 full-forward parity oracle<->torch (2 flag sets, argmax agreement)
+  C4 softcap: CE(returned logits) == model loss (fp32 rel < 1e-5)
+
+tokenizer bake-off (Kaggle GPU, 1000 steps/candidate, seed 1337):
+  bpe32k val_bpb 1.3000   bytes/token 4.342   32,000 vocab
+  bpe48k val_bpb 1.2706   bytes/token 4.524   48,000 vocab
+  bpe64k val_bpb 1.2639   bytes/token 4.633   64,000 vocab  -> adopted (ADR 0005)
+  caveat: fixed architecture (not param-parity) + English-only val slice
+  -> parameter-parity confirmation run in flight (see A30)
+
+local gate: 133 stdlib tests, compileall, pyflakes, end-to-end smoke - ALL GREEN
 ```
 
 ## Open risks (tracked, not hidden)
 
+0. **Tokenizer decision is provisional** — the bake-off was confounded by
+   capacity and its validation slice was English-only. The parameter-parity
+   confirmation run decides; ADR 0006 supersedes ADR 0005 if it contradicts.
 1. **LFS uploads** — `upload_file` inlines base64 and refuses > 24 MB. Checkpoints and
    datasets need the `lfsFile` + preupload flow. Tokenizers are unaffected.
 2. **HF commit retries** — a 5xx retry can duplicate a commit (content is identical,

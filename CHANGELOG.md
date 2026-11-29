@@ -6,6 +6,51 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
 ## [Unreleased]
 
 ### Added
+- **`docs/MASTER_LOOP.md`** — the project's operating system: the authoritative
+  spec, the work loop (orient → select → implement → verify → record → commit
+  → reflect), the 0% → 100% phase map (P0–P12), the capability contracts
+  (reasoning modes, tool calling, MCP, memory, RAG, sandbox tiers, subagents,
+  compaction, Verified Mode, multimodal), the verification matrix, the audit
+  protocol, the risk register, the failure modes already paid for, and the
+  definition of done. Also copied to the phone's Download folder as
+  `KISLAP_MASTER_LOOP.md`.
+- `kislap/train/kernels/bench/run.py` — the minimal Bench runner: teacher-forced
+  loglikelihood scoring (Belebele `tgl_Latn` + `ceb_Latn` negative control,
+  XNLI `fil`, own holdout cloze) with 13-gram decontamination against the
+  training shards and a published drop count.
+- `kislap/train/secrets.py` — credential guard: refuses to push a kernel whose
+  source would contain a secret, and never prints values (only names).
+- `docs/audit/` — the six-track deep audit: `02-numerics` (fix list + the
+  experiment-design warnings), `06-bench` (the frozen measurement protocol),
+  plus security, protocols, design and spec-review reports.
+- `kaggle-selftest` grew to **21 checks**: `C3` proves the **full forward pass**
+  of the torch model equals the stdlib oracle (both flag sets, argmax
+  agreement), `C4` proves the logits a caller sees are the logits the loss saw.
+
+### Changed
+- **Tokenizer: bpe64k adopted** (ADR 0005) — the 1000-step bake-off gave
+  1.2639 vs 48k 1.2706 vs 32k 1.3000 val_bpb; 64k wins by 2.78% over 32k,
+  clearing the pre-registered 0.5% bar. The decision is **provisional**: the
+  same audit found the run was not parameter-parity matched (+31% params for
+  64k at pilot scale) and its validation slice was English-only, so a
+  parameter-parity confirmation run is in flight.
+- **Blueprint re-solved for the 64k vocabulary** (one variable changed from the
+  locked shape): Nano `20×1024`, SwiGLU 2544, **274,312,704 params**; pilot
+  `10×512`, SwiGLU 880, **52,850,432 params**. `KislapConfig.nano_deep_64k()`
+  adds the depth-spending alternative as an ablation candidate.
+- Data kernels now **fail loudly** when a source cannot be streamed or
+  underdelivers its quota, and the bake-off writes its report after every
+  candidate with the step behind each bpb. The bake-off's validation split is
+  now **stratified** to mirror the training mix.
+- `scripts/kaggle_run.py --env` refuses credential-shaped names/values and
+  prints only variable names (a pushed kernel's source is retrievable via
+  `kernels_pull`).
+- The training loop refuses `--bf16` on GPUs without native bf16 (T4), refuses
+  to resume across a config mismatch (it used to overwrite the other
+  variant's checkpoint), saves/restores RNG state so a resumed run does not
+  replay the same data windows, and logs per-run throughput.
+
+### Added
 - `kaggle-selftest` kernel: 19 hardware checks (parity with the stdlib oracle,
   chunked loss equivalence incl. soft-cap, checkpoint equivalence,
   fp16/GradScaler/Muon, optimizer groups, native-GQA equivalence, shards,
