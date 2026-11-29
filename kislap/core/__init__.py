@@ -16,7 +16,10 @@ Modules
 ``mcp``        a stdlib MCP client (streamable HTTP + stdio)
 """
 from .loop import AgentLoop, LoopConfig, LoopResult, run_task
+from .memory import MEMORY_TYPES, MemoryEntry, MemoryStore
 from .modes import BOOST, FLASH, THINK, Mode, mode_from_name, mode_from_prompt
+from .rag import Chunk, RagIndex, chunk_text
+from .textindex import BM25Index, Hit, tokenize
 from .tools import ToolCall, ToolRegistry, ToolResult, ToolSpec
 
 __all__ = [
@@ -34,4 +37,13 @@ __all__ = [
     "ToolCall",
     "ToolResult",
     "ToolRegistry",
+    "BM25Index",
+    "Hit",
+    "tokenize",
+    "MemoryStore",
+    "MemoryEntry",
+    "MEMORY_TYPES",
+    "RagIndex",
+    "Chunk",
+    "chunk_text",
 ]
