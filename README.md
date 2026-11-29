@@ -24,7 +24,7 @@ sharp enough to be useful — plus its own agent harness.
 | `kislap/train/kernels/` | The code that actually runs on Kaggle (data, training, selftest, bake-offs) |
 | `kislap/sandbox/` | Tiered execution sandbox (T0 rlimits now; proot/WASM later) |
 | `kislap/console/` | Kislap Console — local credential UI + vault (hardened against CSRF) |
-| `kislap/core/` | Agent harness: tools, memory, RAG, subagents, MCP (M7) |
+| `kislap/core/` | Agent harness — **planned (M7)**; contracts in `docs/MASTER_LOOP.md` §5 |
 | `docs/` | [Intel](docs/research/), [decisions](docs/decisions/), [audit](docs/AUDIT.md) |
 
 Start with [`docs/README.md`](docs/README.md) — the documentation index.
