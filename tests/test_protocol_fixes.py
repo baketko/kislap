@@ -1,6 +1,6 @@
 """Tests for the protocol fixes from the track-03 audit.
 
-Three findings are closed here, each with the test the audit named:
+Five findings are closed here, each with the test the audit named:
 
 * **P10** — an ``http.client.IncompleteRead`` on an *API* response escaped
   the retry path (``IncompleteRead`` is an ``HTTPException``, not an
@@ -12,6 +12,10 @@ Three findings are closed here, each with the test the audit named:
 * **P8** — ``bundle_sources`` accepted any path (including one outside the
   repository) and embedded it verbatim into pushed kernel source, with no
   credential scan.
+* **P9** — the kernel push was retried like a read. A push creates a
+  version, so a failure that the server may have acted on is now raised.
+* **P11** — a pushed kernel carried no version or manifest hash, so a
+  published checkpoint could not be traced to the source that made it.
 """
 import http.client
 import json
@@ -21,7 +25,12 @@ import tempfile
 import unittest
 from unittest import mock
 
-from kislap.train.jobs import bundle_sources
+from kislap.train.jobs import (
+    MANIFEST_END,
+    bundle_sha,
+    bundle_sources,
+    verify_bundle,
+)
 from kislap.train.kaggle_api import KaggleApi, KaggleApiError
 from kislap.train.secrets import secret_source_reason
 
@@ -200,6 +209,111 @@ class TestP8BundleContainment(unittest.TestCase):
             self.assertNotIn("nvapi-", str(e))
         else:
             self.fail("expected a refusal")
+
+
+class TestP11BundleProvenance(unittest.TestCase):
+    """P11: a checkpoint must be traceable to the source that produced it."""
+
+    def setUp(self):
+        self.repo = tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.repo, "kislap", "train"), exist_ok=True)
+        with open(os.path.join(self.repo, "kislap", "train", "mod.py"),
+                  "w", encoding="utf-8") as fh:
+            fh.write("VALUE = 1\n")
+
+    def tearDown(self):
+        shutil.rmtree(self.repo, ignore_errors=True)
+
+    def _bundle(self, main="print('hi')"):
+        return bundle_sources(main, ["kislap/train/mod.py"], root=self.repo)
+
+    def test_a_bundle_starts_with_a_manifest(self):
+        code = self._bundle()
+        self.assertTrue(code.startswith("# --- kislap bundle manifest ---"))
+        self.assertIn(MANIFEST_END, code)
+
+    def test_the_recorded_digest_verifies(self):
+        code = self._bundle()
+        self.assertEqual(len(bundle_sha(code)), 64)
+        self.assertTrue(verify_bundle(code))
+
+    def test_a_changed_module_breaks_the_digest(self):
+        code = self._bundle()
+        tampered = code.replace("VALUE = 1", "VALUE = 2")
+        self.assertNotEqual(tampered, code)
+        self.assertFalse(verify_bundle(tampered))
+
+    def test_a_changed_main_breaks_the_digest(self):
+        code = self._bundle("print('hi')")
+        self.assertFalse(verify_bundle(code.replace("print('hi')", "print('bye')")))
+
+    def test_a_source_without_a_manifest_is_not_verified(self):
+        self.assertFalse(verify_bundle("print('hi')\n"))
+        with self.assertRaises(ValueError):
+            bundle_sha("print('hi')\n")
+
+    def test_the_digest_is_exported_to_the_kernel_process(self):
+        # The trainer reads these to stamp the checkpoint; Kaggle's push body
+        # has no field for them, so the source is the only carrier.
+        code = self._bundle()
+        self.assertIn("KISLAP_BUNDLE_SHA", code)
+        self.assertIn("KISLAP_BUNDLE_VERSION", code)
+
+    def test_the_digest_is_stable_across_calls(self):
+        self.assertEqual(bundle_sha(self._bundle()), bundle_sha(self._bundle()))
+
+
+class TestP9PushIsNotRetriedBlindly(unittest.TestCase):
+    """P9: a push creates a version, so an ambiguous failure must be raised.
+
+    The distinction the client makes is "was the request ever written":
+    a refused connection can be retried safely, a timeout after the body was
+    sent cannot.
+    """
+
+    def test_a_sent_failure_is_not_retried(self):
+        api = KaggleApi(token="x", max_retries=3, retry_base_delay=0.01)
+        calls = {"n": 0}
+
+        def fake_urlopen(req, timeout=None):
+            calls["n"] += 1
+            raise ConnectionResetError("reset after send")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            with self.assertRaises(KaggleApiError) as ctx:
+                api.push_kernel({"id": "o/k", "title": "abcde"}, "print(1)")
+        self.assertEqual(calls["n"], 1)
+        self.assertIn("not idempotent", str(ctx.exception))
+
+    def test_a_never_sent_failure_is_retried(self):
+        api = KaggleApi(token="x", max_retries=3, retry_base_delay=0.01)
+        calls = {"n": 0}
+
+        def fake_urlopen(req, timeout=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ConnectionRefusedError("refused")
+            return _Response(b"{}")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            api.push_kernel({"id": "o/k", "title": "abcde"}, "print(1)")
+        self.assertEqual(calls["n"], 2)
+
+    def test_a_get_is_still_retried_after_a_sent_failure(self):
+        # Reads have no server-side effect, so the old behaviour stays.
+        api = KaggleApi(token="x", max_retries=3, retry_base_delay=0.01)
+        calls = {"n": 0}
+
+        def fake_urlopen(req, timeout=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ConnectionResetError("reset")
+            return _Response(json.dumps({"status": "complete"}).encode())
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            result = api.kernel_status("owner", "slug")
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(calls["n"], 2)
 
 
 class TestSecretSourceScan(unittest.TestCase):

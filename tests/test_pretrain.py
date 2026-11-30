@@ -3,7 +3,7 @@ import importlib
 import math
 import unittest
 
-from kislap.train.pretrain import bits_per_byte, wsd_lr
+from kislap.train.pretrain import bits_per_byte, nonfinite_action, wsd_lr
 
 
 class TestConfigFromArgs(unittest.TestCase):
@@ -102,6 +102,21 @@ class TestConfigMismatches(unittest.TestCase):
         from kislap.train.pretrain import config_mismatches
 
         self.assertEqual(config_mismatches({}, {}), [])
+
+
+class TestNonFinitePolicy(unittest.TestCase):
+    """N15/K10: a dead forward pass must stop the run, not burn quota."""
+
+    def test_one_bad_step_is_skipped(self):
+        self.assertEqual(nonfinite_action(1, 3), "skip")
+
+    def test_a_streak_aborts(self):
+        self.assertEqual(nonfinite_action(3, 3), "abort")
+        self.assertEqual(nonfinite_action(4, 3), "abort")
+
+    def test_a_limit_of_zero_disables_the_guard(self):
+        self.assertEqual(nonfinite_action(999, 0), "skip")
+        self.assertEqual(nonfinite_action(999, -1), "skip")
 
 
 class TestBitsPerByte(unittest.TestCase):

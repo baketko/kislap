@@ -18,6 +18,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import socket
 import time
 import urllib.error
 import urllib.parse
@@ -26,6 +27,20 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 DEFAULT_BASE_URL = "https://www.kaggle.com"
+
+# Errors that can only happen *before* a byte of the request is written.
+# Retrying a non-idempotent POST is safe for these and unsafe for anything
+# else: a timeout or a reset after the body was sent leaves the server's
+# action unknown, and a second push would create a second kernel version
+# (audit P9).
+NEVER_SENT_ERRORS = (ConnectionRefusedError, socket.gaierror, socket.herror)
+
+
+def _never_sent(exc: BaseException) -> bool:
+    """True when the failure provably happened before the request was sent."""
+    if isinstance(exc, urllib.error.URLError):
+        exc = getattr(exc, "reason", exc)
+    return isinstance(exc, NEVER_SENT_ERRORS)
 
 
 class KaggleApiError(Exception):
@@ -51,10 +66,17 @@ class KaggleApi:
         json_body: Optional[dict] = None,
         auth: bool = True,
         timeout: Optional[float] = None,
+        idempotent: bool = True,
     ) -> Dict[str, Any]:
         """Call ``_request_once`` with retries on transient failures only.
 
         Transient = connection/SSL errors and HTTP 5xx/429. 4xx never retries.
+
+        ``idempotent=False`` is for requests with a side effect on the server
+        (the kernel push). For those only failures that provably happened
+        *before* the request was sent are retried: once the bytes are on the
+        wire, the server may have acted, and a blind retry creates a second
+        version that runs a second job (audit P9).
         """
         last: Optional[KaggleApiError] = None
         delay = self.retry_base_delay
@@ -68,12 +90,17 @@ class KaggleApi:
             except KaggleApiError as e:
                 msg = str(e)
                 transient = (
-                    msg.startswith("unreachable:")
+                    msg.startswith("unreachable")
                     or msg.startswith("HTTP 5")
                     or msg.startswith("HTTP 429")
                 )
                 if not transient:
                     raise
+                if not idempotent and not msg.startswith("unreachable-unsent:"):
+                    raise KaggleApiError(
+                        f"{msg} (not retried: {method} {path} is not idempotent "
+                        f"and the request may already have been applied)"
+                    ) from e
                 last = e
                 if attempt + 1 < attempts:
                     time.sleep(delay)
@@ -118,15 +145,20 @@ class KaggleApi:
             # ``IncompleteRead`` is an HTTPException, NOT an OSError, so a
             # truncated API response (very likely on the phone's proxy)
             # used to escape the retry path entirely.
+            #
+            # The prefix separates "never left the device" from "may have
+            # been applied": only the former is safe to retry for a request
+            # with server-side effects (P9).
+            kind = "unreachable-unsent" if _never_sent(e) else "unreachable-sent"
             raise KaggleApiError(
-                f"unreachable: {type(e).__name__}: {e}"
+                f"{kind}: {type(e).__name__}: {e}"
             ) from e
         if not body:
             return {}
         try:
             return json.loads(body)
         except json.JSONDecodeError as e:
-            raise KaggleApiError(f"unreachable: bad json ({e})") from e
+            raise KaggleApiError(f"unreachable-sent: bad json ({e})") from e
 
     def _fetch_bytes(self, url: str, timeout: Optional[float] = None) -> bytes:
         last: Optional[Exception] = None
@@ -215,7 +247,14 @@ class KaggleApi:
     # ---- kernels ---------------------------------------------------------
 
     def push_kernel(self, metadata: Dict[str, Any], code: str) -> Dict[str, Any]:
-        """Create/update a kernel version from our metadata dict + code text."""
+        """Create/update a kernel version from our metadata dict + code text.
+
+        Not idempotent: every successful push is a new version that will be
+        scheduled and run. See ``_request`` — an ambiguous failure is raised,
+        never retried.
+
+        Returns whatever the push endpoint returns (it may be empty).
+        """
         body = {
             "id": None,
             "slug": metadata["id"],
@@ -233,7 +272,9 @@ class KaggleApi:
             "modelDataSources": list(metadata.get("model_sources", [])),
             "categoryIds": [],
         }
-        return self._request("POST", "/api/v1/kernels/push", json_body=body)
+        return self._request(
+            "POST", "/api/v1/kernels/push", json_body=body, idempotent=False
+        )
 
     def kernel_status(self, owner: str, slug: str) -> Dict[str, Any]:
         return self._request(

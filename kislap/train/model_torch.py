@@ -10,6 +10,7 @@ can be syntax-checked locally and exercised on Kaggle.
 """
 from __future__ import annotations
 
+import sys
 from typing import Optional
 
 try:
@@ -167,6 +168,10 @@ if torch is not None:
             return (x * self.weight.float()).to(dtype)
 
     class Attention(nn.Module):
+        # Process-wide: the backend either accepts native GQA or it does not.
+        # Set once so the diagnostic is printed once, not once per layer/turn.
+        _gqa_fallback_logged = False
+
         def __init__(self, cfg: KislapConfig, kind: str, nope: bool):
             super().__init__()
             self.n_heads = cfg.n_heads
@@ -206,8 +211,22 @@ if torch is not None:
             if self.use_gqa and not self._gqa_unavailable:
                 try:
                     y = F.scaled_dot_product_attention(q, k, v, enable_gqa=True, **kwargs)
-                except (RuntimeError, NotImplementedError):
+                except (RuntimeError, NotImplementedError) as exc:
+                    # The fallback is numerically identical (selftest D3), but
+                    # the switch is process-global and permanent, so it must be
+                    # visible: a silent fallback reads as "GQA is on" when it
+                    # is not, and the memory profile changes underneath you
+                    # (audit N17).
                     self._gqa_unavailable = True
+                    if not Attention._gqa_fallback_logged:
+                        Attention._gqa_fallback_logged = True
+                        print(
+                            "[kislap] native GQA rejected by this backend "
+                            f"({type(exc).__name__}: {exc}); falling back to "
+                            "repeat_interleave (same math, more memory)",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                     y = None
                 if y is None:
                     k = k.repeat_interleave(rep, dim=1)

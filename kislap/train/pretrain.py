@@ -65,6 +65,24 @@ def config_mismatches(saved: dict, current: dict) -> list:
     return sorted(k for k in keys if saved.get(k) != current.get(k))
 
 
+def nonfinite_action(streak: int, limit: int) -> str:
+    """What to do after ``streak`` consecutive non-finite losses.
+
+    Returns ``"abort"`` or ``"skip"``. The GradScaler's normal overflow case
+    is *finite* loss with infinite grads, and the skipped step is the fix;
+    a non-finite **loss** means the forward pass itself is dead. One such
+    step is tolerated so a single bad batch cannot kill a healthy run, but a
+    streak is fatal: continuing burns GPU quota and then stores a NaN
+    checkpoint (audit N15 / K10).
+
+    ``limit <= 0`` disables the guard. That exists only so an old run can be
+    reproduced; nothing new should use it.
+    """
+    if limit <= 0:
+        return "skip"
+    return "abort" if streak >= limit else "skip"
+
+
 def bits_per_byte(loss_nats: float, bytes_per_token: float) -> float:
     """Vocabulary-invariant quality metric (nanochat-style val_bpb)."""
     if bytes_per_token <= 0:
@@ -239,6 +257,20 @@ def train(args) -> int:
             print(json.dumps({"event": "resumed", "step": start_step}), flush=True)
 
     tokens_at_start = tokens_seen
+    print(
+        json.dumps(
+            {
+                "event": "start",
+                "preset": cfg.name,
+                "params": cfg.param_count(),
+                "device": device,
+                "amp": "fp16" if use_fp16 else ("bf16" if args.bf16 else "fp32"),
+                "bundle_sha": os.environ.get("KISLAP_BUNDLE_SHA", ""),
+                "bundle_version": os.environ.get("KISLAP_BUNDLE_VERSION", ""),
+            }
+        ),
+        flush=True,
+    )
 
     def save(step: int) -> None:
         state = {
@@ -249,6 +281,10 @@ def train(args) -> int:
             "step": step,
             "tokens": tokens_seen,
             "config": asdict(cfg),
+            # Which source produced these weights (audit P11). Empty when the
+            # script was run directly rather than as a bundle.
+            "bundle_sha": os.environ.get("KISLAP_BUNDLE_SHA", ""),
+            "bundle_version": os.environ.get("KISLAP_BUNDLE_VERSION", ""),
             "rng": {
                 "numpy": loader.rng.bit_generator.state,
                 "torch": torch.get_rng_state(),
@@ -263,6 +299,7 @@ def train(args) -> int:
     t0 = time.monotonic()
     step = start_step
     micro = args.batch_size * args.seq_len
+    nonfinite = 0
     while step < args.steps:
         # -- learning rate
         lr_mult = wsd_lr(step, args.steps, args.warmup, args.decay_ratio, 1.0)
@@ -283,6 +320,26 @@ def train(args) -> int:
             scaler.scale(loss).backward()
             # log the un-scaled-by-accumulation loss so train/val are comparable
             loss_sum += float(raw_loss.detach())
+        if not math.isfinite(loss_sum):
+            # A non-finite *loss* is not the GradScaler's normal overflow case
+            # (that is inf grads with a finite loss, and the skipped step is
+            # the fix). This means the forward pass itself blew up, so the run
+            # is dead: abort instead of burning quota and storing a NaN
+            # checkpoint (audit N15 / K10). One bad step is tolerated so a
+            # single anomalous batch cannot kill a healthy run.
+            nonfinite += 1
+            print(json.dumps({"event": "nonfinite", "step": step + 1,
+                              "streak": nonfinite}), flush=True)
+            muon.zero_grad(set_to_none=True)
+            adamw.zero_grad(set_to_none=True)
+            scaler.update()
+            if nonfinite_action(nonfinite, args.max_nonfinite) == "abort":
+                print(json.dumps({"event": "abort", "reason": "non-finite loss",
+                                  "step": step + 1, "streak": nonfinite}), flush=True)
+                return 4
+            step += 1
+            continue
+        nonfinite = 0
         scaler.unscale_(muon)
         scaler.unscale_(adamw)
         torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
@@ -323,6 +380,12 @@ def train(args) -> int:
                     losses.append(float(vl))
             model.train()
             val_loss = sum(losses) / len(losses)
+            if not math.isfinite(val_loss):
+                # Same rule as the training loss: a non-finite validation loss
+                # means the weights are already poisoned. Do not save them.
+                print(json.dumps({"event": "abort", "reason": "non-finite val loss",
+                                  "step": step}), flush=True)
+                return 4
             payload = {"event": "val", "step": step, "val_loss": round(val_loss, 4)}
             if args.bytes_per_token:
                 payload["val_bpb"] = round(
@@ -375,6 +438,9 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--lr-other", type=float, default=0.001)
     parser.add_argument("--weight-decay", type=float, default=0.1)
     parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--max-nonfinite", type=int, default=3,
+                        help="abort after this many consecutive non-finite losses "
+                             "(0 disables the guard, which is for reproducing old runs)")
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--save-every", type=int, default=200)
     parser.add_argument("--eval-every", type=int, default=200)

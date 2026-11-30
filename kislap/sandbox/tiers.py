@@ -32,11 +32,11 @@ from __future__ import annotations
 
 import os
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
-from .t0 import ExecResult, SandboxError, scrub_env, run as _t0_run
+from .t0 import ExecResult, scrub_env, run as _t0_run
 
 T0 = "t0"
 T1 = "t1"
@@ -102,6 +102,19 @@ class TierPolicy:
         }
 
 
+# The address-space floor, measured on this device (2026-11-29):
+#
+#   RLIMIT_AS   256 MiB / 512 MiB / 1 GiB / 2 GiB  -> the Python
+#                                                   interpreter HANGS
+#                                                   (30 s timeout, no output)
+#   RLIMIT_AS   4 GiB / 8 GiB                      -> runs normally (rc 0)
+#
+# So a cap below 4 GiB does not bound a child, it bricks it. The tiers
+# therefore use 4 GiB as the *smallest* useful address-space cap, and the
+# real blast-radius limits stay where they work on Android: CPU time,
+# wall clock, file size, output size, and the environment scrub.
+MIN_ADDRESS_SPACE = 4 * 1024 * 1024 * 1024
+
 # The default policies. A T1 workspace root is filled in by the caller
 # (``with_workspace``) — the defaults keep it empty, which means "no
 # writes outside the current directory".
@@ -113,7 +126,7 @@ DEFAULT_POLICIES: Dict[str, TierPolicy] = {
         timeout_s=10.0,
         cpu_seconds=5.0,
         max_output=32_000,
-        mem_bytes=512 * 1024 * 1024,
+        mem_bytes=MIN_ADDRESS_SPACE,
         fsize_bytes=16 * 1024 * 1024,
         deny_network_binaries=True,
         deny_write_binaries=False,
@@ -125,7 +138,7 @@ DEFAULT_POLICIES: Dict[str, TierPolicy] = {
         timeout_s=60.0,
         cpu_seconds=30.0,
         max_output=128_000,
-        mem_bytes=1024 * 1024 * 1024,
+        mem_bytes=8 * 1024 * 1024 * 1024,
         fsize_bytes=64 * 1024 * 1024,
         allowed_hosts=(),
         write_roots=(),
@@ -139,7 +152,7 @@ DEFAULT_POLICIES: Dict[str, TierPolicy] = {
         timeout_s=300.0,
         cpu_seconds=180.0,
         max_output=512_000,
-        mem_bytes=4 * 1024 * 1024 * 1024,
+        mem_bytes=16 * 1024 * 1024 * 1024,
         fsize_bytes=512 * 1024 * 1024,
         allowed_hosts=(),
         write_roots=(),
@@ -272,9 +285,10 @@ def apply_network_policy(env: Optional[Mapping[str, str]],
     child = scrub_env(env)
     if policy.network == "none":
         for key in ("http_proxy", "https_proxy", "ftp_proxy", "all_proxy",
-                    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+                    "HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "ALL_PROXY"):
             child.pop(key, None)
-        for key in ("http_proxy", "https_proxy", "ftp_proxy", "all_proxy"):
+        for key in ("http_proxy", "https_proxy", "ftp_proxy", "all_proxy",
+                    "HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "ALL_PROXY"):
             child[key] = DEAD_PROXY
         child["no_proxy"] = ""
         child["NO_PROXY"] = ""

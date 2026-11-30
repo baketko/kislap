@@ -5,6 +5,46 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
 
 ## [Unreleased]
 
+### Fixed
+- **P1 — large uploads (release blocker).** `hf_hub.upload_file` refused anything
+  over 24 MiB and base64-inlined everything else, so a 546 MB checkpoint or a
+  200 MB shard could not be published at all. `upload_path()` now streams from
+  disk and the server picks the storage mode via `preupload`: an `lfs` answer
+  hashes the file, offers it to the git-lfs batch endpoint, streams the bytes to
+  the returned URL, and commits an `lfsFile` operation. One 1 MiB chunk is
+  resident at a time. The pre-signed storage headers are forwarded and the Hub
+  `Bearer` token is deliberately **not** sent to the storage host.
+  Verified live: a 30 MiB probe on `caasiyatnilab/kislap-lfs-probe`, Hub sha256
+  equal to the local one. `scripts/hf_publish.py` streams too (no `read_bytes`).
+- **P2 — commits were parentless.** The NDJSON header now carries
+  `parentCommit`, read from `GET /api/{plural}/{repo}/revision/{rev}`, so a
+  retried commit lands on the same parent instead of silently racing another
+  writer. An empty repo still commits without one.
+- **P9 — the kernel push was retried like a read.** A push creates a version, so
+  a retry after an ambiguous failure schedules the job twice. `_request` now
+  classifies every failure as `unreachable-unsent` (nothing was written: safe to
+  retry) or `unreachable-sent` (the server may have acted: raised), and
+  `push_kernel` is `idempotent=False`. Reads keep the old retry behaviour.
+- **P11 — no provenance.** `bundle_sources` now prepends a manifest with the
+  sha256 of the bundled payload, the bundler version and the module count, and
+  exports `KISLAP_BUNDLE_SHA` / `KISLAP_BUNDLE_VERSION` to the kernel.
+  `pretrain.py` logs them at start and stores them in every checkpoint, so a
+  published weight file names the source that produced it. `verify_bundle()`
+  recomputes the digest and detects a tampered module or main body.
+- **P12 — the bake-off holdout was order-biased.** It took the tail 5% of each
+  group, so every candidate was scored on a contiguous block of whichever
+  language arrived last. The split now shuffles with a fixed seed first, the
+  same fix the pilot pipeline got for P5.
+- **N15 / K10 — a dead run kept burning GPU quota.** A non-finite *loss* (as
+  opposed to the GradScaler's normal infinite-gradients-with-finite-loss case)
+  is now detected, the poisoned gradients are discarded, and a streak of
+  `--max-nonfinite` (default 3) aborts with exit code 4 before a NaN checkpoint
+  is written. A non-finite validation loss aborts immediately. `0` disables the
+  guard, for reproducing an old run only.
+- **N17 — the GQA fallback was silent.** A backend that rejects
+  `enable_gqa=True` flips a process-global switch that changes memory behaviour;
+  it now prints one diagnostic instead of leaving "GQA is on" as a false reading.
+
 ### Added
 - **Buntuan Core** (`kislap/core/`) — the agent harness, stdlib-only so it runs on
   the phone and inside the local test gate:

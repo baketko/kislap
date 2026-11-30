@@ -16,7 +16,6 @@ from kislap.core.verify import (
     FLAGGED,
     VERIFIED,
     Verifier,
-    VerifiedReport,
     find_citations,
     find_markers,
     flag_reason,

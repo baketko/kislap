@@ -1,4 +1,4 @@
-# Deep audit — 2026-11-15, extended 2026-11-29
+# Deep audit — 2026-11-15, extended 2026-11-29 and 2026-12-01, extended 2026-12-01
 
 Scope: **every module, kernel, script and test in this repo**, cross-checked against
 primary documentation (PyTorch / tokenizers / datasets via Context7, Kaggle SDK and
@@ -94,6 +94,28 @@ the evidence behind "all green" — not a claim of perfection.
 | A32 | **high** | `pilot_train/train_pilot.py` | The first real pilot run asked for `KISLAP_DATA_DIR=.../tokens/bpe64k`; that path did not exist on the Kaggle mount, so the kernel **warned and fell through** to a "most bytes" heuristic — and the 32k corpus has *more* bytes than the 64k one for the same text. A **64k-vocabulary model was trained on 32k-tokenizer data** and the run reported success | an explicit `KISLAP_DATA_DIR` that does not exist is now **fatal**; with several tokenizers attached, the corpus whose vocabulary matches the model is chosen; a corpus/model vocabulary mismatch is fatal. 20 regression tests (`tests/test_pilot_train_data.py`). Re-run v2 launched |
 | A33 | **high** | `kaggle_api.py` | The published pilot checkpoint is 546 MB. The downloader read it into memory with no resume, and the phone's connection dropped after 7.7 MB (`IncompleteRead`) — the whole artifact was lost, and the log was saved separately only by luck | output files are streamed to disk and **resumed** with an HTTP `Range` request; the announced `Content-Length` is checked, because a truncated body is indistinguishable from a clean EOF to a plain read; a server that ignores the range causes a rewrite, not a corrupt file. 4 regression tests (`tests/test_kaggle_download.py`) |
 
+## 2026-12-01 round — upload, provenance and the dead-run guard
+
+Seven findings from the protocol and numerics tracks were closed together.
+Each is listed with the evidence that closes it; the authoritative status
+table is [`audit/03-protocols.md`](audit/03-protocols.md).
+
+| ID | Sev | Problem | Fix |
+|---|---|---|---|
+| P1 | **high** | `upload_file` refused anything over 24 MiB and base64-inlined the rest, so a checkpoint or a shard could not be published at all — the release blocker | `upload_path()` streams from disk, `preupload` selects the mode, and an `lfs` answer runs preupload → git-lfs batch → streamed PUT → `lfsFile` commit. The Hub token is never sent to the storage host. **Verified live**: a 30 MiB probe on `caasiyatnilab/kislap-lfs-probe`, stored sha256 equal to the local one |
+| P2 | med | The NDJSON header had no `parentCommit`, so a retried commit could race another writer | `parent_commit()` reads the branch head and `commit()` sends it; an empty repo (404) commits without one |
+| P9 | med | The kernel push was retried like a read. A push creates a version, so a retry after an ambiguous failure schedules the job twice | `_request` splits failures into `unreachable-unsent` (safe to retry) and `unreachable-sent` (may have been applied → raised); `push_kernel` is `idempotent=False` |
+| P11 | med | A checkpoint could not be traced to the source that produced it | `bundle_sources` prepends a manifest (payload sha256, bundler version, module count), exports `KISLAP_BUNDLE_SHA`, and `pretrain.py` writes it into the checkpoint. `verify_bundle()` detects tampering |
+| P12 | low | The bake-off holdout was the tail 5% of each group — a contiguous, order-biased block | seeded shuffle before the split (`SEED = 1337`), the P5 fix applied to the bake-off |
+| N15 / K10 | med | A non-finite loss was logged and the run continued, burning quota until it wrote a NaN checkpoint | a streak of `--max-nonfinite` (default 3) aborts with exit code 4; a non-finite validation loss aborts immediately |
+| N17 | low | The GQA fallback is process-global and silent, so "GQA on" was a false reading | it prints one diagnostic the first time a backend rejects `enable_gqa=True` |
+
+The uncommitted `sandbox/tiers.py` change from the same round is also closed:
+`RLIMIT_AS` below 4 GiB makes the interpreter *hang* on this device rather than
+run, so the tiers now use 4 GiB as the smallest useful cap and keep the real
+blast-radius limits on CPU time, wall clock, file size and the environment
+scrub. A test pins the floor.
+
 ## Verification runs
 
 ```
@@ -147,8 +169,10 @@ local gate: 356 stdlib tests, compileall, pyflakes, end-to-end smoke - ALL GREEN
    downloader (A33) is written and tested, but the actual download has not
    been re-attempted. Until it is, "resume from a downloaded checkpoint"
    is unproven.
-2. **HF commit retries** — a 5xx retry can duplicate a commit (content is identical,
-   so this is cosmetic, but it should send `parentCommit` for idempotency).
+2. **HF commit retries** — the commit POST is still retried on a transient error.
+   `parentCommit` is now sent (P2), so a duplicate attempt lands on the same
+   parent with identical content: a redundant history entry, not a lost write.
+   A stale-parent conflict is not yet reconciled against the remote tree.
 3. **T0 output bound** — stdout/stderr are buffered by `subprocess.run` and truncated
    afterwards; `max_output` limits what is returned, not peak memory.
 4. **`preexec_fn`** — unsafe with threads (CPython caveat). The console server is

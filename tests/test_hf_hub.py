@@ -1,17 +1,36 @@
-"""Tests for the HF Hub helper (stubbed HTTP server)."""
+"""Tests for the HF Hub helper (stubbed HTTP server).
+
+The stub implements the four endpoints the client actually uses —
+``whoami``, ``revision``, ``preupload``, the LFS batch and the commit — so
+the tests pin the wire format rather than the client's intentions.
+"""
 import base64
 import json
+import os
+import re
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from kislap.train.hf_hub import HfHub, HfHubError, multipart_body
+from kislap.train.hf_hub import (
+    BytesSource,
+    HfHub,
+    HfHubError,
+    PathSource,
+    multipart_body,
+    sha256_file,
+)
 
 TOKEN = "hf_testtoken"
+PARENT = "1" * 40
 
 
 class _Handler(BaseHTTPRequestHandler):
     captured = []
+    lfs_store = {}
+    lfs_threshold = 1024
+    head = PARENT
 
     def log_message(self, *args):
         return
@@ -27,11 +46,36 @@ class _Handler(BaseHTTPRequestHandler):
     def _auth_ok(self):
         return self.headers.get("Authorization") == f"Bearer {TOKEN}"
 
+    def _base(self):
+        return f"http://127.0.0.1:{self.server.server_port}"
+
     def do_GET(self):
         if not self._auth_ok():
             return self._json({"error": "unauthorized"}, 401)
         if self.path == "/api/whoami-v2":
             return self._json({"name": "Caasiyatnilab"})
+        if re.match(r"^/api/(models|datasets)/.+?/revision/.+$", self.path):
+            if type(self).head is None:
+                return self._json({"error": "not found"}, 404)
+            return self._json({"sha": type(self).head})
+        return self._json({"error": "not found"}, 404)
+
+    def do_PUT(self):
+        # The storage host is not the Hub: it must never see the HF token.
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length)
+        type(self).captured.append(
+            {
+                "path": self.path,
+                "body": body,
+                "ctype": self.headers.get("Content-Type", ""),
+                "auth": self.headers.get("Authorization"),
+                "presigned": self.headers.get("X-Test-Auth"),
+            }
+        )
+        if self.path.startswith("/storage/"):
+            type(self).lfs_store[self.path.rsplit("/", 1)[-1]] = body
+            return self._json({"ok": True})
         return self._json({"error": "not found"}, 404)
 
     def do_POST(self):
@@ -40,13 +84,42 @@ class _Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length)
         type(self).captured.append(
-            {"path": self.path, "body": body, "ctype": self.headers.get("Content-Type", "")}
+            {
+                "path": self.path,
+                "body": body,
+                "ctype": self.headers.get("Content-Type", ""),
+                "auth": self.headers.get("Authorization"),
+            }
         )
         if self.path == "/api/repos/create":
             payload = json.loads(body)
             if payload.get("name") == "taken":
                 return self._json({"error": "already exists"}, 409)
             return self._json({"url": "https://huggingface.co/" + payload["name"]})
+        m = re.match(r"^/api/(models|datasets)/.+?/preupload/.+$", self.path)
+        if m:
+            payload = json.loads(body)
+            files = []
+            for f in payload.get("files", []):
+                mode = "lfs" if f["size"] > type(self).lfs_threshold else "regular"
+                files.append({"path": f["path"], "uploadMode": mode})
+            return self._json({"files": files})
+        if ".git/info/lfs/objects/batch" in self.path:
+            payload = json.loads(body)
+            objects = [
+                {
+                    "oid": o["oid"],
+                    "size": o["size"],
+                    "actions": {
+                        "upload": {
+                            "href": f"{self._base()}/storage/{o['oid']}",
+                            "header": {"X-Test-Auth": "presigned"},
+                        }
+                    },
+                }
+                for o in payload.get("objects", [])
+            ]
+            return self._json({"objects": objects})
         if "/commit/" in self.path:
             return self._json({"success": True})
         return self._json({"error": "not found"}, 404)
@@ -64,6 +137,33 @@ class TestMultipart(unittest.TestCase):
         self.assertIn(b"{}", body)
 
 
+class TestSources(unittest.TestCase):
+    def test_sha256_file_streams_and_samples(self):
+        with tempfile.NamedTemporaryFile(delete=False) as fh:
+            fh.write(b"x" * 4096)
+            path = fh.name
+        try:
+            digest, size, sample = sha256_file(path)
+            self.assertEqual(size, 4096)
+            self.assertEqual(len(sample), 512)
+            import hashlib
+
+            self.assertEqual(digest, hashlib.sha256(b"x" * 4096).hexdigest())
+        finally:
+            os.unlink(path)
+
+    def test_path_source_hashes_without_loading(self):
+        with tempfile.NamedTemporaryFile(delete=False) as fh:
+            fh.write(b"abc" * 1000)
+            path = fh.name
+        try:
+            src = PathSource(path)
+            self.assertEqual(src.size, 3000)
+            self.assertEqual(b"".join(src.chunks()), b"abc" * 1000)
+        finally:
+            os.unlink(path)
+
+
 class TestHfHub(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -79,7 +179,12 @@ class TestHfHub(unittest.TestCase):
 
     def setUp(self):
         _Handler.captured = []
+        _Handler.lfs_store = {}
+        _Handler.lfs_threshold = 1024
+        _Handler.head = PARENT
         self.hub = HfHub(token=TOKEN, endpoint=self.base, timeout=10)
+
+    # ---- basics ---------------------------------------------------------
 
     def test_whoami(self):
         self.assertEqual(self.hub.whoami()["name"], "Caasiyatnilab")
@@ -100,6 +205,13 @@ class TestHfHub(unittest.TestCase):
     def test_create_repo_existing_is_ok(self):
         out = self.hub.create_repo("caasiyatnilab/taken")
         self.assertEqual(out.get("status"), 409)
+
+    def test_401_raises(self):
+        bad = HfHub(token="wrong", endpoint=self.base, timeout=10, max_retries=1)
+        with self.assertRaises(HfHubError):
+            bad.whoami()
+
+    # ---- small files stay inline ---------------------------------------
 
     def test_upload_file_commits_ndjson_base64_to_canonical_path(self):
         out = self.hub.upload_file(
@@ -125,15 +237,96 @@ class TestHfHub(unittest.TestCase):
         self.hub.upload_file("kislap/data", "x.bin", b"abc", repo_type="dataset")
         self.assertIn("/api/datasets/kislap/data/commit/main", _Handler.captured[-1]["path"])
 
-    def test_upload_too_large_rejected(self):
+    def test_inline_commit_refuses_when_the_server_misroutes_a_big_file(self):
+        # The server says "regular" for everything, but the client still
+        # refuses to buffer more than max_inline_bytes.
         small = HfHub(token=TOKEN, endpoint=self.base, max_inline_bytes=2)
         with self.assertRaises(HfHubError):
             small.upload_file("caasiyatnilab/thing", "big.bin", b"abc")
 
-    def test_401_raises(self):
-        bad = HfHub(token="wrong", endpoint=self.base, timeout=10, max_retries=1)
+    # ---- the LFS path ---------------------------------------------------
+
+    def test_preupload_decides_the_mode(self):
+        _Handler.lfs_threshold = 10
+        big = BytesSource(b"z" * 50)
+        big.repo_path = "shard.bin"
+        small = BytesSource(b"z")
+        small.repo_path = "tok.json"
+        modes = self.hub.preupload("caasiyatnilab/thing", [big, small])
+        self.assertEqual(modes, {"shard.bin": "lfs", "tok.json": "regular"})
+
+    def test_large_upload_streams_through_lfs(self):
+        _Handler.lfs_threshold = 10
+        payload = b"z" * 5000
+        out = self.hub.upload_file("caasiyatnilab/thing", "train_000.bin", payload)
+        self.assertTrue(out.get("success"))
+
+        puts = [c for c in _Handler.captured if c["path"].startswith("/storage/")]
+        self.assertEqual(len(puts), 1)
+        put = puts[0]
+        # The whole object arrived, in one PUT, with its exact length.
+        self.assertEqual(put["body"], payload)
+        self.assertEqual(_Handler.lfs_store[src_sha(payload)], payload)
+        # Pre-signed storage credentials are forwarded; the Hub token is not.
+        self.assertEqual(put["presigned"], "presigned")
+        self.assertIsNone(put["auth"])
+
+        commit = [c for c in _Handler.captured if "/commit/" in c["path"]][-1]
+        lines = [json.loads(l) for l in commit["body"].decode().splitlines() if l.strip()]
+        self.assertEqual(lines[1]["key"], "lfsFile")
+        value = lines[1]["value"]
+        self.assertEqual(value["path"], "train_000.bin")
+        self.assertEqual(value["algo"], "sha256")
+        self.assertEqual(value["size"], 5000)
+        self.assertEqual(value["oid"], src_sha(payload))
+
+    def test_upload_path_never_reads_the_file_into_memory(self):
+        _Handler.lfs_threshold = 10
+        with tempfile.NamedTemporaryFile(delete=False) as fh:
+            fh.write(b"q" * 200_000)
+            path = fh.name
+        try:
+            out = self.hub.upload_path(
+                "caasiyatnilab/thing", path, path_in_repo="ckpt/latest.pt"
+            )
+            self.assertTrue(out.get("success"))
+            commit = [c for c in _Handler.captured if "/commit/" in c["path"]][-1]
+            lines = [json.loads(l) for l in commit["body"].decode().splitlines() if l.strip()]
+            self.assertEqual(lines[1]["value"]["path"], "ckpt/latest.pt")
+            self.assertEqual(lines[1]["value"]["size"], 200_000)
+        finally:
+            os.unlink(path)
+
+    def test_upload_path_rejects_a_missing_file(self):
         with self.assertRaises(HfHubError):
-            bad.whoami()
+            self.hub.upload_path("caasiyatnilab/thing", "/nonexistent/x.bin")
+
+    def test_lfs_batch_uses_the_media_type(self):
+        _Handler.lfs_threshold = 0
+        self.hub.upload_file("caasiyatnilab/thing", "a.bin", b"abcd")
+        batch = [c for c in _Handler.captured if c["path"].endswith("objects/batch")][-1]
+        self.assertEqual(batch["ctype"], "application/vnd.git-lfs+json")
+
+    # ---- parentCommit (P2) ---------------------------------------------
+
+    def test_commit_names_its_parent(self):
+        self.hub.upload_file("caasiyatnilab/thing", "a.txt", b"hello")
+        commit = [c for c in _Handler.captured if "/commit/" in c["path"]][-1]
+        header = json.loads(commit["body"].decode().splitlines()[0])["value"]
+        self.assertEqual(header["parentCommit"], PARENT)
+
+    def test_empty_repo_commits_without_a_parent(self):
+        _Handler.head = None
+        self.hub.upload_file("caasiyatnilab/thing", "a.txt", b"hello")
+        commit = [c for c in _Handler.captured if "/commit/" in c["path"]][-1]
+        header = json.loads(commit["body"].decode().splitlines()[0])["value"]
+        self.assertNotIn("parentCommit", header)
+
+
+def src_sha(data: bytes) -> str:
+    import hashlib
+
+    return hashlib.sha256(data).hexdigest()
 
 
 if __name__ == "__main__":

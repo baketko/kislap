@@ -12,7 +12,6 @@ small model's scale:
 """
 import unittest
 
-from kislap.core.modes import BOOST, THINK
 from kislap.core.subagents import (
     ArtifactStore,
     Orchestrator,

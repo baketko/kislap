@@ -446,28 +446,30 @@ Configured socket timeouts are 120 seconds for HF and 60 seconds for Kaggle,
 with at most three attempts by default. Backoff sleeps are bounded, but these
 are per-socket-operation, not total-request, deadlines (P13).
 
-## Verification pass (engineer, 2026-11-29)
+## Verification pass (engineer, 2026-12-01)
 
 Every finding above was re-checked against the **current tree** before being
 accepted into the project record. The report was written against a snapshot
-that predates two later fixes (A32, A33), so three of its findings are
-already stale. This table is the authoritative status.
+that predates several later fixes (A32, A33, the P3/P5/P8 round, and the
+2026-12-01 upload round), so most of its findings were already stale when it
+landed. This table is the authoritative status.
 
 | ID | Severity | Status now | Evidence for the status |
 |---|---|---|---|
-| **P1** | high | **OPEN** | `kislap/train/hf_hub.py` still inlines base64 and refuses >24 MiB; `scripts/hf_publish.py` still uses `read_bytes()`. This is the release blocker for publishing shards and checkpoints. |
-| **P2** | medium | **OPEN** | `kislap/train/hf_hub.py:177-205` still sends an NDJSON `header` with no `parentCommit`. |
-| **P3** | high | **OPEN** | `kernel_output` still sends only `userName`/`kernelSlug`; no `nextPageToken` is read anywhere in `kislap/train/kaggle_api.py`. |
-| **P4** | high | **FIXED** (A33) | `kislap/train/kaggle_api.py` now has `_download_file`: chunked writes, an HTTP `Range` resume, and an explicit `Content-Length` check. Regression tests: `tests/test_kaggle_download.py` (4). The finding was correct when written and has been closed. |
-| **P5** | high | **OPEN** | `pilot_data/prepare.py:134-140` still splits a document across the split: `val_buf.extend(ids[:take])` then `ids = ids[take:]` sends the remainder to training. The per-source quota and the EOS separator are now in place, but the document cut and the stream-order bias remain. |
-| **P6** | high | **FIXED** | `tokenizer_loss/run.py:139-152` now builds a **stratified** validation split (per-source quota, same mix as training) with an EOS separator. The finding was correct when written and has been closed. |
-| **P7** | high | **FIXED** (A32) | `pilot_train/train_pilot.py` now resolves the data directory by **vocabulary match** (`resolve_data_dir`), refuses an explicit missing path, and finds validation only as a child of the selected root. Regression tests: `tests/test_pilot_train_data.py` (20). |
-| **P8** | high | **OPEN** | `kislap/train/jobs.py` `bundle_sources` still does `Path(root, rel).read_text()` with no containment check and no credential scan of the bundled source. |
-| **P9** | medium | **OPEN** | `kislap/train/kaggle_api.py:62-80` still retries every transient failure, including the push POST, and the push carries no idempotency key. |
-| **P10** | medium | **OPEN** | `_request_once` still catches only `URLError`, `TimeoutError`, `ConnectionError`, `OSError` — not `http.client.HTTPException`, so an `IncompleteRead` on an API response escapes the retry path. |
-| **P11** | medium | **OPEN** | `kislap/train/jobs.py:89-107` still carries `owner/slug` only; no producer version or manifest hash reaches the trainer. |
-| **P12** | low | **OPEN** | `tokenizer_bakeoff/bakeoff.py:151-153` still takes the tail 5% as holdout. |
-| **P13** | low | **OPEN** | `urlopen(..., timeout=...)` is still used at `hf_hub.py:94` and `kaggle_api.py:104,127,166`; there is no end-to-end deadline. |
+| **P1** | high | **FIXED** | `hf_hub.upload_path()` streams from disk; `preupload` picks the mode; an `lfs` answer goes through the git-lfs batch endpoint, a streamed PUT, and an `lfsFile` commit. `scripts/hf_publish.py` no longer calls `read_bytes()`. Proven live: a 30 MiB probe stored on `caasiyatnilab/kislap-lfs-probe` with a Hub sha256 equal to the local one. Tests: `tests/test_hf_hub.py` (18). |
+| **P2** | medium | **FIXED** | `HfHub.parent_commit()` reads the head sha and `commit()` puts it in the NDJSON header. An empty repo (404) commits without a parent. Tests: `test_commit_names_its_parent`, `test_empty_repo_commits_without_a_parent`. |
+| **P3** | high | **FIXED** | `kernel_output` follows `nextPageToken` to the end and concatenates the pages; a file entry without a `url` is an error. Tests: `tests/test_protocol_fixes.py` (P3 class, 4 tests). |
+| **P4** | high | **FIXED** (A33) | `_download_file`: chunked writes, an HTTP `Range` resume, and an explicit `Content-Length` check. Tests: `tests/test_kaggle_download.py` (4). |
+| **P5** | high | **FIXED** | `pilot_data/prepare.py` shuffles each source with a fixed seed and assigns **whole documents** to validation; a document that does not fit the remaining quota goes wholly to training. Per-source quotas and the EOS separator are retained. |
+| **P6** | high | **FIXED** | `tokenizer_loss/run.py` builds a **stratified** validation split with an EOS separator. |
+| **P7** | high | **FIXED** (A32) | `pilot_train/train_pilot.py` resolves the data directory by **vocabulary match**, refuses an explicit missing path, and finds validation only as a child of the selected root. Tests: `tests/test_pilot_train_data.py` (20). |
+| **P8** | high | **FIXED** | `bundle_sources` refuses an absolute path or a `../` escape, and scans both the modules and the main code for credentials without printing the value. Tests: P8 class, 6 tests. |
+| **P9** | medium | **FIXED** | `_request` classifies a failure as `unreachable-unsent` (nothing written: safe to retry) or `unreachable-sent` (may have been applied: raised). `push_kernel` passes `idempotent=False`. Reads keep the old behaviour. Tests: P9 class, 3 tests. |
+| **P10** | medium | **FIXED** | `_request_once` catches `http.client.HTTPException`, so a truncated API response uses the transient path. Tests: P10 class, 2 tests. |
+| **P11** | medium | **FIXED** | `bundle_sources` prepends a manifest (sha256 of the payload, bundler version, module count) and exports `KISLAP_BUNDLE_SHA`/`KISLAP_BUNDLE_VERSION`. `pretrain.py` logs them at start and writes them into `latest.pt`. `verify_bundle()` detects a tampered body. Tests: P11 class, 7 tests. |
+| **P12** | low | **FIXED** | `bakeoff.py` shuffles each group with `SEED = 1337` before taking the 5% holdout, so the slice is not a contiguous tail block. |
+| **P13** | low | **OPEN** | `urlopen(..., timeout=...)` remains a per-socket timeout; there is still no monotonic end-to-end deadline. The LFS PUT has its own `transfer_timeout` (600 s) but that is a bound, not a deadline. |
+
 
 **One extra observation, not in the original report:** `bakeoff.py:27` uses
 `os.system` with a string built by joining package names. The names come

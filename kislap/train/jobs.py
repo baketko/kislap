@@ -9,6 +9,7 @@ Auth model (Kaggle CLI v2, confirmed from source):
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -24,6 +25,13 @@ ACCESS_TOKEN_PATH = os.path.join(os.path.expanduser("~"), ".kaggle", "access_tok
 
 Runner = Callable[..., Any]
 DEFAULT_TIMEOUT = 120.0
+
+# Bumped whenever the bundling format changes, so a checkpoint can be traced
+# to the builder semantics that produced it.
+BUNDLE_VERSION = "1"
+
+MANIFEST_START = "# --- kislap bundle manifest ---\n"
+MANIFEST_END = "# --- end manifest ---\n"
 
 
 class KaggleJobError(Exception):
@@ -186,6 +194,50 @@ _kislap_MODULES = [
 """
 
 
+def manifest_block(sha: str, module_count: int, version: str = BUNDLE_VERSION) -> str:
+    """The provenance header prepended to every bundled kernel.
+
+    It carries the digest of the payload that follows, the bundler version and
+    the module count, and exports the digest to the child process so the
+    trainer can write it into the checkpoint (audit P11: nothing tied a
+    published checkpoint to the code that produced it).
+    """
+    return (
+        "# --- kislap bundle manifest ---\n"
+        f"# sha256={sha} version={version} modules={module_count}\n"
+        "import os as _kislap_os\n"
+        f"_kislap_os.environ.setdefault('KISLAP_BUNDLE_SHA', {sha!r})\n"
+        f"_kislap_os.environ.setdefault('KISLAP_BUNDLE_VERSION', {version!r})\n"
+        f"{MANIFEST_END}"
+    )
+
+
+def bundle_sha(code: str) -> str:
+    """Read the digest recorded in a bundle's manifest."""
+    for line in code.splitlines()[:6]:
+        m = re.search(r"sha256=([0-9a-fA-F]{64})", line)
+        if m:
+            return m.group(1).lower()
+    raise ValueError("no kislap bundle manifest in this source")
+
+
+def verify_bundle(code: str) -> bool:
+    """True if the bundled body still hashes to its manifest digest.
+
+    The digest covers everything **after** ``MANIFEST_END``, so the manifest
+    itself is not part of what it protects (a self-referential hash cannot
+    verify). A modified module or main body breaks this.
+    """
+    try:
+        recorded = bundle_sha(code)
+    except ValueError:
+        return False
+    if MANIFEST_END not in code:
+        return False
+    body = code.split(MANIFEST_END, 1)[1]
+    return hashlib.sha256(body.encode("utf-8")).hexdigest() == recorded
+
+
 def module_name_from_path(rel_path: str) -> str:
     """'kislap/train/pretrain.py' -> 'kislap.train.pretrain'."""
     parts = Path(rel_path).with_suffix("").parts
@@ -241,7 +293,11 @@ def bundle_sources(main_code: str, module_paths: Sequence[str], root: str = ".")
             f"({reason}); the value was not printed")
     chunks.append("]\n_kislap_install(_kislap_MODULES)\ndel _kislap_MODULES\n\n# --- main ---\n")
     chunks.append(main_code)
-    return "".join(chunks)
+    payload = "".join(chunks)
+    # The digest is over the payload only: the manifest that carries it is
+    # prepended afterwards, so the hash is never self-referential.
+    sha = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return manifest_block(sha, len(module_paths)) + payload
 
 
 def push_kernel(folder: str, *, runner: Runner = _default_runner, timeout: float = 300.0) -> str:

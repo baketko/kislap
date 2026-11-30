@@ -47,12 +47,21 @@ def log(**kw):
     print(json.dumps(kw), flush=True)
 
 
-def iter_texts(dataset, config, text_keys=("text", "content", "code")):
+# How many rows the streaming shuffle buffers. Big enough to break the
+# source's original ordering, small enough for a free Kaggle T4.
+SHUFFLE_BUFFER = int(os.environ.get("KISLAP_SHUFFLE_BUFFER", "10000"))
+
+
+def iter_texts(dataset, config, text_keys=("text", "content", "code"), seed=1337):
     """Yield raw text from a streaming dataset.
 
     A source that cannot be loaded is a **fatal** condition, not a warning:
     a silently missing dataset removes a language from the corpus and the
     run still reports success. The caller turns this into a failed kernel.
+
+    The rows are **shuffled** with a fixed seed before the split is taken,
+    so the validation set is not simply "the first documents of the
+    stream" (audit finding P5: the split was order-biased).
     """
     try:
         ds = datasets.load_dataset(dataset, config, split="train", streaming=True)
@@ -60,6 +69,13 @@ def iter_texts(dataset, config, text_keys=("text", "content", "code")):
         raise RuntimeError(
             f"cannot stream {dataset} (config={config!r}): {type(e).__name__}: {e}"
         ) from e
+    try:
+        ds = ds.shuffle(seed=seed, buffer_size=SHUFFLE_BUFFER)
+    except Exception as e:  # noqa: BLE001
+        # A dataset that cannot shuffle is not a reason to fail the run,
+        # but it must be visible: the split is then order-biased.
+        log(event="shuffle_unavailable", dataset=dataset,
+            reason=f"{type(e).__name__}: {e}")
     for row in ds:
         for k in text_keys:
             v = row.get(k)
@@ -116,6 +132,7 @@ def main() -> int:
         val_quota = int(VAL_TOKENS * share)
         got = 0
         val_got = 0
+        val_open = True  # validation takes whole documents only
         batch_texts = []
         batch_bytes = 0
         try:
@@ -130,12 +147,19 @@ def main() -> int:
                     ids = e.ids
                     if eos_id is not None:
                         ids = ids + [eos_id]  # documents must not run together
-                    # Hold out the *same mix* for validation, per source.
-                    if val_got < val_quota:
-                        take = min(len(ids), val_quota - val_got)
-                        val_buf.extend(ids[:take])
-                        val_got += take
-                        ids = ids[take:]
+                    # Hold out the *same mix* for validation, per source —
+                    # but **whole documents only**. Splitting a document
+                    # put its prefix in validation and its suffix in
+                    # training, which leaks the document across the split
+                    # (audit finding P5). A document that does not fit in
+                    # the remaining validation quota goes wholly to
+                    # training, and validation is closed for this source.
+                    if val_open and val_got < val_quota:
+                        if len(ids) <= val_quota - val_got:
+                            val_buf.extend(ids)
+                            val_got += len(ids)
+                            continue
+                        val_open = False
                     if ids:
                         add_ids(ids)
                         got += len(ids)

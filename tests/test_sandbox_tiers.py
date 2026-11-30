@@ -12,6 +12,7 @@ import unittest
 
 from kislap.sandbox.tiers import (
     DEAD_PROXY,
+    MIN_ADDRESS_SPACE,
     NETWORK_BINARIES,
     T0,
     T1,
@@ -52,6 +53,15 @@ class TestResolve(unittest.TestCase):
     def test_t2_is_not_more_restrictive_than_t1(self):
         self.assertGreater(resolve_tier(T2).timeout_s, resolve_tier(T1).timeout_s)
         self.assertGreater(resolve_tier(T2).max_output, resolve_tier(T1).max_output)
+
+    def test_the_address_space_cap_is_at_least_the_measured_floor(self):
+        # Measured on this device: an RLIMIT_AS below 4 GiB makes the
+        # Python interpreter hang instead of run, so a smaller "cap" is
+        # not a tighter sandbox — it is a broken one.
+        for name in TIERS:
+            policy = resolve_tier(name)
+            self.assertGreaterEqual(policy.mem_bytes, MIN_ADDRESS_SPACE)
+        self.assertEqual(MIN_ADDRESS_SPACE, 4 * 1024 * 1024 * 1024)
 
 
 class TestPathPolicy(unittest.TestCase):
@@ -129,7 +139,7 @@ class TestEnvironment(unittest.TestCase):
         self.assertEqual(env["http_proxy"], DEAD_PROXY)
         self.assertEqual(env["no_proxy"], "")
 
-    def test_t0_clears_the_uppercase_proxy_too(self):
+    def test_t0_points_the_uppercase_proxy_at_a_dead_port_too(self):
         env = apply_network_policy({"HTTP_PROXY": "http://live:8080"}, resolve_tier(T0))
         self.assertEqual(env["HTTP_PROXY"], DEAD_PROXY)
 

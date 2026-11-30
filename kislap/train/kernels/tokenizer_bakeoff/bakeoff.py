@@ -14,8 +14,13 @@
 # 50M-param loss run per tokenizer (M2).
 import json
 import os
+import random
 import sys
 import time
+
+# Fixed seed for the holdout shuffle: the same corpus must always produce the
+# same split, or two candidates stop being comparable.
+SEED = 1337
 
 def _ensure_deps() -> None:
     """Install only the missing deps (Kaggle has dataset/tokenizers preinstalled)."""
@@ -147,10 +152,18 @@ def main() -> int:
         groups.setdefault(group, []).extend(texts)
 
     train, holdout = {}, {}
+    # The sources are collected in a fixed order (English first), so taking
+    # the *tail* as the holdout scored every candidate on a contiguous block
+    # of whichever language happens to come last — the same order bias the
+    # pilot pipeline fixed (audit P12/P5). Shuffling first makes the holdout a
+    # uniform sample of the group, and a fixed seed keeps it reproducible.
+    rng = random.Random(SEED)
     for g, texts in groups.items():
-        cut = max(1, int(len(texts) * 0.05))
-        holdout[g] = texts[-cut:]
-        train[g] = texts[:-cut]
+        shuffled = list(texts)
+        rng.shuffle(shuffled)
+        cut = max(1, int(len(shuffled) * 0.05))
+        holdout[g] = shuffled[:cut]
+        train[g] = shuffled[cut:]
     train_all = [t for g in train for t in train[g]]
     total_mb = sum(len(t.encode("utf-8")) for t in train_all) / 1e6
     print(f"training corpus: {len(train_all)} docs, ~{total_mb:.1f} MB")
