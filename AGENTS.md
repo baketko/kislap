@@ -26,6 +26,9 @@ bash scripts/check.sh          # unit tests + end-to-end smoke; must be green
 - `kislap/config.py` — architecture blueprint + param counts (see tests for exact numbers)
 - `kislap/model/reference.py` — stdlib forward pass; the correctness oracle
 - `kislap/data/bpe.py` — smoke BPE; `kislap/data/audit.py` — corpus audit
+- `kislap/data/tokenizer.py` — stdlib `tokenizer.json` loader (byte-level BPE,
+  GPT-2 split, specials, ByteLevel decode); parity-tested against HF `tokenizers`
+  on Kaggle (`tests/fixtures/tokenizer_parity.json`)
 - `kislap/sandbox/t0.py` — rlimit subprocess sandbox (T0)
 - `kislap/nim.py` — NVIDIA NIM client (teachers / Boosted mode)
 - `kislap/console/` — vault + local web console

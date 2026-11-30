@@ -336,8 +336,14 @@ class Compactor:
                 os.fsync(fh.fileno())
             os.replace(tmp_path, self.state_path)
         except BaseException:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
+            # Never let the cleanup mask the real failure: an unlink that
+            # raises (a read-only or vanished temp dir) would otherwise
+            # replace the json/fsync error the caller needs to see.
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
             raise
         return self.state
 

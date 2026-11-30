@@ -350,7 +350,20 @@ class StreamableHttpTransport(Transport):
                 name = str(params.get("name") or params.get("uri") or "")
             if name:
                 headers["Mcp-Name"] = name
-        headers.update(self.extra_headers)
+        # An extra header whose name differs only in case would survive as a
+        # *second* key ("Content-Type" and "content-type"), and http.client
+        # sends both — a duplicate Content-Type, which the spec forbids.
+        # Case-insensitive collisions are dropped; an exact-name match may
+        # override the default (the caller knows better).
+        existing = {k.lower() for k in headers}
+        for key, value in (self.extra_headers or {}).items():
+            if key in headers:
+                headers[key] = value  # exact-name override: the caller knows better
+            elif key.lower() in existing:
+                continue  # case-variant duplicate: http.client would send both
+            else:
+                headers[key] = value
+                existing.add(key.lower())
         return headers
 
     # -- transport ------------------------------------------------------

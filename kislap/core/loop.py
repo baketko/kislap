@@ -184,16 +184,19 @@ class AgentLoop:
                     "errors": errors,
                     "round": result.tool_rounds,
                 }))
-                if result.malformed_calls > max_malformed:
-                    result.stop_reason = "malformed_tool_call"
-                    break
-                # Give the model the parse errors as a tool result so it can
-                # correct itself — the one retry the contract allows.
+                # The error results are recorded **before** the budget check,
+                # so the final malformed call is in the replayable trace even
+                # though the loop stops on it (audit F3).
                 err_results = [
                     ToolResult(id="", tool="", ok=False, error=err)
                     for err in errors
                 ]
                 result.tool_results.extend(err_results)
+                if result.malformed_calls > max_malformed:
+                    result.stop_reason = "malformed_tool_call"
+                    break
+                # Give the model the parse errors as a tool result so it can
+                # correct itself — the one retry the contract allows.
                 block = tool_result_message(err_results)
                 messages.append({"role": "tool", "content": block})
                 result.messages.append(messages[-1])

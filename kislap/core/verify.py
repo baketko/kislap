@@ -200,10 +200,6 @@ class Verifier:
     def add_artifact(self, name: str) -> None:
         self.artifacts.add(name)
 
-    @property
-    def has_passing_check(self) -> bool:
-        return any(self.checks.values())
-
     # -- the decision ----------------------------------------------------
 
     def check_claim(self, text: str) -> Claim:

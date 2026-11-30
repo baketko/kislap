@@ -6,6 +6,18 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
 ## [Unreleased]
 
 ### Fixed
+- **Capability-layer audit (F3, F4, F10).** Three findings survived re-checking
+  and are fixed, each with a regression test
+  (`tests/test_core_audit_regressions.py`):
+  **F3** the *last* malformed tool call never reached `result.tool_results`, so a
+  replay showed an error the result list did not — the error results are now
+  recorded before the malformed-call budget stops the loop; **F4** a failing
+  temp-file `unlink` could replace the original persistence error in
+  `Compactor.save` — the cleanup is now guarded; **F10** an extra MCP header
+  named `content-type` survived as a *second* key next to `Content-Type`, and
+  `http.client` sends both — case-insensitive collisions are now dropped while
+  an exact-name header may still override. F5/F7 in the report were false
+  positives; F6 had already been fixed.
 - **P1 — large uploads (release blocker).** `hf_hub.upload_file` refused anything
   over 24 MiB and base64-inlined everything else, so a 546 MB checkpoint or a
   200 MB shard could not be published at all. `upload_path()` now streams from

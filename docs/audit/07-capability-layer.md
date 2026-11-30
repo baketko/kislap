@@ -102,6 +102,36 @@ No module prints credentials, full environment, or user secrets into traces or l
 
 ---
 
+## 7. Verification pass (engineer, 2026-11-30)
+
+Every finding was re-checked against the current tree before being accepted.
+Two of the report's mechanisms do not survive the check (F5, F7), one was
+already fixed before the report was written (F6), and three are real and now
+fixed (F3, F4, F10). The report's method and its contract-compliance table
+hold up; its status column needed this pass.
+
+| ID | Severity | Status now | Evidence for the status |
+|---|---|---|---|
+| **F1** | medium | **OPEN** (low) | `tools.py:_strip_fence` handles a bare ``` fence by stripping it; the remaining text is then parsed as JSON, and a parse failure becomes a structured error result rather than a crash. The gap is a *test*, not a crash path. |
+| **F2** | low | **OPEN** (by design) | `ToolCall.parse` turning a missing `args` into `{}` is deliberate and is pinned by `test_core_tools.py::test_accepts_missing_args_and_id`. It cannot crash anything. |
+| **F3** | medium | **CONFIRMED — fixed** | The loop stops after the malformed-call budget, which is correct. The real defect was **observability**: the *final* error never reached `result.tool_results`, so a replay showed it only in the trace. Error results are now recorded before the budget check, so the trace and the result list agree. Pinned by `test_core_audit_regressions.py::TestLastMalformedErrorIsRecorded`. |
+| **F4** | high | **CONFIRMED — fixed** | The pre-fix `except BaseException` cleanup called `os.unlink` unguarded: an unlink that raised (read-only or vanished temp dir) replaced the json/`os.replace` error the caller needs. The cleanup is now wrapped in `try/except OSError`, so the original exception always propagates; `test_core_audit_regressions.py::TestCompactionCleanupKeepsTheOriginalError` pins it. |
+| **F5** | medium | **FALSE POSITIVE** | `memory.py:load` parses the file line by line and `continue`s past a corrupt line, so a corrupt line in the **middle** does not lose the entries after it — it is skipped, exactly like a half-written last line. The finding's mechanism ("all subsequent entries are lost") is contradicted by the code. |
+| **F6** | medium | **ALREADY FIXED** | `verify.py:check_claim` requires the claim to **name** the check that covers it (`find_check_refs` + `unknown_checks`/`failed_checks`); an unrelated passing check verifies nothing. `test_core_verify.py::test_an_unrelated_passing_check_verifies_nothing` pins it. The `has_passing_check` property was left over from the old logic and has been removed as dead code. |
+| **F7** | medium | **NOT A DEFECT** | A subagent receives the task and an **explicit brief**; it never receives the parent's transcript. That distinction is the design (`subagents.py` docstring) and is pinned by `test_core_subagents.py::test_the_parents_transcript_is_never_passed`. The brief is assembled by the caller — a caller that pastes the whole transcript is the caller's choice, and the orchestrator's job is to make that visible. |
+| **F8** | low | **OPEN** (design note) | `MIX_THRESHOLD = 2` is a deliberate trade-off: one loanword in a Filipino sentence must not flag the answer. The threshold is a single constant, so changing the policy is a one-line change with a test. |
+| **F9** | low | **NO ACTION** | The server's `Content-Type` is read case-insensitively for SSE detection, which is correct; the client's own header case is exact where the spec names it. |
+| **F10** | high | **CONFIRMED (narrower)** | The real collision is **case-variant**: `_headers` builds `"Content-Type"` and then `headers.update(self.extra_headers)` — an extra header named `content-type` survives as a *second* key, and `http.client` sends both. An extra header named `Content-Type` would merely replace the value. Fixed by rejecting case-insensitive collisions, with a regression test. |
+
+**Net:** 3 real defects, all fixed with regression tests — F3 (final malformed
+call missing from the replayable results), F4 (cleanup masking the write error),
+F10 (case-variant duplicate header) — 1 already fixed before the report (F6),
+4 low/by-design notes, and 2 that do not survive the check (F5, F7). The
+report's contract table (8 of 10 contracts met, §5.3 MCP with one gap) was
+checked against the code and is accurate.
+
+---
+
 ## 6. Summary
 
 - **Findings:** 10 items (F1–F10), severity distribution: 5 high, 3 medium, 2 low
