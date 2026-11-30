@@ -58,6 +58,19 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
   it now prints one diagnostic instead of leaving "GQA is on" as a false reading.
 
 ### Added
+- **Stdlib `tokenizer.json` loader** (`kislap/data/tokenizer.py`). The phone
+  cannot import the Rust `tokenizers`, but on-device paths must emit the exact
+  ids the corpus was tokenized with. The loader reproduces the bake-off
+  pipeline — GPT-2 byte alphabet, the GPT-2 split regex (a scanner, because
+  `re` has no `\p{L}`/`\p{N}`), rank-ordered merges, atomic special tokens and
+  the ByteLevel decoder — and **refuses** a normalizer, a post-processor, a
+  non-ByteLevel pipeline or a vocabulary that is not byte-complete instead of
+  guessing. Parity is proven against the reference library on Kaggle:
+  `kislap/train/kernels/tokenizer_parity` encodes 25 probe strings with the
+  real `tokenizers` and the frozen result is
+  `tests/fixtures/tokenizer_parity.json` — the local loader matches id-for-id,
+  including Tagalog, emoji, CJK, code, NBSP and the special tokens. The losing
+  `bpe48k_nopretok.json` candidate is rejected at load.
 - **Buntuan Core** (`kislap/core/`) — the agent harness, stdlib-only so it runs on
   the phone and inside the local test gate:
   - `tools.py` — the **flat tool-call dialect** (`{"tool", "args", "id"}`, one JSON
