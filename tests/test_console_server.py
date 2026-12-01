@@ -28,10 +28,12 @@ class TestConsoleServer(unittest.TestCase):
         cls.server.server_close()
         clean_tmp(cls.tmp)
 
-    def _req(self, method, path, payload=None):
+    def _req(self, method, path, payload=None, token=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         body = json.dumps(payload).encode() if payload is not None else None
         headers = {"Content-Type": "application/json"} if body else {}
+        if token is not False:
+            headers["X-Kislap-Token"] = token or self.state["token"]
         conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
         raw = resp.read()
@@ -92,6 +94,50 @@ class TestConsoleServer(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertFalse(data["ok"])
 
+    # ---- authentication -------------------------------------------------
+
+    def test_the_api_requires_the_token(self):
+        status, data = self._req("GET", "/api/status", token=False)
+        self.assertEqual(status, 401)
+        self.assertFalse(data["ok"])
+
+    def test_a_wrong_token_is_rejected(self):
+        status, _ = self._req("GET", "/api/status", token="x" * 43)
+        self.assertEqual(status, 401)
+
+    def test_a_write_without_the_token_is_rejected(self):
+        status, data = self._req(
+            "POST", "/api/credential", {"name": "authless", "value": "x"},
+            token=False,
+        )
+        self.assertEqual(status, 401)
+        self.assertIsNone(self.state["vault"].get("authless"))
+
+    def test_the_status_response_does_not_leak_the_token(self):
+        _, data = self._req("GET", "/api/status")
+        self.assertNotIn(self.state["token"], json.dumps(data))
+
+    def test_the_page_does_not_contain_the_token(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/")
+        body = conn.getresponse().read().decode("utf-8")
+        conn.close()
+        self.assertNotIn(self.state["token"], body)
+        self.assertIn("X-Kislap-Token", body)
+
+    def test_security_headers_are_set(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/")
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertIn("default-src 'none'", resp.headers["Content-Security-Policy"])
+        self.assertEqual(resp.headers["X-Content-Type-Options"], "nosniff")
+
+    def test_a_short_fixed_token_is_refused(self):
+        with self.assertRaises(ValueError):
+            create_server(port=0, token="short")
+
     def test_unknown_route(self):
         status, data = self._req("GET", "/nope")
         self.assertEqual(status, 404)
@@ -102,7 +148,8 @@ class TestConsoleServer(unittest.TestCase):
             "POST",
             "/api/credential",
             body=b"{not json",
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json",
+                     "X-Kislap-Token": self.state["token"]},
         )
         resp = conn.getresponse()
         data = json.loads(resp.read())
@@ -112,8 +159,10 @@ class TestConsoleServer(unittest.TestCase):
 
     # ---- CSRF / DNS-rebinding hardening ---------------------------------
 
-    def _post_raw(self, path, body, headers):
+    def _post_raw(self, path, body, headers, token=None):
         headers = {"Host": f"127.0.0.1:{self.port}", **headers}
+        if token is not False:
+            headers.setdefault("X-Kislap-Token", token or self.state["token"])
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         # skip_host: otherwise http.client appends its own Host and the server
         # sees a duplicate (the valid one first), masking the test.

@@ -62,7 +62,11 @@ class Vault:
         self._save(data)
 
     def get(self, name: str) -> Optional[str]:
-        return self._load().get(name)
+        # A hand-edited file can hold a non-string under a credential name.
+        # Returning it would hand a dict/list to an HTTP header builder, so a
+        # non-string reads as "not set".
+        value = self._load().get(name)
+        return value if isinstance(value, str) else None
 
     def delete(self, name: str) -> None:
         data = self._load()
@@ -74,7 +78,10 @@ class Vault:
 
     def status(self) -> Dict[str, dict]:
         """Names + value lengths only — never the values themselves."""
-        return {
-            k: {"present": True, "length": len(v)}
-            for k, v in sorted(self._load().items())
-        }
+        out: Dict[str, dict] = {}
+        for name, value in sorted(self._load().items()):
+            if not isinstance(name, str):
+                continue
+            out[name] = {"present": True,
+                         "length": len(value) if isinstance(value, str) else 0}
+        return out

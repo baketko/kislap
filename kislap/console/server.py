@@ -1,6 +1,10 @@
 """Kislap Console — local web UI for credentials and connectivity tests.
 
-Binds 127.0.0.1 only. Serves a small HTML page plus a JSON API:
+Binds 127.0.0.1 only. Serves a small HTML page plus a JSON API. **Every
+``/api/*`` call requires the per-launch token** (``X-Kislap-Token``); the page
+receives it in the URL fragment, which browsers never send to a server. A
+loopback bind is not authorization: any other app on the phone can reach
+127.0.0.1, so without the token it could overwrite or delete credentials.
 
     GET  /api/status          -> configured credentials (names/lengths only)
     POST /api/credential      -> {"name": str, "value": str}
@@ -11,7 +15,10 @@ Binds 127.0.0.1 only. Serves a small HTML page plus a JSON API:
 from __future__ import annotations
 
 import base64
+import hmac
 import json
+import os
+import secrets
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -85,17 +92,40 @@ INDEX_HTML = """<!doctype html>
   <button class="ghost" onclick="refresh()">Refresh</button>
 </div>
 <script>
+// The token arrives in the URL fragment (never sent to the server, never in a
+// Referer); it is kept for the tab so a reload does not need the URL again.
+const TOKEN = (() => {
+  const m = location.hash.match(/token=([A-Za-z0-9_-]+)/);
+  if (m) {
+    sessionStorage.setItem('kislap_token', m[1]);
+    history.replaceState(null, '', location.pathname);
+    return m[1];
+  }
+  return sessionStorage.getItem('kislap_token') || '';
+})();
 async function api(path, payload) {
-  const opts = payload ? {method:'POST', headers:{'Content-Type':'application/json'},
-                          body: JSON.stringify(payload)} : {};
+  const headers = {'X-Kislap-Token': TOKEN};
+  if (payload) headers['Content-Type'] = 'application/json';
+  const opts = payload
+    ? {method:'POST', headers, body: JSON.stringify(payload)}
+    : {headers};
   const r = await fetch(path, opts);
+  if (r.status === 401) {
+    show('status', {ok:false, error:'unauthorized — reopen the URL printed in the terminal'});
+    throw new Error('unauthorized');
+  }
   return r.json();
 }
 function show(id, data) {
   const el = document.getElementById(id);
-  el.innerHTML = data.ok
-    ? '<span class="ok">✓ ' + (data.detail || 'ok') + '</span>'
-    : '<span class="bad">✗ ' + (data.error || 'failed') + '</span>';
+  el.textContent = '';
+  const span = document.createElement('span');
+  span.className = data.ok ? 'ok' : 'bad';
+  // textContent, not innerHTML: `detail` can come from a remote service's
+  // error body, and this page must never turn that into markup.
+  span.textContent = (data.ok ? '✓ ' : '✗ ') + (data.ok ? (data.detail || 'ok')
+                                                       : (data.error || 'failed'));
+  el.appendChild(span);
 }
 async function save(name, inputId) {
   const value = document.getElementById(inputId).value.trim();
@@ -226,11 +256,16 @@ def create_server(
     host: str = "127.0.0.1",
     port: int = 8787,
     opencode_db: Optional[str] = None,
+    token: Optional[str] = None,
 ) -> Tuple[ThreadingHTTPServer, Dict[str, Any]]:
     vault = vault or Vault()
+    token = token or secrets.token_urlsafe(32)
+    if len(token) < 16:
+        raise ValueError("the console token must be at least 16 characters")
     state: Dict[str, Any] = {
         "vault": vault,
         "opencode_db": opencode_db or nim.OPENCODE_DB,
+        "token": token,
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -267,11 +302,24 @@ def create_server(
             }
             return origin.strip().lower() in allowed
 
+        def _authorized(self) -> bool:
+            """The per-launch token, compared in constant time.
+
+            Loopback is not an authorization boundary on a phone: every app
+            can connect to 127.0.0.1. The token is what makes the vault
+            writable only by the browser tab the terminal opened.
+            """
+            provided = (self.headers.get("X-Kislap-Token") or "").encode("utf-8")
+            expected = state["token"].encode("utf-8")
+            return bool(provided) and hmac.compare_digest(provided, expected)
+
         def _send(self, obj: Any, code: int = 200) -> None:
             body = json.dumps(obj).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(body)
 
@@ -280,6 +328,17 @@ def create_server(
             self.send_response(code)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            # No external script/style/frame can load. Inline handlers are
+            # allowed because the page uses them and has no markup sink left
+            # (show() writes textContent).
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; "
+                "script-src 'unsafe-inline'; connect-src 'self'; "
+                "img-src data:; base-uri 'none'; form-action 'none'",
+            )
             self.end_headers()
             self.wfile.write(body)
 
@@ -301,6 +360,8 @@ def create_server(
                 return self._send({"ok": False, "error": "bad host"}, 403)
             if self.path in ("/", "/index.html"):
                 return self._send_html(INDEX_HTML)
+            if not self._authorized():
+                return self._send({"ok": False, "error": "unauthorized"}, 401)
             if self.path == "/api/status":
                 return self._send(api_status(state))
             return self._send({"ok": False, "error": "not found"}, 404)
@@ -310,6 +371,8 @@ def create_server(
                 return self._send({"ok": False, "error": "bad host"}, 403)
             if not self._origin_ok():
                 return self._send({"ok": False, "error": "cross-origin denied"}, 403)
+            if not self._authorized():
+                return self._send({"ok": False, "error": "unauthorized"}, 401)
             # Requiring JSON makes state-changing calls non-simple CORS
             # requests, so a cross-site <form>/fetch cannot forge them.
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -353,9 +416,14 @@ def main(argv: Optional[list] = None) -> int:
     parser = argparse.ArgumentParser(description="Kislap Console (local only)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--token", default=os.environ.get("KISLAP_CONSOLE_TOKEN", ""),
+                        help="fixed token (default: a fresh random one per launch)")
     args = parser.parse_args(argv)
-    server, _ = create_server(host=args.host, port=args.port)
-    print(f"Kislap Console on http://{args.host}:{args.port} (Ctrl+C to stop)")
+    server, state = create_server(host=args.host, port=args.port,
+                                  token=args.token or None)
+    print(f"Kislap Console on http://{args.host}:{args.port}/#token={state['token']}")
+    print("  (the token is required on every /api call: X-Kislap-Token)")
+    print("  (Ctrl+C to stop)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

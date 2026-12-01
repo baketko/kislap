@@ -18,7 +18,36 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
   shapes so the trained 64k checkpoint stays loadable; `pilot_data` now
   defaults to `bpe32k.json`.
 
+### Added
+- **`kislap.core.session.Session`** — the composition the design audit found
+  missing. One call wires memory + RAG recall into the system prompt, compacts
+  an over-budget history with durable state, runs the tool loop in the selected
+  mode, checks claims (Verified Mode) and language (Tagalog/English policy),
+  runs one bounded repair round with the exact complaints, and stores the
+  exchange as memory. `SessionResult` carries the loop trace, the claim
+  verdicts, the language verdict and every repair; `ok` is false when anything
+  checked failed, and a failed answer is never relabelled as verified.
+- **`kislap.core.workspace`** — the file tools an agent needs:
+  `list_dir`, `read_file`, `search_files`, and opt-in `write_file`. Every path
+  is resolved with `realpath` and checked with `commonpath`, so absolute paths,
+  `..` and symlinks out of the root are refused; reads/writes/listings/searches
+  are capped; writes are atomic; binary and non-UTF-8 files are errors. 26 tests.
+- **`kislap.infer`** — the inference package (cache, sampling, generation, chat)
+  with 37 tests, including bit-level parity between the cached decoder and the
+  full-forward oracle.
+
 ### Fixed
+- **Console authentication (security audit S1/A34).** The local API had no
+  authentication; any app on the phone could overwrite or delete credentials.
+  Every `/api/*` call now requires a per-launch token (`X-Kislap-Token`,
+  constant-time compare), delivered to the page in the URL fragment.
+- **Console markup injection (S2/A35).** `innerHTML` rendered a `detail` string
+  that can echo a remote error body; the page now builds DOM nodes with
+  `textContent` and is served with a `default-src 'none'` CSP.
+- **Vault robustness (S6).** A hand-edited non-string value is no longer
+  returned as a credential or counted by `status()`.
+- **`ChatModel` repair (A38).** It passed `tokenizer=` to `generate()`, whose
+  parameter is `decode=`; the first real reply would have raised `TypeError`.
 - **Capability-layer audit (F3, F4, F10).** Three findings survived re-checking
   and are fixed, each with a regression test
   (`tests/test_core_audit_regressions.py`):
@@ -131,7 +160,36 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
   of the torch model equals the stdlib oracle (both flag sets, argmax
   agreement), `C4` proves the logits a caller sees are the logits the loss saw.
 
+### Added
+- **`kislap.core.session.Session`** — the composition the design audit found
+  missing. One call wires memory + RAG recall into the system prompt, compacts
+  an over-budget history with durable state, runs the tool loop in the selected
+  mode, checks claims (Verified Mode) and language (Tagalog/English policy),
+  runs one bounded repair round with the exact complaints, and stores the
+  exchange as memory. `SessionResult` carries the loop trace, the claim
+  verdicts, the language verdict and every repair; `ok` is false when anything
+  checked failed, and a failed answer is never relabelled as verified.
+- **`kislap.core.workspace`** — the file tools an agent needs:
+  `list_dir`, `read_file`, `search_files`, and opt-in `write_file`. Every path
+  is resolved with `realpath` and checked with `commonpath`, so absolute paths,
+  `..` and symlinks out of the root are refused; reads/writes/listings/searches
+  are capped; writes are atomic; binary and non-UTF-8 files are errors. 26 tests.
+- **`kislap.infer`** — the inference package (cache, sampling, generation, chat)
+  with 37 tests, including bit-level parity between the cached decoder and the
+  full-forward oracle.
+
 ### Fixed
+- **Console authentication (security audit S1/A34).** The local API had no
+  authentication; any app on the phone could overwrite or delete credentials.
+  Every `/api/*` call now requires a per-launch token (`X-Kislap-Token`,
+  constant-time compare), delivered to the page in the URL fragment.
+- **Console markup injection (S2/A35).** `innerHTML` rendered a `detail` string
+  that can echo a remote error body; the page now builds DOM nodes with
+  `textContent` and is served with a `default-src 'none'` CSP.
+- **Vault robustness (S6).** A hand-edited non-string value is no longer
+  returned as a credential or counted by `status()`.
+- **`ChatModel` repair (A38).** It passed `tokenizer=` to `generate()`, whose
+  parameter is `decode=`; the first real reply would have raised `TypeError`.
 - **A32** — the pilot kernel silently trained a **64k-vocabulary model on
   32k-tokenizer data**: an explicit `KISLAP_DATA_DIR` that did not exist was
   only a warning, and the fallback ("most bytes") picked the 32k corpus
@@ -194,7 +252,36 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
   `.editorconfig`, `CONTRIBUTING.md`, `SECURITY.md`, CI workflow.
 - `scripts/check.sh` now runs `compileall` + `pyflakes` before tests.
 
+### Added
+- **`kislap.core.session.Session`** — the composition the design audit found
+  missing. One call wires memory + RAG recall into the system prompt, compacts
+  an over-budget history with durable state, runs the tool loop in the selected
+  mode, checks claims (Verified Mode) and language (Tagalog/English policy),
+  runs one bounded repair round with the exact complaints, and stores the
+  exchange as memory. `SessionResult` carries the loop trace, the claim
+  verdicts, the language verdict and every repair; `ok` is false when anything
+  checked failed, and a failed answer is never relabelled as verified.
+- **`kislap.core.workspace`** — the file tools an agent needs:
+  `list_dir`, `read_file`, `search_files`, and opt-in `write_file`. Every path
+  is resolved with `realpath` and checked with `commonpath`, so absolute paths,
+  `..` and symlinks out of the root are refused; reads/writes/listings/searches
+  are capped; writes are atomic; binary and non-UTF-8 files are errors. 26 tests.
+- **`kislap.infer`** — the inference package (cache, sampling, generation, chat)
+  with 37 tests, including bit-level parity between the cached decoder and the
+  full-forward oracle.
+
 ### Fixed
+- **Console authentication (security audit S1/A34).** The local API had no
+  authentication; any app on the phone could overwrite or delete credentials.
+  Every `/api/*` call now requires a per-launch token (`X-Kislap-Token`,
+  constant-time compare), delivered to the page in the URL fragment.
+- **Console markup injection (S2/A35).** `innerHTML` rendered a `detail` string
+  that can echo a remote error body; the page now builds DOM nodes with
+  `textContent` and is served with a `default-src 'none'` CSP.
+- **Vault robustness (S6).** A hand-edited non-string value is no longer
+  returned as a credential or counted by `status()`.
+- **`ChatModel` repair (A38).** It passed `tokenizer=` to `generate()`, whose
+  parameter is `decode=`; the first real reply would have raised `TypeError`.
 - **Weight decay was a silent no-op** after the optimizer split: every 2D
   non-embedding weight goes to Muon and embeddings/norms were excluded, so
   `--weight-decay 0.1` reached nothing. Decay now rides on Muon (decoupled);

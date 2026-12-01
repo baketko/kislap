@@ -52,6 +52,24 @@ class TestVault(unittest.TestCase):
 
 
 class TestVaultPathOverride(unittest.TestCase):
+    def test_a_hand_edited_non_string_is_not_a_credential(self):
+        import json
+        tmp = make_tmp()
+        try:
+            path = os.path.join(tmp, "v.json")
+            v = Vault(path)
+            v.set("real", "abc")
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            data["weird"] = {"nested": "object"}
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            self.assertIsNone(v.get("weird"))
+            self.assertEqual(v.status()["weird"]["length"], 0)
+            self.assertEqual(v.get("real"), "abc")
+        finally:
+            clean_tmp(tmp)
+
     def test_env_override(self):
         import importlib
         import os

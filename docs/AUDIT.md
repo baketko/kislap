@@ -116,6 +116,22 @@ run, so the tiers now use 4 GiB as the smallest useful cap and keep the real
 blast-radius limits on CPU time, wall clock, file size and the environment
 scrub. A test pins the floor.
 
+## 2026-12-01 round — security, composition and inference
+
+The tokenizer decision this round is **ADR 0006**: the parameter-parity run
+completed and flipped the call to **bpe32k** (1.2896 vs 1.3001 vs 1.3078 at an
+equal ~52.9M budget), so the shipping shape is now 32k/ffn 3072
+(273,985,024 params, +15.5% non-embedding). That is a decision, not a defect;
+the findings below are the code changes.
+
+| ID | Sev | Problem | Fix |
+|---|---|---|---|
+| A34 | **high** | The console API had **no authentication**: binding 127.0.0.1 is not an authorization boundary on a phone, so any local app could overwrite or delete every credential | per-launch `secrets.token_urlsafe(32)`; every `/api/*` call needs `X-Kislap-Token`, compared with `hmac.compare_digest`; the page gets it in the URL fragment (never sent to a server) and keeps it in `sessionStorage`; `401` before the body is parsed. 8 tests |
+| A35 | med | `show()` wrote server-provided `detail` with `innerHTML`, and `detail` can echo a remote error body → markup injection in the origin that holds the vault UI. No CSP either | `textContent` + DOM construction; `default-src 'none'; connect-src 'self'` CSP; `nosniff`; `no-store`. 4 static tests |
+| A36 | **high** (design) | Seven of twelve `kislap/core` modules had **zero production callers** (`compaction`, `verify`, `selfcorrect`, `langpolicy`, `mcp`, `memory`, `rag`): the contracts were true of the parts and unreachable as a product, so the P7 gate could not exist | `kislap/core/session.py` composes recall → compact → act → check → repair → remember and returns every intermediate object; a still-failing answer comes back **flagged**, never upgraded. 19 tests |
+| A37 | **high** | There were no file tools at all — the tool dialect could only call test fixtures, so "read files → fix a test" was impossible | `kislap/core/workspace.py`: `list_dir` / `read_file` / `search_files`, plus opt-in `write_file`. Containment by `realpath` + `commonpath` (absolute paths, `..` and symlinks out of the root are refused), byte/entry caps, atomic writes, binary/UTF-8 refusal. 26 tests |
+| A38 | med | `kislap/infer/engine.py` was a second, divergent decoder next to the wired-in `cache.py`, with a truncated list comprehension (`undefined name 'v'`) — dead code that looked live | removed; `cache.py` is the only cached path, gained `ContextLengthError` and an optional `max_seq_len`; `ChatModel` passed `tokenizer=` to `generate(decode=…)` and would have raised `TypeError` on the first real call — fixed. 37 inference tests (cache/oracle parity included) |
+
 ## Verification runs
 
 ```
@@ -157,6 +173,11 @@ local gate: 356 stdlib tests, compileall, pyflakes, end-to-end smoke - ALL GREEN
 ```
 
 ## Open risks (tracked, not hidden)
+
+> **Status 2026-12-01:** risks 0, 1, 3 and 6 below are **closed** — the
+> parameter-parity run completed (ADR 0006: bpe32k), LFS upload was verified
+> live, the 546 MB checkpoint downloaded through the resumable client, and the
+> parity run replaced the confounded first bake-off.
 
 0. **Tokenizer decision is provisional** — the bake-off was confounded by
    capacity and its validation slice was English-only. The parameter-parity

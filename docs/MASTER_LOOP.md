@@ -168,15 +168,16 @@ this table and §0.2's checklist.
 
 | Area | State |
 |---|---|
-| Repo | 22 commits, `133` local stdlib tests green (`bash scripts/check.sh`) |
+| Repo | 27 commits, **644** local stdlib tests green (`bash scripts/check.sh`) |
 | Blueprint | Nano `20×1024`, 16/4 heads, hd 64, **SwiGLU 3072**, **vocab 32k**, `273,985,024` params, 64k ctx. Pilot `10×512`, ffn 1952, `52,932,352` params |
 | Tokenizer | **bpe32k adopted** (ADR 0006) — parameter-parity bpb 1.2896 vs 48k 1.3001 vs 64k 1.3078 |
 | Oracle | stdlib reference model; **full-forward parity** now proven on T4 hardware (`C3`) |
 | GPU gate | `selftest` 19/19 last run; **21 checks** now (C3 parity, C4 softcap) — needs a T4 re-run |
 | In flight | none — pilot v2 (300 steps, val 6.035→4.958) and the parity bake-off both completed; next is a 32k pilot on the new shape |
 | Bench | Protocol **frozen** in `docs/audit/06-bench.md`; minimal loglikelihood runner written (`kislap/train/kernels/bench/run.py`), not yet run |
-| Audit | `02-numerics` (done), `06-bench` (done), `01-security` / `03-protocols` / `05-design` (in progress) |
-| Not started | Buntuan Core (agent harness), Forge (builder), Console v2, multimodal path, Nano pretrain, Mini |
+| Audit | `01-security`, `02-numerics`, `03-protocols`, `05-design`, `06-bench`, `07-capability` (done, each with a verification pass) |
+| Core | **started**: tool dialect, modes, loop, memory, RAG, compaction, MCP, subagents, verify, selfcorrect, language policy, `Session` composition, workspace tools. P7's end-to-end gate is the next milestone |
+| Not started | Forge (builder), Console v2, multimodal path, Nano pretrain, Mini |
 
 **Buntuan's first three moves** (from the Kislap state above):
 
