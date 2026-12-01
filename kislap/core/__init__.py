@@ -14,11 +14,13 @@ Modules
 ``rag``        chunk → index → retrieve → cite
 ``compaction`` structured context compaction that survives a restart
 ``mcp``        a stdlib MCP client (streamable HTTP + stdio)
+``session``    the composition: recall → compact → act → check → repair
 """
 from .loop import AgentLoop, LoopConfig, LoopResult, run_task
 from .memory import MEMORY_TYPES, MemoryEntry, MemoryStore
 from .modes import BOOST, FLASH, THINK, Mode, mode_from_name, mode_from_prompt
 from .rag import Chunk, RagIndex, chunk_text
+from .session import Session, SessionConfig, SessionResult
 from .textindex import BM25Index, Hit, tokenize
 from .tools import ToolCall, ToolRegistry, ToolResult, ToolSpec
 
@@ -45,5 +47,8 @@ __all__ = [
     "MEMORY_TYPES",
     "RagIndex",
     "Chunk",
+    "Session",
+    "SessionConfig",
+    "SessionResult",
     "chunk_text",
 ]
