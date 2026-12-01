@@ -23,8 +23,8 @@ class TestConfigFromArgs(unittest.TestCase):
     def test_vocab_default_kept(self):
         from kislap.train.pretrain import _config_from_args
 
-        # The pilot preset now uses the bake-off winning vocabulary (64k).
-        self.assertEqual(_config_from_args(self._args()).vocab_size, 64000)
+        # The pilot preset uses the shipping vocabulary (32k, ADR 0006).
+        self.assertEqual(_config_from_args(self._args()).vocab_size, 32000)
 
     def test_nano_v2_preset(self):
         from kislap.train.pretrain import _config_from_args

@@ -197,7 +197,7 @@ class TestValDir(DataDirTestCase):
 
 class TestModelVocab(unittest.TestCase):
     def test_pilot_preset_vocab(self):
-        self.assertEqual(kernel.model_vocab_for("pilot"), 64000)
+        self.assertEqual(kernel.model_vocab_for("pilot"), 32000)
 
     def test_config_json_wins(self):
         vocab = kernel.model_vocab_for("pilot", json.dumps({"vocab_size": 32000}))

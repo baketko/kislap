@@ -51,7 +51,7 @@ STEPS = int(os.environ.get("KISLAP_STEPS", "1000"))
 VAL_BATCHES = int(os.environ.get("KISLAP_VAL_BATCHES", "16"))
 SEED = int(os.environ.get("KISLAP_SEED", "1337"))
 # Every candidate is solved onto this parameter budget (parameter parity).
-TARGET_PARAMS = int(os.environ.get("KISLAP_TARGET_PARAMS", "52850432"))
+TARGET_PARAMS = int(os.environ.get("KISLAP_TARGET_PARAMS", "52932352"))
 # A source that delivers less than this fraction of its quota is broken.
 MIN_SOURCE_RATIO = float(os.environ.get("KISLAP_MIN_SOURCE_RATIO", "0.5"))
 _only = os.environ.get("KISLAP_TOKENIZERS", "")
@@ -190,18 +190,6 @@ def tokenize_candidate(tok, groups, out_dir):
         "vocab": tok.get_vocab_size(),
         "per_group": per_group,
     }
-
-
-def pilot_params(vocab: int) -> int:
-    """Parameter count of the pilot model at this vocabulary.
-
-    Published next to every bpb number: a bigger vocabulary buys a bigger
-    embedding table, and that is capacity, not tokenization quality.
-    """
-    from kislap.config import KislapConfig
-
-    return KislapConfig.pilot().param_count() - KislapConfig.pilot().dim * 48000 + \
-        KislapConfig.pilot().dim * vocab
 
 
 def pilot_config_for_vocab(vocab: int, target_params: int):

@@ -22,7 +22,7 @@ except ImportError:
 
 TOKENIZER_URL = os.environ.get(
     "KISLAP_TOKENIZER_URL",
-    "https://huggingface.co/Caasiyatnilab/kislap-tokenizers/resolve/main/bpe64k.json",
+    "https://huggingface.co/Caasiyatnilab/kislap-tokenizers/resolve/main/bpe32k.json",
 )
 WORKDIR = "/kaggle/working"
 SHARD_TOKENS = 100_000_000  # ~200 MB per shard (uint16)

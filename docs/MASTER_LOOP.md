@@ -169,11 +169,11 @@ this table and §0.2's checklist.
 | Area | State |
 |---|---|
 | Repo | 22 commits, `133` local stdlib tests green (`bash scripts/check.sh`) |
-| Blueprint | Nano `20×1024`, 16/4 heads, hd 64, **SwiGLU 2544**, **vocab 64k**, `274,312,704` params, 64k ctx. Pilot `10×512`, ffn 880, `52,850,432` params |
-| Tokenizer | **bpe64k adopted** (ADR 0005) — bake-off bpb 1.2639 vs 48k 1.2706 vs 32k 1.3000 |
+| Blueprint | Nano `20×1024`, 16/4 heads, hd 64, **SwiGLU 3072**, **vocab 32k**, `273,985,024` params, 64k ctx. Pilot `10×512`, ffn 1952, `52,932,352` params |
+| Tokenizer | **bpe32k adopted** (ADR 0006) — parameter-parity bpb 1.2896 vs 48k 1.3001 vs 64k 1.3078 |
 | Oracle | stdlib reference model; **full-forward parity** now proven on T4 hardware (`C3`) |
 | GPU gate | `selftest` 19/19 last run; **21 checks** now (C3 parity, C4 softcap) — needs a T4 re-run |
-| In flight | `kislap-pilot-train` v1 (300 steps, first real end-to-end training), `kislap-tokenizer-loss` v5 (parameter-parity tokenizer confirmation, ~5 GPU-h) |
+| In flight | none — pilot v2 (300 steps, val 6.035→4.958) and the parity bake-off both completed; next is a 32k pilot on the new shape |
 | Bench | Protocol **frozen** in `docs/audit/06-bench.md`; minimal loglikelihood runner written (`kislap/train/kernels/bench/run.py`), not yet run |
 | Audit | `02-numerics` (done), `06-bench` (done), `01-security` / `03-protocols` / `05-design` (in progress) |
 | Not started | Buntuan Core (agent harness), Forge (builder), Console v2, multimodal path, Nano pretrain, Mini |
@@ -338,7 +338,7 @@ ADR.
 
 ### P4 — Nano pretrain ⬜ (0%)
 
-275M model, 20 layers, 64k vocab, staged context (4k → 8k → 32k → 64k),
+275M model, 20 layers, 32k vocab, staged context (4k → 8k → 32k → 64k),
 ~20B tokens on free T4 tiers.
 
 **Gate:** a val curve that improves monotonically after warmup, a resumable

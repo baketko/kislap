@@ -30,22 +30,28 @@ SPECIAL_TOKENS = {
 
 @dataclass(frozen=True)
 class KislapConfig:
-    """Architecture blueprint. Defaults = Kislap 1 Nano (locked).
+    """Architecture blueprint. Defaults = Buntuan 1 Nano.
 
-    Vocabulary: **64k**, chosen by the val bits/byte bake-off (ADR 0005).
+    Vocabulary: **32k**, chosen by the parameter-parity val bits/byte
+    bake-off (ADR 0006, superseding the provisional 64k choice in ADR 0005).
     The FFN width is re-solved so the *total* stays at the ~275M budget:
     a bigger vocabulary buys a bigger embedding table, and that budget must
-    come from somewhere.
+    come from somewhere. At 32k the freed embedding parameters buy a
+    **wider FFN** — 241.2M non-embedding params vs 208.8M at 64k — which is
+    where the per-parameter quality comes from.
+
+    ``KislapConfig.nano_64k()`` keeps the superseded shape so the pilot
+    checkpoint trained against it stays reproducible.
     """
 
-    name: str = "kislap-1-nano"
-    vocab_size: int = 64_000
+    name: str = "buntuan-1-nano"
+    vocab_size: int = 32_000
     dim: int = 1024
     n_layers: int = 20
     n_heads: int = 16
     n_kv_heads: int = 4
     head_dim: int = 64
-    ffn_hidden: int = 2544
+    ffn_hidden: int = 3072
     rms_norm_eps: float = 1e-6
     rope_theta: float = 1_000_000.0
     local_window: int = 2048
@@ -117,26 +123,48 @@ class KislapConfig:
     # ---- named presets ---------------------------------------------------
 
     @classmethod
-    def pilot(cls) -> "KislapConfig":
-        """~53M model for the M2 ablation ladder (52,850,432 params).
+    def nano_64k(cls) -> "KislapConfig":
+        """The **superseded** 64k shape (ADR 0005), kept for reproducibility.
 
-        Same vocabulary as the shipping model (64k) and the same ~53M
-        parameter budget: the FFN width is re-solved for the bigger embedding
-        table, so a pilot bpb delta is attributable to the change under test
-        and not to a size change.
+        The pilot checkpoint ``artifacts/kislap-pilot-train`` was trained with
+        this vocabulary; the resolver refuses to load 32k tokens into it, so
+        the shape has to stay expressible. It is not the shipping default.
+        """
+        from dataclasses import replace
+
+        return replace(cls(), name="buntuan-1-nano-64k", vocab_size=64_000,
+                       ffn_hidden=2544)
+
+    @classmethod
+    def pilot(cls) -> "KislapConfig":
+        """~53M model for the M2 ablation ladder (52,932,352 params).
+
+        Same vocabulary as the shipping model (32k) and the same ~53M
+        parameter budget: the FFN width is re-solved for the embedding table,
+        so a pilot bpb delta is attributable to the change under test and not
+        to a size change. This is exactly the shape the winning bpe32k
+        bake-off run trained (``artifacts/kislap-tokenizer-loss/report.json``).
         """
         return cls(
-            name="kislap-pilot-53m",
-            vocab_size=64_000,
+            name="buntuan-pilot-53m",
+            vocab_size=32_000,
             dim=512,
             n_layers=10,
             n_heads=8,
             n_kv_heads=2,
             head_dim=64,
-            ffn_hidden=880,
+            ffn_hidden=1952,
             local_window=512,
             max_seq_len=8192,
         )
+
+    @classmethod
+    def pilot_64k(cls) -> "KislapConfig":
+        """The pilot shape that trained the 64k checkpoint (52,850,432 params)."""
+        from dataclasses import replace
+
+        return replace(cls.pilot(), name="buntuan-pilot-53m-64k",
+                       vocab_size=64_000, ffn_hidden=880)
 
     @classmethod
     def nano_deep_64k(cls) -> "KislapConfig":
@@ -148,10 +176,9 @@ class KislapConfig:
         """
         from dataclasses import replace
 
-        base = cls()
         return replace(
-            base,
-            name="kislap-1-nano-deep-64k",
+            cls.nano_64k(),
+            name="buntuan-1-nano-deep-64k",
             n_layers=22,
             ffn_hidden=2240,
         )

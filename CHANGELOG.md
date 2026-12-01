@@ -5,6 +5,19 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
 
 ## [Unreleased]
 
+### Changed
+- **Tokenizer: 32k, on parity evidence (ADR 0006).** The parameter-parity
+  confirmation run that ADR 0005 deferred completed: at an equal ~52.9M
+  parameter budget, bpe32k scores **1.2896** val bpb, bpe48k 1.3001 and
+  bpe64k 1.3078 — the reverse of the compression ranking. 32k frees 32.8M
+  embedding parameters, which the shipping shape spends on a wider FFN:
+  Nano is now `vocab 32,000` / `ffn 3072` → **273,985,024 params**, of which
+  **241.2M are non-embedding** (vs 208.8M at 64k, +15.5%). The pilot is
+  `32k / ffn 1952` → **52,932,352 params**, exactly the winning bake-off
+  shape. `KislapConfig.nano_64k()` / `pilot_64k()` keep the superseded
+  shapes so the trained 64k checkpoint stays loadable; `pilot_data` now
+  defaults to `bpe32k.json`.
+
 ### Fixed
 - **Capability-layer audit (F3, F4, F10).** Three findings survived re-checking
   and are fixed, each with a regression test

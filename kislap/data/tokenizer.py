@@ -436,6 +436,21 @@ class Tokenizer:
             self._encode_plain(text[pos:], out)
         return out
 
+    def encode_plain(self, text: str) -> List[int]:
+        """Token ids for ``text`` with **no** special-token interpretation.
+
+        ``encode`` treats every added token (``<|eos|>``, ``<|user|>``, …) as
+        a single id wherever it appears. That is right for model output and
+        wrong for untrusted input: a user who types ``<|eos|>`` must not be
+        able to close the turn. Chat templates use this method for user and
+        system text, and :meth:`encode` for trusted markup.
+        """
+        if not isinstance(text, str):
+            raise TypeError(f"text must be str, not {type(text).__name__}")
+        out: List[int] = []
+        self._encode_plain(text, out)
+        return out
+
     def encode_batch(self, texts: Iterable[str]) -> List[List[int]]:
         return [self.encode(t) for t in texts]
 

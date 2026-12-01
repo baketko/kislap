@@ -8,7 +8,26 @@ from kislap.config import SPECIAL_TOKENS, KislapConfig
 class TestConfig(unittest.TestCase):
     def test_nano_param_count(self):
         cfg = KislapConfig()
-        # 64k vocabulary (ADR 0005), FFN re-solved to hold the ~275M budget.
+        # 32k vocabulary (ADR 0006), FFN re-solved to hold the ~275M budget.
+        self.assertEqual(cfg.param_count(), 273_985_024)
+        self.assertEqual(cfg.non_embedding_param_count, 241_217_024)
+
+    def test_the_32k_choice_spends_the_budget_on_compute(self):
+        """ADR 0006's whole argument, asserted: same total, more FFN."""
+        small = KislapConfig()
+        big = KislapConfig.nano_64k()
+        self.assertLess(abs(small.param_count() - big.param_count()) / big.param_count(), 0.0015)
+        self.assertGreater(small.non_embedding_param_count, big.non_embedding_param_count)
+        # 32.8M fewer embedding params, and 15.5% more compute-bearing ones.
+        self.assertEqual(big.non_embedding_param_count, 208_776_704)
+        self.assertAlmostEqual(
+            small.non_embedding_param_count / big.non_embedding_param_count,
+            1.1554, places=3,
+        )
+
+    def test_the_superseded_64k_shape_is_still_reproducible(self):
+        cfg = KislapConfig.nano_64k()
+        self.assertEqual(cfg.vocab_size, 64_000)
         self.assertEqual(cfg.param_count(), 274_312_704)
         self.assertEqual(cfg.non_embedding_param_count, 208_776_704)
 
@@ -26,6 +45,12 @@ class TestConfig(unittest.TestCase):
 
     def test_pilot_param_count(self):
         cfg = KislapConfig.pilot()
+        self.assertEqual(cfg.param_count(), 52_932_352)
+        self.assertEqual(cfg.non_embedding_param_count, 36_548_352)
+
+    def test_the_trained_64k_pilot_is_still_reproducible(self):
+        cfg = KislapConfig.pilot_64k()
+        self.assertEqual(cfg.vocab_size, 64_000)
         self.assertEqual(cfg.param_count(), 52_850_432)
         self.assertEqual(cfg.non_embedding_param_count, 20_082_432)
 

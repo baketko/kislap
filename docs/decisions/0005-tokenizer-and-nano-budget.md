@@ -1,6 +1,6 @@
 # 0005 — Tokenizer: bpe64k wins the bake-off; the Nano budget is re-solved
 
-Status: accepted (provisional, pending a parameter-parity confirmation) · Date: 2026-11-29
+Status: **superseded by [0006](0006-tokenizer-parity-32k.md)** · Date: 2026-11-29
 
 ## Context
 

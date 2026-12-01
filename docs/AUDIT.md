@@ -140,7 +140,9 @@ tokenizer bake-off (Kaggle GPU, 1000 steps/candidate, seed 1337):
   bpe48k val_bpb 1.2706   bytes/token 4.524   48,000 vocab
   bpe64k val_bpb 1.2639   bytes/token 4.633   64,000 vocab  -> adopted (ADR 0005)
   caveat: fixed architecture (not param-parity) + English-only val slice
-  -> parameter-parity confirmation run in flight (see A30)
+  -> parameter-parity run (v6) completed 2026-12-01 and FLIPPED the call:
+     bpe32k 1.2896 < bpe48k 1.3001 < bpe64k 1.3078 at ~52.9M params each
+     -> bpe32k adopted (ADR 0006); 0005 superseded
 
 pilot training (Kaggle T4, kislap-pilot-train v1) — FIRST real training run:
   52,850,432 params, vocab 64k, 300 steps, 19,660,800 tokens, 3,002 s
