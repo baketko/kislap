@@ -75,6 +75,10 @@ def session_backend(
 ) -> Callable[[List[Message]], str]:
     """A chat callable that runs every request through the harness.
 
+    Messages after the last user turn (trailing assistant/tool turns) are
+    dropped from the replayed history: the wire formats end with the turn
+    being answered, and the Session's own memory carries anything older.
+
     ``trace``, when given, receives ``result.to_json()`` for each request.
     That is the replayable log the P7 gate asks for, and it is caller-owned
     so nothing is hidden in module state.

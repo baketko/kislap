@@ -149,6 +149,10 @@ def generate(
                     result.text = text[:at]
                     result.matched_stop = marker
                     finish = "stop_string"
+                    if on_text is not None:
+                        # a streaming caller must still see the tail up to
+                        # the cut — this is the last on_text it receives
+                        on_text(result.text)
                     break
             if on_text is not None:
                 on_text(text)

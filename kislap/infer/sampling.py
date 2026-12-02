@@ -192,9 +192,14 @@ class Sampler:
 
     @staticmethod
     def _min_p(order: List[int], scores: Sequence[float], min_p: float) -> List[int]:
-        probs = _softmax([scores[i] for i in order])
-        floor = min_p * probs[0]
-        return [token for token, p in zip(order, probs) if p >= floor]
+        # The floor anchors on the *full* softmax's top probability (the HF
+        # convention): each filter masks relative to the whole distribution
+        # (the class docstring promises exactly that), so stacking top_k /
+        # top_p before min_p must not raise the floor by renormalising over
+        # the survivors.
+        full = _softmax(list(scores))
+        floor = min_p * full[order[0]]
+        return [token for token in order if full[token] >= floor]
 
     def _draw(self, order: Sequence[int], probs: Sequence[float]) -> int:
         threshold = self.rng.random()

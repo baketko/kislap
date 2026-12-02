@@ -152,7 +152,7 @@ def main() -> int:
         groups.setdefault(group, []).extend(texts)
 
     train, holdout = {}, {}
-    # The sources are collected in a fixed order (English first), so taking
+    # The sources are collected in a fixed order (Filipino first), so taking
     # the *tail* as the holdout scored every candidate on a contiguous block
     # of whichever language happens to come last — the same order bias the
     # pilot pipeline fixed (audit P12/P5). Shuffling first makes the holdout a

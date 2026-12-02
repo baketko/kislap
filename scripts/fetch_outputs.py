@@ -44,7 +44,9 @@ def main() -> int:
         url = item.get("url")
         if not name or not url:
             continue
-        if keep and name not in keep:
+        if keep and name not in keep and os.path.basename(name) not in keep:
+            # Kaggle lists subdirectory outputs as "subdir/file.bin" — match
+            # the --only names against the basename too
             print(f"skip {name}")
             continue
         safe = os.path.basename(name)

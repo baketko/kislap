@@ -66,7 +66,7 @@ class ContextOverflowError(RoleTokenError):
     """The conversation does not fit even after dropping old turns."""
 
 
-def _require(size: int, missing: List[str]) -> None:
+def _require(missing: List[str]) -> None:
     if missing:
         raise RoleTokenError(
             "the tokenizer is missing the special token(s) "
@@ -92,7 +92,7 @@ def chat_ids(
     special = tokenizer.special_ids
     needed = set(ROLE_TOKENS.values()) | {"<|eos|>"}
     missing = sorted(token for token in needed if token not in special)
-    _require(len(messages), missing)
+    _require(missing)
 
     ids: List[int] = []
     if bos and "<|bos|>" in special:

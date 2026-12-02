@@ -269,7 +269,11 @@ class Workspace:
                     if os.path.getsize(full) > self.max_read_bytes:
                         continue
                     with open(full, "rb") as fh:
-                        raw = fh.read()
+                        # bounded even if the file grew after the size check
+                        # (TOCTOU): read one extra byte and refuse the file
+                        raw = fh.read(self.max_read_bytes + 1)
+                    if len(raw) > self.max_read_bytes:
+                        continue
                 except OSError:
                     continue
                 if b"\x00" in raw:

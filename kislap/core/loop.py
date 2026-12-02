@@ -85,7 +85,14 @@ class LoopResult:
         """
         for entry in reversed(self.trace):
             if entry.kind == "error":
-                return str(entry.payload.get("message", ""))
+                message = str(entry.payload.get("message", ""))
+                if not message:
+                    # malformed-tool-call entries carry "errors" (a list of
+                    # per-call complaints) instead of a single "message"
+                    errors = entry.payload.get("errors")
+                    if errors:
+                        message = "; ".join(str(e) for e in errors)
+                return message
         return ""
 
     def to_json(self) -> Dict[str, Any]:
