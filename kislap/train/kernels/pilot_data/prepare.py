@@ -1,10 +1,28 @@
-# Kislap pilot data prep (Kaggle CPU kernel, internet on).
+# Kislap data prep (Kaggle CPU kernel, internet on).
 #
 # Streams a mixed corpus (English / Filipino / code / math), tokenizes with the
-# baked-off tokenizer, and writes uint16 .bin shards + meta.json for pretrain.py.
+# pinned shipping tokenizer, and writes uint16 .bin shards + meta.json for
+# pretrain.py. This is both the pilot builder and the 1B-token corpus builder
+# for the real run: set KISLAP_TARGET_TOKENS (default 1e9).
 #
-# The tokenizer is downloaded from HF Hub (public repo) — set TOKENIZER_URL
-# after the tokenizer bake-off picks a winner and scripts/hf_publish.py uploads it.
+# Upgrades over the pilot version (Phase B, 2026-12-02):
+# - **Interleaved sources**: a weighted scheduler draws batches across all
+#   sources, so every written shard carries the corpus mixture instead of a
+#   block of one source (the shard-order risk the audit flagged for the real
+#   run). Streams themselves stay buffer-shuffled (audit P5).
+# - **Decontamination**: any *training* document sharing a 13-token shingle
+#   with an eval set (Belebele tgl/ceb test, XNLI-fil test) is dropped, with
+#   the counts recorded in meta.json — the same polynomial hash and n the
+#   bench kernel uses, so the bench's later pass should find ~zero. The
+#   numpy↔stdlib hash equivalence is proven at start-up on this machine.
+# - **Tokenizer SHA pinning** (like the parity kernel): a silently updated
+#   Hub file must not poison a multi-hour corpus build.
+# - FineWeb2-HQ-Plus (top-10% quality per language via an XLM-R classifier)
+#   joins the Filipino side as the quality tier.
+#
+# Requires the kislap.data.corpus bundle:
+#   python3 scripts/kaggle_run.py pilot_data --bundle kislap/data/corpus.py
+import hashlib
 import json
 import os
 import sys
@@ -14,32 +32,58 @@ from array import array
 
 try:
     import datasets  # noqa: F401
+    import numpy as np
     from tokenizers import Tokenizer
 except ImportError:
-    os.system(sys.executable + " -m pip install --quiet datasets tokenizers")
+    os.system(sys.executable + " -m pip install --quiet datasets numpy tokenizers")
     import datasets  # noqa: F401
+    import numpy as np
     from tokenizers import Tokenizer
+
+from kislap.data.corpus import NGRAM, ShingleSet, WeightedInterleaver, resolve_quotas
 
 TOKENIZER_URL = os.environ.get(
     "KISLAP_TOKENIZER_URL",
     "https://huggingface.co/Caasiyatnilab/kislap-tokenizers/resolve/main/bpe32k.json",
 )
+# Pinned (ADR 0006 winner). A mismatch fails the kernel: rebuilding 1B tokens
+# against a different vocabulary than every downstream gate expects is the
+# A32 failure class at maximum cost.
+TOKENIZER_SHA256 = os.environ.get(
+    "KISLAP_TOKENIZER_SHA",
+    "5e8267ac007fd2d42e502a2e719bea2e9c0019d50dbcdfa3b919689e2da7bdf2",
+)
 WORKDIR = "/kaggle/working"
 SHARD_TOKENS = 100_000_000  # ~200 MB per shard (uint16)
 TARGET_TOKENS = int(os.environ.get("KISLAP_TARGET_TOKENS", "1000000000"))
-VAL_TOKENS = 4_000_000
+VAL_TOKENS = int(os.environ.get("KISLAP_VAL_TOKENS", "5000000"))
 # A source that delivers less than this fraction of its quota is treated as
 # broken (renamed, gated, truncated) and fails the kernel.
 MIN_SOURCE_RATIO = float(os.environ.get("KISLAP_MIN_SOURCE_RATIO", "0.5"))
+# How many rows the per-stream shuffle buffers (audit P5).
+SHUFFLE_BUFFER = int(os.environ.get("KISLAP_SHUFFLE_BUFFER", "10000"))
+SEED = int(os.environ.get("KISLAP_SEED", "1337"))
 
-# (group, dataset, config, token share) — intel §5.4 mix, pilot scale.
+# (group, dataset, config, share). Filipino totals 20% across four sources —
+# crawl diversity (fineweb-2, HLPT, c4) plus the FineWeb2-HQ-Plus quality
+# tier (top-10% of fineweb-2 fil by an XLM-R quality classifier).
 MIX = [
     ("english", "HuggingFaceFW/fineweb-edu", "sample-100BT", 0.50),
-    ("filipino", "HuggingFaceFW/fineweb-2", "fil_Latn", 0.10),
-    ("filipino", "MaAIos/HLPT2.0-filipino-subset", None, 0.05),
-    ("filipino", "MaAIos/c4-filipino-subset", None, 0.05),
+    ("filipino", "HuggingFaceFW/fineweb-2", "fil_Latn", 0.12),
+    ("filipino", "epfml/FineWeb2-HQ-Plus", "fil_Latn", 0.04),
+    ("filipino", "MaAIos/HLPT2.0-filipino-subset", None, 0.02),
+    ("filipino", "MaAIos/c4-filipino-subset", None, 0.02),
     ("code", "codeparrot/codeparrot-clean", None, 0.25),
     ("math", "open-web-math/open-web-math", None, 0.05),
+]
+
+# Eval sets the training documents must be decontaminated against — the same
+# datasets and text fields the bench kernel scores (facebook/xnli "fil" is
+# the Filipino XNLI mirror).
+EVAL_SOURCES = [
+    ("belebele_tgl", "facebook/belebele", "tgl_Latn", "prompt"),
+    ("belebele_ceb", "facebook/belebele", "ceb_Latn", "prompt"),
+    ("xnli_fil", "facebook/xnli", "fil", None),  # premise + " " + hypothesis
 ]
 
 
@@ -47,21 +91,44 @@ def log(**kw):
     print(json.dumps(kw), flush=True)
 
 
-# How many rows the streaming shuffle buffers. Big enough to break the
-# source's original ordering, small enough for a free Kaggle T4.
-SHUFFLE_BUFFER = int(os.environ.get("KISLAP_SHUFFLE_BUFFER", "10000"))
+def _np_shingle_hashes(ids, n=NGRAM):
+    """Vectorised polynomial hash — the bench kernel's implementation."""
+    a = np.asarray(ids, dtype=np.uint64)
+    length = len(a) - n + 1
+    if length <= 0:
+        return np.empty(0, dtype=np.uint64)
+    base = np.uint64(1_000_003)
+    out = np.zeros(length, dtype=np.uint64)
+    for j in range(n):
+        out = out * base + a[j : j + length]
+    return out
 
 
-def iter_texts(dataset, config, text_keys=("text", "content", "code"), seed=1337):
-    """Yield raw text from a streaming dataset.
+def check_hash_equivalence(rng) -> None:
+    """The numpy hash must equal the stdlib reference on this machine.
 
-    A source that cannot be loaded is a **fatal** condition, not a warning:
-    a silently missing dataset removes a language from the corpus and the
-    run still reports success. The caller turns this into a failed kernel.
+    The decontamination probe (numpy, hot path) and the bench's shingles are
+    the same definition; if the two implementations ever diverge, the corpus
+    would be built against the wrong hash. Fail the kernel loudly.
+    """
+    from kislap.data.corpus import shingle_hashes
 
-    The rows are **shuffled** with a fixed seed before the split is taken,
-    so the validation set is not simply "the first documents of the
-    stream" (audit finding P5: the split was order-biased).
+    for trial in range(8):
+        length = int(rng.integers(0, 600))
+        ids = [int(x) for x in rng.integers(0, 1 << 16, size=length)]
+        want = shingle_hashes(ids)
+        got = _np_shingle_hashes(ids).tolist()
+        assert got == want, (
+            f"shingle hash divergence (numpy vs stdlib) on trial {trial}: "
+            f"{len(got)} vs {len(want)} hashes"
+        )
+
+
+def iter_texts(dataset, config, text_keys=("text", "content", "code")):
+    """Yield raw text from a streaming dataset (buffer-shuffled, audit P5).
+
+    Failure is fatal: a source that cannot be loaded would silently remove a
+    language from the corpus and the run would still report a number.
     """
     try:
         ds = datasets.load_dataset(dataset, config, split="train", streaming=True)
@@ -70,10 +137,8 @@ def iter_texts(dataset, config, text_keys=("text", "content", "code"), seed=1337
             f"cannot stream {dataset} (config={config!r}): {type(e).__name__}: {e}"
         ) from e
     try:
-        ds = ds.shuffle(seed=seed, buffer_size=SHUFFLE_BUFFER)
+        ds = ds.shuffle(seed=SEED, buffer_size=SHUFFLE_BUFFER)
     except Exception as e:  # noqa: BLE001
-        # A dataset that cannot shuffle is not a reason to fail the run,
-        # but it must be visible: the split is then order-biased.
         log(event="shuffle_unavailable", dataset=dataset,
             reason=f"{type(e).__name__}: {e}")
     for row in ds:
@@ -84,26 +149,93 @@ def iter_texts(dataset, config, text_keys=("text", "content", "code"), seed=1337
                 break
 
 
+def build_eval_shingles(tok) -> ShingleSet:
+    """Tokenize the eval sets into a shingle set (the decontamination probe).
+
+    Non-streaming on purpose: the eval sets are tiny (a few thousand docs)
+    and must be complete before the first training document is written.
+    """
+    index = ShingleSet(n=NGRAM)
+    for name, dataset, config, field in EVAL_SOURCES:
+        try:
+            ds = datasets.load_dataset(dataset, config, split="test")
+        except Exception as e:  # noqa: BLE001
+            log(event="fatal", reason="eval_source_failed", dataset=dataset,
+                config=config, error=f"{type(e).__name__}: {e}")
+            raise SystemExit(2)
+        n_docs = 0
+        texts = []
+        for row in ds:
+            if field is None:  # XNLI: premise + hypothesis
+                texts.append(row["premise"] + " " + row["hypothesis"])
+            else:
+                texts.append(row[field])
+        for chunk_start in range(0, len(texts), 256):
+            for enc in tok.encode_batch(
+                texts[chunk_start : chunk_start + 256]
+            ):
+                index.add_ids(enc.ids)
+        n_docs = len(texts)
+        log(event="eval_indexed", source=name, docs=n_docs)
+    log(event="eval_shingles", count=len(index))
+    return index
+
+
 def main() -> int:
+    import random
+
     t0 = time.monotonic()
-    log(event="start", target_tokens=TARGET_TOKENS, tokenizer_url=TOKENIZER_URL)
+    log(event="start", target_tokens=TARGET_TOKENS, val_tokens=VAL_TOKENS,
+        tokenizer_url=TOKENIZER_URL, seed=SEED)
 
     tok_path = os.path.join(WORKDIR, "tokenizer.json")
     urllib.request.urlretrieve(TOKENIZER_URL, tok_path)
+    with open(tok_path, "rb") as f:
+        sha = hashlib.sha256(f.read()).hexdigest()
+    if sha != TOKENIZER_SHA256:
+        log(event="fatal", error="tokenizer sha mismatch",
+            expected=TOKENIZER_SHA256, got=sha)
+        return 2
     tok = Tokenizer.from_file(tok_path)
     vocab = tok.get_vocab_size()
-    log(event="tokenizer", vocab=vocab, path=tok_path)
+    log(event="tokenizer", vocab=vocab, sha256=sha[:16])
     if vocab > 65535:
         log(event="fatal", error=f"vocab {vocab} does not fit uint16")
         return 2
 
+    rng = random.Random(SEED)
+    check_hash_equivalence(np.random.default_rng(SEED))
+    log(event="hash_equivalence_ok", ngram=NGRAM)
+    eval_index = build_eval_shingles(tok)
+    if len(eval_index) == 0:
+        log(event="fatal", error="eval shingle index is empty — "
+                                 "refusing to build an uncontaminated corpus blind")
+        return 2
+
+    quotas = resolve_quotas(MIX, TARGET_TOKENS, VAL_TOKENS)
+    eos_id = tok.token_to_id("<|eos|>")
+
+    sources = []
+    for q in quotas:
+        sources.append({
+            **q,
+            "stream": None,  # opened lazily, so a bad source name fails fast
+            "opened": False,
+            "done": False,
+            "got": 0,
+            "val_got": 0,
+            "val_open": True,  # validation takes whole documents only
+            "docs": 0,
+            "contaminated": 0,
+            "batch_texts": [],
+            "batch_bytes": 0,
+        })
+
     shard_idx = 0
     buf = array("H")
     val_buf = array("H")
-    counts = {}
     shard_counts = []
     written_tokens = 0
-    eos_id = tok.token_to_id("<|eos|>")
 
     def flush_shard():
         nonlocal shard_idx, buf, written_tokens
@@ -113,7 +245,7 @@ def main() -> int:
         with open(path, "wb") as f:
             buf.tofile(f)
         shard_counts.append(len(buf))
-        log(event="shard", path=path, tokens=len(buf))
+        log(event="shard", path=os.path.basename(path), tokens=len(buf))
         shard_idx += 1
         written_tokens += len(buf)
         buf = array("H")
@@ -127,57 +259,75 @@ def main() -> int:
             flush_shard()
             buf = rest
 
-    for group, dataset, config, share in MIX:
-        quota = int(TARGET_TOKENS * share)
-        val_quota = int(VAL_TOKENS * share)
-        got = 0
-        val_got = 0
-        val_open = True  # validation takes whole documents only
-        batch_texts = []
-        batch_bytes = 0
-        try:
-            stream = iter_texts(dataset, config)
-            for text in stream:
-                batch_texts.append(text)
-                batch_bytes += len(text.encode("utf-8"))
-                if batch_bytes < 8_000_000:
+    def draw_batch(src) -> None:
+        """Pull ~8 MB of text from one source and process it."""
+        if src["stream"] is None:
+            src["stream"] = iter_texts(src["dataset"], src["config"])
+            src["opened"] = True
+        batch, bbytes = src["batch_texts"], src["batch_bytes"]
+        for text in src["stream"]:
+            batch.append(text)
+            bbytes += len(text.encode("utf-8"))
+            if bbytes >= 8_000_000:
+                break
+        else:
+            src["done"] = True  # stream exhausted
+        if not batch:
+            return
+        encs = tok.encode_batch(batch)
+        src["batch_texts"], src["batch_bytes"] = [], 0
+        for text, enc in zip(batch, encs):
+            ids = enc.ids
+            if eos_id is not None:
+                ids = ids + [eos_id]  # documents must not run together
+            if not ids:
+                continue
+            # Hold out whole documents into the per-source validation quota
+            # (audit P5). Validation is exempt from decontamination: it is a
+            # perplexity holdout, not a benchmark.
+            if src["val_open"] and src["val_got"] < src["val_quota"]:
+                if len(ids) <= src["val_quota"] - src["val_got"]:
+                    val_buf.extend(ids)
+                    src["val_got"] += len(ids)
                     continue
-                enc = tok.encode_batch(batch_texts)
-                for e in enc:
-                    ids = e.ids
-                    if eos_id is not None:
-                        ids = ids + [eos_id]  # documents must not run together
-                    # Hold out the *same mix* for validation, per source —
-                    # but **whole documents only**. Splitting a document
-                    # put its prefix in validation and its suffix in
-                    # training, which leaks the document across the split
-                    # (audit finding P5). A document that does not fit in
-                    # the remaining validation quota goes wholly to
-                    # training, and validation is closed for this source.
-                    if val_open and val_got < val_quota:
-                        if len(ids) <= val_quota - val_got:
-                            val_buf.extend(ids)
-                            val_got += len(ids)
-                            continue
-                        val_open = False
-                    if ids:
-                        add_ids(ids)
-                        got += len(ids)
-                batch_texts, batch_bytes = [], 0
-                if got >= quota:
-                    break
-        except Exception as e:  # noqa: BLE001
-            log(event="fatal", reason="source_failed", dataset=dataset,
-                config=config, error=f"{type(e).__name__}: {e}")
-            return 2
-        counts[group + ":" + dataset] = got
-        # A source that delivered far less than its quota is broken (renamed,
-        # gated, truncated). Fail loudly instead of training on a wrong mix.
-        if quota > 0 and got < quota * MIN_SOURCE_RATIO:
-            log(event="fatal", reason="source_underdelivered", dataset=dataset,
-                tokens=got, quota=quota, ratio=round(got / max(1, quota), 3))
-            return 2
-        log(event="source_done", dataset=dataset, tokens=got, val_tokens=val_got, quota=quota)
+                src["val_open"] = False
+            if src["got"] >= src["quota"]:
+                break
+            if len(ids) >= NGRAM and eval_index.contaminated(ids):
+                src["contaminated"] += 1
+                continue
+            add_ids(ids)
+            src["got"] += len(ids)
+            src["docs"] += 1
+        # Quota satisfied — take the source out of the schedule without
+        # reading the rest of its stream (an interleaved corpus does not
+        # need the tail, and fineweb-edu's is enormous).
+        if src["got"] >= src["quota"]:
+            src["done"] = True
+
+    interleaver = WeightedInterleaver(
+        [int(q["quota"]) for q in quotas], rng
+    )
+    while True:
+        i = interleaver.next_index()
+        if i == -1:
+            break
+        src = sources[i]
+        if src["done"]:
+            interleaver.retire(i)
+            continue
+        before = src["got"]
+        draw_batch(src)
+        # credit the *delta*: the scheduler weighs remaining quota, and
+        # crediting the cumulative total would zero a source after one batch.
+        interleaver.credit(i, src["got"] - before)
+        if src["done"]:
+            # stream exhausted early (retire; the under-delivery check
+            # reports the shortfall) or quota exactly met — either way this
+            # source must leave the schedule.
+            interleaver.retire(i)
+        log(event="progress", dataset=src["dataset"], tokens=src["got"],
+            quota=src["quota"], val=src["val_got"], contaminated=src["contaminated"])
 
     flush_shard()
     val_dir = os.path.join(WORKDIR, "val")
@@ -185,20 +335,43 @@ def main() -> int:
     val_path = os.path.join(val_dir, "val_00000.bin")
     with open(val_path, "wb") as f:
         val_buf.tofile(f)
-    log(event="val_shard", path=val_path, tokens=len(val_buf))
+    log(event="val_shard", path="val/val_00000.bin", tokens=len(val_buf))
+
+    total_contaminated = 0
+    for src in sources:
+        quota = src["quota"]
+        # A source that delivered far less than its quota is broken (renamed,
+        # gated, truncated). Fail loudly instead of training on a wrong mix.
+        if quota > 0 and src["got"] < quota * MIN_SOURCE_RATIO:
+            log(event="fatal", reason="source_underdelivered",
+                dataset=src["dataset"], tokens=src["got"], quota=quota,
+                ratio=round(src["got"] / max(1, quota), 3))
+            return 2
+        total_contaminated += src["contaminated"]
+
     meta = {
         "tokenizer_url": TOKENIZER_URL,
+        "tokenizer_sha256": sha,
         "vocab_size": vocab,
         "target_tokens": TARGET_TOKENS,
         "written_tokens": written_tokens,
         "val_tokens": len(val_buf),
         "shards": shard_counts,
-        "source_tokens": counts,
+        "seed": SEED,
+        "ngram": NGRAM,
+        "decontaminated_docs": total_contaminated,
+        "sources": [
+            {k: v for k, v in src.items()
+             if k in ("group", "dataset", "config", "share", "quota",
+                      "val_quota", "got", "val_got", "docs", "contaminated")}
+            for src in sources
+        ],
         "elapsed_s": round(time.monotonic() - t0, 1),
     }
     with open(os.path.join(WORKDIR, "meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
-    log(event="done", written_tokens=written_tokens, shards=len(shard_counts))
+    log(event="done", written_tokens=written_tokens, shards=len(shard_counts),
+        val_tokens=len(val_buf), decontaminated_docs=total_contaminated)
     return 0
 
 
