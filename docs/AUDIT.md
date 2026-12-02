@@ -180,9 +180,10 @@ local gate: 356 stdlib tests, compileall, pyflakes, end-to-end smoke - ALL GREEN
 > interleaved corpus builder (commit `eba955c`); the tokenizer choice is closed
 > by ADR 0006 with a shuffled-protocol re-confirmation in flight.
 
-0. ~~**Tokenizer decision is provisional**~~ — **closed (ADR 0006, bpe32k)** on the
-   parameter-parity evidence; a seeded-shuffle re-run of the deciding kernel is
-   in flight and must confirm (or flip via ADR 0007) before the 1B corpus build.
+0. ~~**Tokenizer decision is provisional**~~ — **closed (ADR 0006, bpe32k;
+   re-confirmed by ADR 0007)**: the shuffled v7 re-run had bpe64k nominally
+   ahead by 0.27% — below the pre-registered 0.5% bar, so the incumbent
+   stands. Optional second-seed tie-breaker is pre-registered, not scheduled.
 1. ~~**LFS uploads**~~ — **closed**: the preupload→batch→streamed-PUT flow was
    verified live with a 30 MB probe.
 2. ~~**Pilot corpus must match the model's vocabulary**~~ — **closed (A32)**:

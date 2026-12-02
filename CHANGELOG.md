@@ -169,9 +169,12 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
   of each source stream — the exact order-bias the audit fixed in
   `pilot_data` and `tokenizer_bakeoff` had survived in the one kernel whose
   verdict everything downstream depends on. Groups are now shuffled per group
-  with `random.Random(1337)` before the val/train split. A shuffled
-  re-confirmation run is required before the 1B-token corpus build; ADR 0006
-  stays accepted until it says otherwise.
+  with `random.Random(1337)` before the val/train split.
+  **Re-confirmation ran (v7, 10.2 GPU-h): bpe64k nominally wins by 0.27% —
+  below the pre-registered 0.5% bar → bpe32k upheld (ADR 0007).** The corpus
+  builder's pinned bpe32k stands; no rebuild. The v6→v7 direction flip is
+  recorded in the ADR as the finding: the tokenizer margin is small and
+  protocol-sensitive at this budget.
 - **Parity evidence moved to the shipping bpe32k tokenizer.** The parity
   kernel and `tests/fixtures/tokenizer_parity.json` pinned the superseded
   bpe48k file, leaving the loader the corpus will actually use unproven. The

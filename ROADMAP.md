@@ -41,8 +41,10 @@ This file is the checklist view of the same plan.
 - [x] Tokenizer loss bake-off run: **bpe64k wins by 2.78%** → ADR 0005 (provisional)
 - [x] **Parameter-parity confirmation** of the tokenizer (equal budget, stratified val) —
       Kaggle `kislap-tokenizer-loss` v6: **bpe32k wins** (1.2896 < 1.3001 < 1.3078 bpb)
-      → ADR 0006. *Re-confirmation pending: the v6 val slice was a stream prefix
-      (order-biased, P12); a seeded-shuffle re-run must confirm before the 1B corpus build.*
+      → ADR 0006
+- [x] **Shuffled re-confirmation** (v7, P12 fix applied) — bpe64k nominally wins by
+      **0.27%**, below the pre-registered 0.5% bar → **bpe32k upheld (ADR 0007)**;
+      no corpus rebuild needed, the pinned builder stays correct
 - [x] **First real training run**: `kislap-pilot-train` v1 — 300 steps, 19.66M tokens,
       val_loss 5.78 → 4.78, checkpoints published (report: `artifacts/kislap-pilot-train/`)
 - [x] A32 fixed: the pilot kernel can no longer train on a wrong-vocabulary corpus
@@ -68,11 +70,10 @@ This file is the checklist view of the same plan.
 
 ## Open decisions blocking the next phase
 
-- **Tokenizer (ADR 0006, pending re-confirmation)**: ADR 0006 adopted bpe32k on the
-  parameter-parity evidence, but the v6 run's validation slice was the head of each
-  source stream (order-biased, audit P12). The seeded-shuffle re-run of
-  `kislap-tokenizer-loss` must confirm (or flip) the decision **before** the 1B-token
-  corpus is built. Do not edit accepted ADRs in place; a flip gets ADR 0007.
+- ~~**Tokenizer (ADR 0006, pending re-confirmation)**~~ — **settled**: the
+  shuffled re-run (ADR 0007) upheld bpe32k; the 64k flip attempt came in
+  below the 0.5% bar. The optional second-seed tie-breaker is pre-registered
+  in ADR 0007 but not scheduled.
 - **Nano shape**: the 32k vocabulary frees budget that can go to depth
   (a 22-layer variant re-solved at 32k) or to FFN width (default, ffn 3072).
   The pilot ladder decides; until then the default stays one-variable-changed.
