@@ -1,0 +1,332 @@
+"""Tests for Buntuan Serve: both wire formats, auth, streaming, error paths.
+
+The server is exercised over a real socket (ephemeral port), because the
+thing being tested is the translation between HTTP shapes, not a function.
+The model is a fake, so no weights or tokenizer are needed.
+"""
+import http.client
+import json
+import threading
+import unittest
+
+from kislap.serve.server import create_server, echo_chat
+
+
+class FakeModel:
+    def __init__(self):
+        self.seen = []
+
+    def __call__(self, messages):
+        self.seen.append([dict(m) for m in messages])
+        return "Ang sagot ay 42." if False else "The answer is 42."
+
+
+class ServeCase(unittest.TestCase):
+    token = None
+    model = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.model = cls.model or FakeModel()
+        cls.server, cls.state = create_server(
+            cls.model, port=0, token=cls.token, model_name="buntuan-test")
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.port = cls.server.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def request(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        payload = json.dumps(body).encode() if body is not None else None
+        hdrs = dict(headers or {})
+        if payload is not None:
+            hdrs.setdefault("Content-Type", "application/json")
+        if self.token:
+            hdrs.setdefault("Authorization", f"Bearer {self.token}")
+        conn.request(method, path, body=payload, headers=hdrs)
+        resp = conn.getresponse()
+        raw = resp.read()
+        conn.close()
+        try:
+            data = json.loads(raw) if raw else None
+        except json.JSONDecodeError:
+            data = raw.decode("utf-8", "replace")
+        return resp, data
+
+
+class TestOpenAI(ServeCase):
+    def test_chat_completion_shape(self):
+        resp, data = self.request("POST", "/v1/chat/completions", {
+            "model": "buntuan-test",
+            "messages": [{"role": "user", "content": "what is 6*7?"}],
+        })
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(data["object"], "chat.completion")
+        self.assertEqual(data["choices"][0]["message"]["content"], "The answer is 42.")
+        self.assertEqual(data["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(data["usage"]["total_tokens"],
+                         data["usage"]["prompt_tokens"] + data["usage"]["completion_tokens"])
+
+    def test_the_system_message_reaches_the_model(self):
+        self.model.seen.clear()
+        self.request("POST", "/v1/chat/completions", {
+            "messages": [{"role": "system", "content": "be brief"},
+                         {"role": "user", "content": "hi"}],
+        })
+        self.assertEqual(self.model.seen[-1][0]["role"], "system")
+        self.assertEqual(self.model.seen[-1][0]["content"], "be brief")
+
+    def test_streaming_has_the_sse_terminator(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        body = json.dumps({"stream": True,
+                           "messages": [{"role": "user", "content": "hi"}]}).encode()
+        conn.request("POST", "/v1/chat/completions", body=body,
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8")
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertIn("text/event-stream", resp.headers["Content-Type"])
+        self.assertIn('"object": "chat.completion.chunk"', raw)
+        self.assertIn("data: [DONE]", raw)
+        self.assertIn("The answer is 42.", raw)
+
+    def test_models_list(self):
+        resp, data = self.request("GET", "/v1/models")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(data["data"][0]["id"], "buntuan-test")
+
+    def test_health(self):
+        resp, data = self.request("GET", "/health")
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["model"], "buntuan-test")
+
+    def test_a_missing_messages_array_is_400(self):
+        resp, data = self.request("POST", "/v1/chat/completions", {"model": "x"})
+        self.assertEqual(resp.status, 400)
+        self.assertIn("messages", data["error"]["message"])
+
+    def test_an_unknown_role_is_400(self):
+        resp, data = self.request("POST", "/v1/chat/completions", {
+            "messages": [{"role": "wizard", "content": "x"}],
+        })
+        self.assertEqual(resp.status, 400)
+        self.assertIn("wizard", data["error"]["message"])
+
+    def test_invalid_json_is_400(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("POST", "/v1/chat/completions", body=b"{nope",
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        data = json.loads(resp.read())
+        conn.close()
+        self.assertEqual(resp.status, 400)
+        self.assertIn("invalid JSON", data["error"]["message"])
+
+    def test_an_empty_body_is_400(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("POST", "/v1/chat/completions", body=b"",
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 400)
+
+    def test_an_unknown_route_is_404(self):
+        resp, _ = self.request("GET", "/v1/nope")
+        self.assertEqual(resp.status, 404)
+
+
+class TestAnthropic(ServeCase):
+    def test_messages_shape(self):
+        resp, data = self.request("POST", "/v1/messages", {
+            "model": "buntuan-test",
+            "max_tokens": 64,
+            "system": "be brief",
+            "messages": [{"role": "user",
+                          "content": [{"type": "text", "text": "what is 6*7?"}]}],
+        })
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(data["type"], "message")
+        self.assertEqual(data["role"], "assistant")
+        self.assertEqual(data["content"][0], {"type": "text", "text": "The answer is 42."})
+        self.assertEqual(data["stop_reason"], "end_turn")
+        self.assertIn("input_tokens", data["usage"])
+
+    def test_the_system_field_becomes_a_system_message(self):
+        self.model.seen.clear()
+        self.request("POST", "/v1/messages", {
+            "system": "be brief",
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        self.assertEqual(self.model.seen[-1][0], {"role": "system", "content": "be brief"})
+
+    def test_an_unknown_role_is_an_anthropic_error(self):
+        resp, data = self.request("POST", "/v1/messages", {
+            "messages": [{"role": "system", "content": "x"}],
+        })
+        self.assertEqual(resp.status, 400)
+        self.assertEqual(data["type"], "error")
+        self.assertIn("system", data["error"]["message"])
+
+
+class TestAuth(ServeCase):
+    token = "s" * 32
+
+    def test_a_request_without_the_token_is_401(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/v1/models")
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 401)
+
+    def test_a_wrong_token_is_401(self):
+        resp, _ = self.request("GET", "/v1/models",
+                               headers={"Authorization": "Bearer " + "x" * 32})
+        self.assertEqual(resp.status, 401)
+
+    def test_the_right_token_is_accepted(self):
+        resp, _ = self.request("GET", "/v1/models")
+        self.assertEqual(resp.status, 200)
+
+
+class TestModelFailure(unittest.TestCase):
+    def test_a_model_crash_is_a_500_json_error(self):
+        def broken(_messages):
+            raise RuntimeError("weights missing")  # internal detail — must not leak
+
+        server, _ = create_server(broken, port=0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request("POST", "/v1/chat/completions",
+                         body=json.dumps({"messages": [{"role": "user", "content": "x"}]}),
+                         headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            data = json.loads(resp.read())
+            conn.close()
+            self.assertEqual(resp.status, 500)
+            # The body is generic: the exception detail (paths, internals)
+            # goes to the operator's stderr, never to the client.
+            self.assertIn("the model failed", data["error"]["message"])
+            self.assertNotIn("weights missing", data["error"]["message"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class TestLoopbackPolicy(unittest.TestCase):
+    """The serve surface must refuse browser-forged requests — DNS rebinding
+    and cross-site POSTs — not merely unauthenticated ones. The console
+    carries the same three defenses; this pins them on the API surface."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server, _ = create_server(echo_chat, port=0, token="t" * 32)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.port = cls.server.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def _get(self, host=None, origin=None, auth=True):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        hdrs = {}
+        if host:
+            hdrs["Host"] = host
+        if origin:
+            hdrs["Origin"] = origin
+        if auth:
+            hdrs["Authorization"] = "Bearer " + "t" * 32
+        conn.request("GET", "/health", headers=hdrs)
+        resp = conn.getresponse()
+        data = json.loads(resp.read())
+        conn.close()
+        return resp.status, data
+
+    def test_a_forged_host_is_403_even_with_a_valid_token(self):
+        # DNS rebinding: evil.com re-resolved to 127.0.0.1 still presents its
+        # own Host header — and must be refused before auth is even consulted.
+        status, _ = self._get(host="evil.com:80", auth=True)
+        self.assertEqual(status, 403)
+
+    def test_the_real_loopback_host_is_accepted(self):
+        status, data = self._get(host=f"127.0.0.1:{self.port}", auth=True)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+
+    def test_a_missing_host_is_403(self):
+        # An HTTP/1.0-style request with no Host at all gets no benefit of
+        # the doubt on a model-serving port.
+        status, _ = self._get(host=" ", auth=True)
+        self.assertEqual(status, 403)
+
+    def test_a_cross_origin_post_is_403_even_with_a_valid_token(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        body = json.dumps({"messages": [{"role": "user", "content": "x"}]})
+        conn.request("POST", "/v1/chat/completions", body=body, headers={
+            "Content-Type": "application/json",
+            "Host": f"127.0.0.1:{self.port}",
+            "Origin": "http://evil.com",
+            "Authorization": "Bearer " + "t" * 32,
+        })
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 403)
+        conn.close()
+
+    def test_a_same_origin_post_is_accepted(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        body = json.dumps({"messages": [{"role": "user", "content": "x"}]})
+        conn.request("POST", "/v1/chat/completions", body=body, headers={
+            "Content-Type": "application/json",
+            "Host": f"127.0.0.1:{self.port}",
+            "Origin": f"http://127.0.0.1:{self.port}",
+            "Authorization": "Bearer " + "t" * 32,
+        })
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        conn.close()
+
+    def test_an_originless_post_is_accepted(self):
+        # API harnesses (curl, OpenCode, Claude Code) send no Origin header.
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        body = json.dumps({"messages": [{"role": "user", "content": "x"}]})
+        conn.request("POST", "/v1/chat/completions", body=body, headers={
+            "Content-Type": "application/json",
+            "Host": f"127.0.0.1:{self.port}",
+            "Authorization": "Bearer " + "t" * 32,
+        })
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        conn.close()
+
+
+class TestDemo(unittest.TestCase):
+    def test_the_demo_model_echoes_the_last_user_turn(self):
+        self.assertEqual(echo_chat([{"role": "user", "content": "hello"}]),
+                         "[demo] hello")
+
+
+class TestCommandLine(unittest.TestCase):
+    def test_without_a_backend_it_explains_and_exits_nonzero(self):
+        from kislap.serve.server import main
+        self.assertEqual(main([]), 2)
+
+    def test_create_server_rejects_a_non_callable(self):
+        with self.assertRaises(TypeError):
+            create_server("not a model", port=0)
+
+
+if __name__ == "__main__":
+    unittest.main()

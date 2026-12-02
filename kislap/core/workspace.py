@@ -20,8 +20,9 @@ never raise: a missing file is a tool result, not a crashed run.
 from __future__ import annotations
 
 import os
+import shlex
 import tempfile
-from typing import List, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 from .tools import ToolRegistry, ToolSpec
 
@@ -30,11 +31,53 @@ MAX_WRITE_BYTES = 256 * 1024
 MAX_LIST_ENTRIES = 200
 MAX_SEARCH_HITS = 50
 MAX_SEARCH_FILES = 2000
+MAX_COMMAND_CHARS = 2000
 SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv", "venv"})
+
+#: Characters that only mean something to a shell. They are refused rather
+#: than passed through, because a model that writes `a | b` expects a pipe and
+#: would silently get the literal text `|` as an argument.
+SHELL_METACHARACTERS = frozenset("|&;<>`$*?[]{}()~!\n\r")
 
 
 class WorkspaceError(ValueError):
     """The request is outside the workspace or over a limit."""
+
+
+INTERPRETERS = frozenset({"python", "python3", "node", "bash", "sh", "ruby", "perl"})
+
+
+def _check_name(argv: Sequence[str]) -> str:
+    """The citable name of a command, e.g. ``unittest test_mathutil``.
+
+    The interpreter and flags are dropped so a claim can name the thing that
+    ran ("the suite passes [unittest test_mathutil]") rather than the
+    invocation ("python3 -m unittest test_mathutil").
+    """
+    tail: Sequence[str] = argv
+    if tail and os.path.basename(tail[0]) in INTERPRETERS:
+        tail = tail[1:]
+    if "-m" in tail:
+        tail = tail[list(tail).index("-m") + 1:]
+    parts = [part for part in tail if not part.startswith("-")]
+    return " ".join(parts[:3])
+
+
+def _format_run(argv: Sequence[str], run) -> str:
+    """Render a sandboxed run the way a model needs to read it."""
+    head = (f"$ {' '.join(argv)}\n"
+            f"exit={run.returncode} tier={run.policy.name} "
+            f"{run.result.duration_s:.2f}s")
+    if run.result.timed_out:
+        head += " TIMEOUT"
+    parts = [head]
+    if run.stdout.strip():
+        parts.append("--- stdout ---\n" + run.stdout.rstrip())
+    if run.stderr.strip():
+        parts.append("--- stderr ---\n" + run.stderr.rstrip())
+    if not run.stdout.strip() and not run.stderr.strip():
+        parts.append("(no output)")
+    return "\n".join(parts)
 
 
 class Workspace:
@@ -46,6 +89,7 @@ class Workspace:
         *,
         max_read_bytes: int = MAX_READ_BYTES,
         max_write_bytes: int = MAX_WRITE_BYTES,
+        verifier: Optional[Any] = None,
     ) -> None:
         root = os.path.realpath(os.path.expanduser(root))
         if not os.path.isdir(root):
@@ -53,6 +97,10 @@ class Workspace:
         self.root = root
         self.max_read_bytes = max_read_bytes
         self.max_write_bytes = max_write_bytes
+        #: When set, every command run registers a named check, so a claim
+        #: can cite the run that proves it. This is what makes Verified Mode
+        #: work on *actions*, not just on retrieved text.
+        self.verifier = verifier
 
     # -- containment -----------------------------------------------------
 
@@ -128,7 +176,43 @@ class Workspace:
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
+        if self.verifier is not None:
+            # The run produced this file. A later claim that names it can be
+            # checked against what actually happened, not against the model's
+            # memory of what it thinks it did.
+            self.verifier.add_artifact(self.relative(target))
+        self._invalidate_bytecode(target)
         return len(payload)
+
+    @staticmethod
+    def _invalidate_bytecode(target: str) -> None:
+        """Drop cached ``.pyc`` files for a source file that was just rewritten.
+
+        Python validates a cached module by ``(source mtime in seconds, source
+        size)``. An edit that keeps the size and lands in the same second as
+        the previous import is therefore **invisible**: the next run executes
+        the old code and reports the old failure. That is a "my fix did not
+        take" bug for an agent, and it is exactly the case here (a one-line
+        change is usually the same length). Removing the stale cache is the
+        only correct response.
+        """
+        directory = os.path.dirname(target) or "."
+        base = os.path.basename(target)
+        stem, dot, ext = base.rpartition(".")
+        if not stem or ext != "py":
+            return
+        cache = os.path.join(directory, "__pycache__")
+        try:
+            names = os.listdir(cache)
+        except OSError:
+            return
+        prefix = stem + "."
+        for name in names:
+            if name.startswith(prefix) and name.endswith(".pyc"):
+                try:
+                    os.unlink(os.path.join(cache, name))
+                except OSError:
+                    pass
 
     # -- list ------------------------------------------------------------
 
@@ -203,14 +287,65 @@ class Workspace:
                             return "\n".join(hits)
         return "\n".join(hits) if hits else f"no matches for {query!r}"
 
+    # -- run -------------------------------------------------------------
+
+    def command(self, line: str, *, timeout: float = 20.0,
+                tier: str = "T0") -> str:
+        """Run one command in the workspace root, sandboxed.
+
+        What this **is**: no shell (so no pipes, redirects or globbing), a
+        scrubbed environment, a wall-clock timeout, CPU and file-size
+        rlimits, bounded output, and a working directory inside the root.
+        What this is **not**: a privilege boundary. A process the user could
+        have started can still do what that user can do; the sandbox limits
+        the blast radius of a runaway command, not the command's authority.
+        """
+        if not isinstance(line, str) or not line.strip():
+            raise WorkspaceError("a command is required")
+        if len(line) > MAX_COMMAND_CHARS:
+            raise WorkspaceError(
+                f"the command is {len(line)} chars, over the "
+                f"{MAX_COMMAND_CHARS}-char limit"
+            )
+        bad = sorted({ch for ch in line if ch in SHELL_METACHARACTERS})
+        if bad:
+            raise WorkspaceError(
+                "no shell here: " + " ".join(repr(c) for c in bad)
+                + " would be passed as literal text; run one command per call"
+            )
+        try:
+            argv = shlex.split(line)
+        except ValueError as e:
+            raise WorkspaceError(f"cannot parse the command: {e}") from None
+        if not argv:
+            raise WorkspaceError("a command is required")
+        for arg in argv[1:]:
+            if os.path.isabs(arg):
+                raise WorkspaceError(
+                    f"{arg!r} is an absolute path; use a path inside the workspace"
+                )
+            if ".." in arg.split(os.sep):
+                raise WorkspaceError(f"{arg!r} walks outside the workspace")
+
+        from kislap.sandbox.tiers import PolicyError, resolve_tier, run_in_tier
+
+        try:
+            policy = resolve_tier(tier)
+        except PolicyError as e:
+            raise WorkspaceError(str(e)) from None
+        run = run_in_tier(argv, policy, cwd=self.root, timeout=timeout)
+        if run.denied:
+            raise WorkspaceError(f"refused by tier {tier}: {run.reason}")
+        if self.verifier is not None:
+            self.verifier.add_check(_check_name(argv), run.returncode == 0)
+        return _format_run(argv, run)
+
     # -- tools -----------------------------------------------------------
 
-    def register(self, registry: ToolRegistry, *, write: bool = False) -> ToolRegistry:
-        """Add the workspace tools to ``registry``; writing is opt-in."""
+    def register(self, registry: ToolRegistry, *, write: bool = False,
+                 run: bool = False) -> ToolRegistry:
+        """Add the workspace tools to ``registry``; writing and running are opt-in."""
 
-        # A WorkspaceError propagates: the dispatcher turns it into an
-        # ok=False result the model reads, so a failure is visible to both
-        # the model and the harness's own counters.
         def read_file(args):
             return self.read(args["path"])
 
@@ -223,6 +358,9 @@ class Workspace:
         def write_file(args):
             count = self.write(args["path"], args["content"])
             return f"wrote {count} bytes to {args['path']}"
+
+        def run_command(args):
+            return self.command(args["command"])
 
         registry.register(
             ToolSpec("read_file", "read a UTF-8 text file",
@@ -246,10 +384,21 @@ class Workspace:
                          dangerous=True),
                 write_file,
             )
+        if run:
+            registry.register(
+                ToolSpec("run_command",
+                         "run one command (no shell) in the workspace root, "
+                         "sandboxed with a timeout and no network",
+                         (("command", "string", True),),
+                         dangerous=True),
+                run_command,
+            )
         return registry
 
 
-def workspace_tools(root: str, *, write: bool = False) -> ToolRegistry:
+def workspace_tools(root: str, *, write: bool = False, run: bool = False,
+                    verifier: Optional[Any] = None) -> ToolRegistry:
     """A registry with just the workspace tools, for one-off use."""
     registry = ToolRegistry()
-    return Workspace(root).register(registry, write=write)
+    return Workspace(root, verifier=verifier).register(
+        registry, write=write, run=run)

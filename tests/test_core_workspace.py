@@ -167,6 +167,67 @@ class TestListAndSearch(WorkspaceCase):
         self.assertIn("no matches", self.ws.search("absent"))
 
 
+class TestRunCommand(WorkspaceCase):
+    def test_a_command_runs_in_the_root_and_reports_its_exit(self):
+        self.write("ok.py", "print('hello from the workspace')\n")
+        out = self.ws.command("python3 ok.py")
+        self.assertIn("exit=0", out)
+        self.assertIn("hello from the workspace", out)
+
+    def test_a_failing_command_is_reported_not_raised(self):
+        self.write("bad.py", "import sys\nsys.exit(3)\n")
+        out = self.ws.command("python3 bad.py")
+        self.assertIn("exit=3", out)
+
+    def test_a_shell_metacharacter_is_refused(self):
+        with self.assertRaises(WorkspaceError) as caught:
+            self.ws.command("python3 ok.py | head")
+        self.assertIn("no shell", str(caught.exception))
+
+    def test_an_absolute_argument_is_refused(self):
+        with self.assertRaises(WorkspaceError) as caught:
+            self.ws.command("python3 /etc/passwd")
+        self.assertIn("absolute", str(caught.exception))
+
+    def test_a_traversal_argument_is_refused(self):
+        with self.assertRaises(WorkspaceError):
+            self.ws.command("python3 ../outside.py")
+
+    def test_a_network_binary_is_refused_at_t0(self):
+        with self.assertRaises(WorkspaceError) as caught:
+            self.ws.command("curl https://example.com")
+        self.assertIn("refused", str(caught.exception))
+
+    def test_an_over_long_command_is_refused(self):
+        with self.assertRaises(WorkspaceError):
+            self.ws.command("x" * 5000)
+
+    def test_the_run_registers_a_named_check(self):
+        from kislap.core.verify import Verifier
+        verifier = Verifier()
+        ws = Workspace(self.root, verifier=verifier)
+        self.write("ok.py", "print('ok')\n")
+        ws.command("python3 ok.py")
+        self.assertEqual(verifier.checks, {"ok.py": True})
+
+    def test_a_failed_run_registers_a_failed_check(self):
+        from kislap.core.verify import Verifier
+        verifier = Verifier()
+        ws = Workspace(self.root, verifier=verifier)
+        self.write("bad.py", "import sys\nsys.exit(1)\n")
+        ws.command("python3 bad.py")
+        self.assertEqual(verifier.checks, {"bad.py": False})
+
+    def test_a_same_size_edit_is_seen_by_the_next_run(self):
+        # The regression: Python validates a .pyc by (mtime seconds, size),
+        # so a same-size edit in the same second used to be invisible and the
+        # agent would see its own fix "fail".
+        self.write("m.py", "print('AAA')\n")
+        self.assertIn("AAA", self.ws.command("python3 m.py"))
+        self.ws.write("m.py", "print('BBB')\n")
+        self.assertIn("BBB", self.ws.command("python3 m.py"))
+
+
 class TestTools(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp()

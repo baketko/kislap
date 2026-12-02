@@ -76,6 +76,18 @@ class LoopResult:
     stop_reason: str = "answer"
     thinking_truncated: bool = False
 
+    @property
+    def last_error(self) -> str:
+        """The message of the most recent error step (``""`` if none).
+
+        A caller that must distinguish "the model chose to say nothing" from
+        "the model crashed" should not have to walk the trace to find out.
+        """
+        for entry in reversed(self.trace):
+            if entry.kind == "error":
+                return str(entry.payload.get("message", ""))
+        return ""
+
     def to_json(self) -> Dict[str, Any]:
         return {
             "answer": self.answer,

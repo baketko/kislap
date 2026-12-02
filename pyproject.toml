@@ -24,6 +24,12 @@ dependencies = []
 gpu = ["torch>=2.4", "numpy>=1.26", "datasets>=3", "tokenizers>=0.20"]
 dev = ["pyflakes>=3"]
 
+[project.scripts]
+# Buntuan is the product name; kislap is the package name. Both spellings
+# work so a client config written against either name keeps working.
+buntuan-serve = "kislap.serve.server:main"
+kislap-serve = "kislap.serve.server:main"
+
 [project.urls]
 Homepage = "https://huggingface.co/Caasiyatnilab"
 

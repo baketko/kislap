@@ -48,6 +48,21 @@ CITATION_RE = re.compile(r"([A-Za-z0-9_./-]+#\d+)")
 BRACKET_RE = re.compile(r"\[([^\]\n]{1,120})\]")
 CITATION_HANDLE_RE = re.compile(r"^[A-Za-z0-9_./-]+#\d+$")
 
+#: A path-like token in a claim: a name with a known file extension. The
+#: extension list is closed on purpose — a permissive rule would read "e.g."
+#: or "etc." as a filename and flag ordinary prose.
+ARTIFACT_EXTENSIONS = (
+    "py", "md", "json", "jsonl", "txt", "toml", "yaml", "yml", "cfg", "ini",
+    "sh", "js", "ts", "html", "css", "csv", "tsv", "ipynb", "log", "pt",
+    "safetensors", "gguf",
+)
+ARTIFACT_TOKEN_RE = re.compile(
+    r"(?<![\w/.-])([A-Za-z0-9_][A-Za-z0-9_./-]*\.(" + "|".join(ARTIFACT_EXTENSIONS)
+    # Not part of a longer word ("a.pyx"), and not a compound name ("a.py.bak"),
+    # but a sentence-ending period after the name is fine ("fixed a.py.").
+    + r"))(?![\w/-])(?!\.[A-Za-z0-9])"
+)
+
 
 @dataclass
 class Claim:
@@ -145,6 +160,21 @@ def find_citations(text: str) -> List[str]:
     return seen
 
 
+def find_artifacts(text: str) -> List[str]:
+    """The path-like names a claim mentions (``mathutil.py``, ``a/b.md``).
+
+    Citation handles are stripped first: ``src/app.py#0`` is a citation, not
+    an artifact, and must be judged by the citation table alone.
+    """
+    cleaned = CITATION_RE.sub(" ", text or "")
+    seen: List[str] = []
+    for match in ARTIFACT_TOKEN_RE.finditer(cleaned):
+        token = match.group(1)
+        if token not in seen:
+            seen.append(token)
+    return seen
+
+
 def find_check_refs(text: str) -> List[str]:
     """The named checks a claim cites, e.g. ``[corpus_count]``.
 
@@ -225,6 +255,14 @@ class Verifier:
                          reason=f"cites unknown check: {', '.join(unknown_checks)}",
                          citations=citations)
 
+        named_artifacts = find_artifacts(text)
+        unknown_artifacts = [a for a in named_artifacts if a not in self.artifacts]
+        if unknown_artifacts:
+            return Claim(text=text, status=FLAGGED,
+                         reason=("names an artifact this run did not produce: "
+                                 + ", ".join(unknown_artifacts)),
+                         citations=citations)
+
         failed_checks = [c for c in check_refs if not self.checks.get(c, False)]
         if failed_checks:
             return Claim(text=text, status=FLAGGED,
@@ -232,7 +270,9 @@ class Verifier:
                          citations=citations)
 
         passing = [c for c in check_refs if self.checks.get(c, False)]
-        evidence = bool(citations) or bool(passing)
+        # An artifact the run produced is evidence about what the run did; a
+        # check is evidence about what the run proved. Both are named.
+        evidence = bool(citations) or bool(passing) or bool(named_artifacts)
 
         absolute = find_markers(text, ABSOLUTE_MARKERS)
         if absolute and not passing:

@@ -188,5 +188,52 @@ class TestReport(unittest.TestCase):
         self.assertIn("report.md", verifier.artifacts)
 
 
+class TestArtifactEvidence(unittest.TestCase):
+    """A39: `artifacts` was stored and never consulted — a documented promise
+    that the code did not keep. These tests pin the promise down."""
+
+    def test_a_claim_naming_a_produced_artifact_is_verified(self):
+        verifier = Verifier(artifacts=["mathutil.py"])
+        claim = verifier.check_claim("I changed mathutil.py to add instead of subtract.")
+        self.assertEqual(claim.status, VERIFIED)
+
+    def test_a_claim_naming_an_unproduced_artifact_is_flagged(self):
+        verifier = Verifier(artifacts=["mathutil.py"])
+        claim = verifier.check_claim("I also rewrote parser.py.")
+        self.assertEqual(claim.status, FLAGGED)
+        self.assertIn("parser.py", claim.reason)
+
+    def test_a_nested_path_is_matched_exactly(self):
+        verifier = Verifier(artifacts=["src/app.py"])
+        self.assertEqual(
+            verifier.check_claim("Fixed src/app.py.").status, VERIFIED)
+        self.assertEqual(
+            verifier.check_claim("Fixed app.py.").status, FLAGGED)
+
+    def test_a_citation_handle_is_not_an_artifact(self):
+        verifier = Verifier(citations={"src/app.py#0": {}}, artifacts=[])
+        self.assertEqual(
+            verifier.check_claim("It returns 42 [src/app.py#0].").status, VERIFIED)
+
+    def test_ordinary_prose_is_not_read_as_a_filename(self):
+        # The false-positive guard: "e.g." and "etc." must not look like paths.
+        verifier = Verifier()
+        claim = verifier.check_claim("It is slow, e.g. on large inputs, etc. [ci]")
+        verifier.add_check("ci", True)
+        claim = verifier.check_claim("It is slow, e.g. on large inputs, etc. [ci]")
+        self.assertEqual(claim.status, VERIFIED)
+        self.assertIn("no evidence", verifier.check_claim("It is slow, e.g. today.").reason)
+
+    def test_find_artifacts_lists_known_extensions_only(self):
+        from kislap.core.verify import find_artifacts
+        self.assertEqual(find_artifacts("see a/b.md and c.json and d.exe"),
+                         ["a/b.md", "c.json"])
+
+    def test_an_artifact_without_an_extension_is_not_matched(self):
+        from kislap.core.verify import find_artifacts
+        self.assertEqual(find_artifacts("I edited Makefile and mathutil"),
+                         [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -173,10 +173,15 @@ class Session:
 
     # -- prompt assembly -------------------------------------------------
 
-    def _system_prompt(self, task: str, blocks: Sequence[str]) -> str:
+    def _system_prompt(self, task: str, blocks: Sequence[str],
+                       system: str = "") -> str:
         parts: List[str] = []
-        if self.config.preamble.strip():
-            parts.append(self.config.preamble.strip())
+        # A caller-supplied system prompt (an OpenAI/Anthropic client's own
+        # instructions) outranks the configured preamble: the client is the
+        # one that knows what the conversation is for.
+        preamble = (system or self.config.preamble).strip()
+        if preamble:
+            parts.append(preamble)
         base = default_system_prompt("", self.tools, self.config.mode)
         if base:
             parts.append(base)
@@ -209,8 +214,14 @@ class Session:
         self,
         task: str,
         history: Sequence[Message] = (),
+        system: str = "",
     ) -> SessionResult:
-        """Run one task. Never raises for a model or tool failure."""
+        """Run one task. Never raises for a model or tool failure.
+
+        ``system`` replaces the configured ``preamble`` for this run. It is
+        how a serving front end honours a client's own system prompt without
+        giving up the mode and tool descriptions the loop needs.
+        """
         if not isinstance(task, str) or not task.strip():
             raise ValueError("a session needs a non-empty task")
         result = SessionResult(started=time.time())
@@ -240,7 +251,7 @@ class Session:
             mode=self.config.mode,
             max_tool_rounds=self.config.max_tool_rounds,
             max_model_calls=self.config.max_model_calls,
-            system_prompt=self._system_prompt(task, blocks),
+            system_prompt=self._system_prompt(task, blocks, system),
         )
         loop = AgentLoop(self.tools, self.model, config)
         loop_result = loop.run(task, history=messages)
