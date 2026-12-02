@@ -279,6 +279,9 @@ if torch is not None:
             self.wv = nn.Linear(cfg.dim, cfg.n_kv_heads * cfg.head_dim, bias=False)
             self.wo = nn.Linear(cfg.n_heads * cfg.head_dim, cfg.dim, bias=False)
             self.use_qk_norm = cfg.use_qk_norm
+            self.window = cfg.local_window  # the local backends read it here;
+            # Attention does NOT keep the whole cfg (phase-D lesson: the T4
+            # selftest caught 'Attention has no attribute cfg')
             self.attn_backend = cfg.attn_backend
             if self.use_qk_norm:
                 self.q_norm = RMSNorm(cfg.head_dim, cfg.rms_norm_eps)
@@ -303,7 +306,7 @@ if torch is not None:
             # sdpa backend and for global layers' parity checks).
             if self.kind == "local" and self.attn_backend != "sdpa":
                 if self.attn_backend == "flex" and _FLEX_AVAILABLE:
-                    y = _flex_local_attention(q, k, v, self.cfg.local_window)
+                    y = _flex_local_attention(q, k, v, self.window)
                     return self.wo(y.transpose(1, 2).contiguous().view(B, T, -1))
                 if self.attn_backend == "flex":
                     # Requested but unavailable on this torch: fall back loudly
@@ -318,7 +321,7 @@ if torch is not None:
                             flush=True,
                         )
                 y = _chunked_local_attention(
-                    q, k, v, self.cfg.local_window,
+                    q, k, v, self.window,
                     use_gqa=self.use_gqa and not self._gqa_unavailable,
                 )
                 return self.wo(y.transpose(1, 2).contiguous().view(B, T, -1))
