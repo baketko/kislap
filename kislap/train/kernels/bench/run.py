@@ -298,32 +298,27 @@ MC_TEMPLATE = "{prompt}\n{choices}\nAnswer:"
 
 
 def build_belebele(tok, config, limit=None):
+    """Belebele MCQ from the dataset's real schema.
+
+    Columns are ``flores_passage``, ``question``, ``mc_answer1..4`` and the
+    1-indexed string ``correct_answer_num``. The original version read a
+    ``prompt``/``choices``/``answer`` schema that does not exist — the bench
+    had never been run until 2026-12-02, which is how that survived. The
+    decontamination text is the passage only: it is the FLORES-derived prose
+    that could appear in a crawl; the questions are Belebele-authored.
+    """
     ds = load_dataset("facebook/belebele", config)["test"]
     items = []
     texts = []
     for row in ds:
-        choices = [row["choices"][i] for i in range(len(row["choices"]))]
-        prompt = row["prompt"]
-        items.append({"prompt": prompt, "choices": choices, "answer": int(row["answer"])})
-        texts.append(prompt)
-    return items, texts
-
-
-def build_xnli(tok, limit=1000):
-    ds = load_dataset("facebook/xnli", "fil")["test"]
-    labels = ["entailment", "neutral", "contradiction"]
-    items = []
-    texts = []
-    for row in ds:
-        prompt = f"Premise: {row['premise']}\nHypothesis: {row['hypothesis']}\nLabel:"
-        choices = [f" {lab}" for lab in labels]
-        items.append({"prompt": prompt, "choices": choices, "answer": int(row["label"])})
-        texts.append(row["premise"] + " " + row["hypothesis"])
-    if limit and len(items) > limit:
-        rng = np.random.default_rng(SEED)
-        idx = sorted(rng.choice(len(items), size=limit, replace=False).tolist())
-        items = [items[i] for i in idx]
-        texts = [texts[i] for i in idx]
+        choices = [row[f"mc_answer{i}"] for i in range(1, 5)]
+        prompt = row["flores_passage"] + "\n" + row["question"]
+        items.append({
+            "prompt": prompt,
+            "choices": choices,
+            "answer": int(row["correct_answer_num"]) - 1,
+        })
+        texts.append(row["flores_passage"])
     return items, texts
 
 
@@ -384,19 +379,19 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             log(event="task_failed", task=task, error=f"{type(e).__name__}: {e}")
 
-    # 3. XNLI Filipino
-    try:
-        items, texts = build_xnli(tok)
-        keep, dropped = decontaminate(texts, train_shards, tok)
-        kept = set(keep)
-        items = [it for it, tx in zip(items, texts) if tx in kept]
-        row = score_mc(model, tok, items, device, MC_TEMPLATE, "xnli_fil")
-        row["n_dropped_decontam"] = dropped
-        row["dataset"] = "facebook/xnli"
-        row["config"] = "fil"
-        results.append(row)
-    except Exception as e:  # noqa: BLE001
-        log(event="task_failed", task="xnli_fil", error=f"{type(e).__name__}: {e}")
+    # 3. Filipino NLI — recorded as unavailable, loudly.
+    # The frozen protocol's "XNLI-fil" references a dataset that does not
+    # exist (facebook/xnli has no Filipino config), and NewsPH-NLI is a
+    # loading-script dataset that datasets>=3 refuses to load. The slot is
+    # filled by the Batayan NLI integration (Phase C).
+    results.append({
+        "task": "nli_fil",
+        "status": "unavailable",
+        "dataset": "-",
+        "reason": "facebook/xnli has no 'fil' config; NewsPH-NLI is "
+                  "loading-script-based (datasets>=3 incompatible); "
+                  "Batayan NLI integration pending",
+    })
 
     artifact = {
         "model": {
@@ -427,6 +422,12 @@ def main() -> int:
         "|---|---|---:|---:|---|---:|",
     ]
     for row in results:
+        if row.get("status") == "unavailable":
+            lines.append(
+                f"| {row.get('task')} | {row.get('dataset', '-')} | - | - | "
+                f"UNAVAILABLE | {row.get('reason', '')} |"
+            )
+            continue
         value = row.get("accuracy")
         if value is None:
             value = row.get("bits_per_byte")

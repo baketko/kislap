@@ -99,6 +99,19 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
   instead of giving up (an errored kernel run produces less output than the
   previous version, so the stale local file is larger than the remote —
   found live when the selftest log refused to download).
+- **Two eval-set claims were wrong, found by actually running the code.**
+  (1) The bench's `build_belebele` read a `prompt`/`choices`/`answer` schema
+  that does not exist — the real columns are `flores_passage`, `question`,
+  `mc_answer1..4` and the 1-indexed string `correct_answer_num`; fixed
+  (decontamination text is the passage only). (2) The frozen protocol's
+  "XNLI-fil" references a dataset that does not exist (facebook/xnli has no
+  Filipino config), and NewsPH-NLI is a loading-script dataset that
+  datasets>=3 refuses to load. The bench now records the NLI slot as
+  `UNAVAILABLE` with the reason (Batayan NLI integration fills it next), and
+  the corpus builder decontaminates against the Belebele passages (tgl+ceb,
+  verified schema) while NLI-side contamination stays covered by the bench's
+  own decontamination pass over the finished shards. Protocol correction
+  belongs in docs/audit/06-bench.md — flagged, not silently edited.
 - **Console authentication (security audit S1/A34).** The local API had no
   authentication; any app on the phone could overwrite or delete credentials.
   Every `/api/*` call now requires a per-launch token (`X-Kislap-Token`,

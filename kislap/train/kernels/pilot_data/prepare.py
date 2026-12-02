@@ -11,10 +11,11 @@
 #   block of one source (the shard-order risk the audit flagged for the real
 #   run). Streams themselves stay buffer-shuffled (audit P5).
 # - **Decontamination**: any *training* document sharing a 13-token shingle
-#   with an eval set (Belebele tgl/ceb test, XNLI-fil test) is dropped, with
-#   the counts recorded in meta.json — the same polynomial hash and n the
-#   bench kernel uses, so the bench's later pass should find ~zero. The
-#   numpy↔stdlib hash equivalence is proven at start-up on this machine.
+#   with the eval passages (Belebele tgl/ceb test — the verified-schema eval
+#   sets) is dropped, with the counts recorded in meta.json — the same
+#   polynomial hash and n the bench kernel uses, so the bench's later pass
+#   should find ~zero. The numpy↔stdlib hash equivalence is proven at
+#   start-up on this machine.
 # - **Tokenizer SHA pinning** (like the parity kernel): a silently updated
 #   Hub file must not poison a multi-hour corpus build.
 # - FineWeb2-HQ-Plus (top-10% quality per language via an XLM-R classifier)
@@ -77,13 +78,18 @@ MIX = [
     ("math", "open-web-math/open-web-math", None, 0.05),
 ]
 
-# Eval sets the training documents must be decontaminated against — the same
-# datasets and text fields the bench kernel scores (facebook/xnli "fil" is
-# the Filipino XNLI mirror).
+# Eval sets the training documents must be decontaminated against.
+#
+# Belebele passages (tgl + ceb) are the primary probe: real FLORES-derived
+# Filipino/Cebuano text with a stable parquet schema. The bench protocol's
+# "XNLI-fil" slot turned out to reference a dataset that does not exist
+# (facebook/xnli has no Filipino config), and NewsPH-NLI is a loading-script
+# dataset that datasets>=3 refuses to load — so the NLI eval text is
+# decontaminated at *bench* time instead, where the bench probes the finished
+# train shards itself and reports n_dropped_decontam (its own protocol rule).
 EVAL_SOURCES = [
-    ("belebele_tgl", "facebook/belebele", "tgl_Latn", "prompt"),
-    ("belebele_ceb", "facebook/belebele", "ceb_Latn", "prompt"),
-    ("xnli_fil", "facebook/xnli", "fil", None),  # premise + " " + hypothesis
+    ("belebele_tgl", "facebook/belebele", "tgl_Latn", "flores_passage"),
+    ("belebele_ceb", "facebook/belebele", "ceb_Latn", "flores_passage"),
 ]
 
 
