@@ -439,13 +439,21 @@ def t_large_context_no_mask():
     """At 32k with a non-sdpa backend, NO (T, T) mask may be built and the
     model must still train a step — this is the memory wall Phase D exists
     to remove (the sdpa path needs ~2 GiB of bool masks per forward here).
+
+    use_gqa_sdpa=False is part of the finding: on T4/sm75,
+    SDPA(enable_gqa=True) dispatches to the NAIVE materializing kernel at
+    large T (a 32 GiB allocation attempt at 32k, then the N17 fallback), so
+    the large-context stages must run with GQA expansion + the
+    memory-efficient path instead. enable_gqa stays fine at training sizes
+    (D3 pins it at 1024).
     """
     from dataclasses import replace
 
     if not torch.cuda.is_available():
         return "skipped: no CUDA"
     torch.manual_seed(5)
-    cfg = replace(KislapConfig.pilot(), attn_backend="chunked", max_seq_len=32768)
+    cfg = replace(KislapConfig.pilot(), attn_backend="chunked",
+                  max_seq_len=32768, use_gqa_sdpa=False)
     model = KislapTorch(cfg, grad_checkpointing=True).cuda()
     muon, adamw = model.configure_optimizers(0.01, 0.001, 0.1)
     idx = torch.randint(0, cfg.vocab_size, (1, 32768), device="cuda")
@@ -464,7 +472,8 @@ def t_large_context_no_mask():
         f"non-sdpa backend materialised masks: {list(model._mask_cache)}"
     )
     return {"seq": 32768, "loss": round(float(loss), 4),
-            "backend": "chunked", "mask_cache_entries": len(model._mask_cache)}
+            "backend": "chunked", "use_gqa_sdpa": False,
+            "mask_cache_entries": len(model._mask_cache)}
 
 
 # ---------------------------------------------------------------------------

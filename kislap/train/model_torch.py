@@ -100,7 +100,18 @@ def _chunked_local_attention(q, k, v, window: int, use_gqa: bool):
     pre-allocated tensor: in-place slice writes break activation
     checkpointing (the recomputed forward saves a different autograd set —
     the T4 selftest caught exactly that at 32k).
+
+    GQA is resolved by repeat_interleave BEFORE chunking (the N17 fallback
+    pattern D3 proves identical): the T4 selftest measured a 0.70 max-logit
+    divergence when enable_gqa=True met a bool attn_mask inside the chunks —
+    the geometry is right (pure-python mirror, 0.0 delta) but the sm75 SDPA
+    kernel mis-broadcasts the 2D mask across the GQA head mapping.
     """
+    if use_gqa:
+        rep = q.size(1) // k.size(1)
+        if rep > 1:
+            k = k.repeat_interleave(rep, dim=1)
+            v = v.repeat_interleave(rep, dim=1)
     T = q.size(2)
     device = q.device
     chunks = []
@@ -113,14 +124,9 @@ def _chunked_local_attention(q, k, v, window: int, use_gqa: bool):
         v_s = v[:, :, kv_lo:kv_hi]
         d = c - kv_lo
         mask = _chunk_mask(window, q_len, kv_hi - kv_lo, d, device)
-        if use_gqa:
-            chunks.append(F.scaled_dot_product_attention(
-                q_c, k_s, v_s, attn_mask=mask, enable_gqa=True
-            ))
-        else:
-            chunks.append(F.scaled_dot_product_attention(
-                q_c, k_s, v_s, attn_mask=mask
-            ))
+        chunks.append(F.scaled_dot_product_attention(
+            q_c, k_s, v_s, attn_mask=mask
+        ))
     return torch.cat(chunks, dim=2)
 
 
