@@ -75,6 +75,14 @@ class KislapConfig:
     use_gqa_sdpa: bool = True         # native SDPA GQA (no K/V repeat materialisation)
     embed_scale: float = 0.0          # 0 = off; sqrt(dim) is the Gemma-3 setting
     logit_softcap: float = 0.0        # 0 = off; 30.0 is the modded-nanogpt setting
+    # How LOCAL attention layers materialise their window (Phase D): "sdpa"
+    # builds the (T, T) bool mask — exact, cached, fine to ~8k; "flex" uses
+    # torch's FlexAttention block mask (no materialised mask, for 32k/64k
+    # stages; Triton-based, must be proven on the target GPU by the selftest);
+    # "chunked" runs windowed SDPA over query chunks with a cached banded
+    # mask — pure PyTorch, no Triton. GLOBAL layers are is_causal SDPA in
+    # every backend.
+    attn_backend: str = "sdpa"
 
     def __post_init__(self) -> None:
         if self.dim != self.n_heads * self.head_dim:
@@ -90,6 +98,10 @@ class KislapConfig:
             raise ValueError("vocab_size must be positive")
         if not self.layer_pattern:
             raise ValueError("layer_pattern must not be empty")
+        if self.attn_backend not in ("sdpa", "flex", "chunked"):
+            raise ValueError(
+                f"attn_backend must be sdpa|flex|chunked, got {self.attn_backend!r}"
+            )
 
     # ---- derived helpers -------------------------------------------------
 

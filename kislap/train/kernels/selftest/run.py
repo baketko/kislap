@@ -395,6 +395,78 @@ def t_mask_matches_reference():
 
 
 # ---------------------------------------------------------------------------
+# D4/D5: the Phase D local-attention backends must agree with the sdpa
+# baseline, which C3 has already pinned to the stdlib oracle. These run the
+# WHOLE model per backend — same weights, same input — so window geometry,
+# head broadcast and NoPE/RoPE interactions are all covered at once.
+# ---------------------------------------------------------------------------
+
+
+def t_local_backends_agree():
+    from dataclasses import replace
+
+    from kislap.train import model_torch as mt
+
+    torch.manual_seed(11)
+    # A window of 8 over a 37-token sequence exercises partial head/tail
+    # chunks, the first-chunk causal case and at least one interior chunk.
+    cfg = replace(_micro(), local_window=8, max_seq_len=64)
+    idx = torch.randint(0, cfg.vocab_size, (1, 37))
+    outs = {}
+    for backend in ("sdpa", "chunked", "flex"):
+        if backend == "flex" and not mt._FLEX_AVAILABLE:
+            outs["flex"] = None
+            continue
+        m = KislapTorch(replace(cfg, attn_backend=backend))
+        m.eval()
+        with torch.no_grad():
+            outs[backend] = m(idx, return_logits=True)
+    skipped = [b for b, o in outs.items() if o is None]
+    if skipped:
+        return {"skipped": skipped, "note": "FlexAttention unavailable on this torch"}
+    for other in ("chunked", "flex"):
+        err = float((outs["sdpa"] - outs[other]).abs().max())
+        assert err < 5e-4, f"{other} diverged from sdpa: max|Δlogit|={err}"
+    return {
+        "max_err_chunked": float((outs["sdpa"] - outs["chunked"]).abs().max()),
+        "max_err_flex": float((outs["sdpa"] - outs["flex"]).abs().max()),
+        "seq": 37, "window": 8,
+    }
+
+
+def t_large_context_no_mask():
+    """At 32k with a non-sdpa backend, NO (T, T) mask may be built and the
+    model must still train a step — this is the memory wall Phase D exists
+    to remove (the sdpa path needs ~2 GiB of bool masks per forward here).
+    """
+    from dataclasses import replace
+
+    if not torch.cuda.is_available():
+        return "skipped: no CUDA"
+    torch.manual_seed(5)
+    cfg = replace(KislapConfig.pilot(), attn_backend="chunked", max_seq_len=32768)
+    model = KislapTorch(cfg, grad_checkpointing=True).cuda()
+    muon, adamw = model.configure_optimizers(0.01, 0.001, 0.1)
+    idx = torch.randint(0, cfg.vocab_size, (1, 32768), device="cuda")
+    targets = idx.clone()
+    scaler = torch.amp.GradScaler("cuda")
+    model.train()
+    with torch.autocast("cuda", dtype=torch.float16):
+        _, loss = model(idx, targets)
+    assert math.isfinite(float(loss)), f"non-finite loss at 32k: {loss}"
+    scaler.scale(loss).backward()
+    scaler.step(muon)
+    scaler.step(adamw)
+    scaler.update()
+    # and the mask cache must be empty — nothing materialised
+    assert not model._mask_cache, (
+        f"non-sdpa backend materialised masks: {list(model._mask_cache)}"
+    )
+    return {"seq": 32768, "loss": round(float(loss), 4),
+            "backend": "chunked", "mask_cache_entries": len(model._mask_cache)}
+
+
+# ---------------------------------------------------------------------------
 # D. SDPA semantics
 # ---------------------------------------------------------------------------
 
@@ -758,6 +830,8 @@ CHECKS = [
     ("D1_sdpa_is_causal", t_sdpa_is_causal),
     ("D2_sdpa_bool_mask", t_sdpa_bool_mask_semantics),
     ("D3_gqa_equivalence", t_gqa_equivalence),
+    ("D4_local_backends_agree", t_local_backends_agree),
+    ("D5_large_context_no_mask", t_large_context_no_mask),
     ("E1_checkpoint_equiv", t_checkpointing_equivalence),
     ("F1_loss_decreases", t_training_reduces_loss),
     ("F2_muon_descends", t_muon_step_descends),

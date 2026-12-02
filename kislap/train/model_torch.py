@@ -26,6 +26,98 @@ except ImportError:  # on-device: no torch. Module still imports for checks.
 
 from kislap.config import KislapConfig
 
+# ---------------------------------------------------------------------------
+# Phase D: large-context local attention (config.attn_backend)
+# ---------------------------------------------------------------------------
+# FlexAttention is optional even where torch exists (2.5+): guard it so the
+# module still imports on older torches and the backend falls back loudly.
+try:  # pragma: no cover - exercised on Kaggle only
+    from torch.nn.attention.flex_attention import (
+        create_block_mask as _create_block_mask,
+        flex_attention as _flex_attention,
+    )
+    _FLEX_AVAILABLE = True
+except ImportError:  # on-device or torch < 2.5
+    _create_block_mask = None  # type: ignore[assignment]
+    _flex_attention = None  # type: ignore[assignment]
+    _FLEX_AVAILABLE = False
+
+# Block masks are pure functions of (T, W, device); chunk masks of
+# (W, q_len, kv_len, d, device). Both are process-global caches with the same
+# clear-on-overflow policy as the model's RoPE cache.
+_BLOCK_MASK_CACHE: dict = {}
+_BANDED_MASK_CACHE: dict = {}
+
+
+def _flex_local_attention(q, k, v, window: int):
+    """FlexAttention sliding window for q (B, Hq, T, D), k/v (B, Hkv, T, D).
+
+    No (T, T) materialisation anywhere: the block mask is a pure function of
+    the index geometry, and is cached per (T, window, device).
+    """
+    T = q.size(2)
+    device = q.device
+    key = (T, window, str(device))
+    block_mask = _BLOCK_MASK_CACHE.get(key)
+    if block_mask is None:
+        def _mask_mod(b, h, q_idx, kv_idx):
+            return (q_idx >= kv_idx) & (q_idx - kv_idx < window)
+
+        block_mask = _create_block_mask(_mask_mod, None, None, T, T, device=device)
+        if len(_BLOCK_MASK_CACHE) >= 8:
+            _BLOCK_MASK_CACHE.clear()
+        _BLOCK_MASK_CACHE[key] = block_mask
+    return _flex_attention(q, k, v, block_mask=block_mask, enable_gqa=True)
+
+
+def _chunk_mask(window: int, q_len: int, kv_len: int, d: int, device):
+    """Bool (q_len, kv_len): query row i (global c+i) attends slice column j
+    (global kv_lo + j) iff kv_lo + j is in [c + i - window + 1, c + i], with
+    d = c - kv_lo. Interior chunks (d = window - 1, q_len = window,
+    kv_len = 2*window - 1) share one cached entry; the head and tail chunks
+    add one each."""
+    key = (window, q_len, kv_len, d, str(device))
+    cached = _BANDED_MASK_CACHE.get(key)
+    if cached is None:
+        i = torch.arange(q_len, device=device).view(-1, 1)
+        j = torch.arange(kv_len, device=device).view(1, -1)
+        cached = (j <= i + d) & (j >= i + d - window + 1)
+        if len(_BANDED_MASK_CACHE) >= 8:
+            _BANDED_MASK_CACHE.clear()
+        _BANDED_MASK_CACHE[key] = cached
+    return cached
+
+
+def _chunked_local_attention(q, k, v, window: int, use_gqa: bool):
+    """Sliding-window causal attention in query chunks of ``window`` rows.
+
+    Query chunk [c, c+W) attends its kv slice [max(0, c-W+1), c+W) through
+    the cached banded mask — no (T, T) tensor is ever built, which is the
+    whole point at the 32k/64k context stages. Pure PyTorch: no Triton, so
+    it works wherever SDPA works.
+    """
+    T = q.size(2)
+    device = q.device
+    out = torch.empty_like(q)
+    for c in range(0, T, window):
+        q_len = min(window, T - c)
+        kv_lo = max(0, c - window + 1)
+        kv_hi = min(T, c + q_len)
+        q_c = q[:, :, c:c + q_len]
+        k_s = k[:, :, kv_lo:kv_hi]
+        v_s = v[:, :, kv_lo:kv_hi]
+        d = c - kv_lo
+        mask = _chunk_mask(window, q_len, kv_hi - kv_lo, d, device)
+        if use_gqa:
+            out[:, :, c:c + q_len] = F.scaled_dot_product_attention(
+                q_c, k_s, v_s, attn_mask=mask, enable_gqa=True
+            )
+        else:
+            out[:, :, c:c + q_len] = F.scaled_dot_product_attention(
+                q_c, k_s, v_s, attn_mask=mask
+            )
+    return out
+
 
 # ---------------------------------------------------------------------------
 # Pure helpers (also used by tests, no torch needed)
@@ -171,6 +263,7 @@ if torch is not None:
         # Process-wide: the backend either accepts native GQA or it does not.
         # Set once so the diagnostic is printed once, not once per layer/turn.
         _gqa_fallback_logged = False
+        _flex_fallback_logged = False
 
         def __init__(self, cfg: KislapConfig, kind: str, nope: bool):
             super().__init__()
@@ -186,6 +279,7 @@ if torch is not None:
             self.wv = nn.Linear(cfg.dim, cfg.n_kv_heads * cfg.head_dim, bias=False)
             self.wo = nn.Linear(cfg.n_heads * cfg.head_dim, cfg.dim, bias=False)
             self.use_qk_norm = cfg.use_qk_norm
+            self.attn_backend = cfg.attn_backend
             if self.use_qk_norm:
                 self.q_norm = RMSNorm(cfg.head_dim, cfg.rms_norm_eps)
                 self.k_norm = RMSNorm(cfg.head_dim, cfg.rms_norm_eps)
@@ -204,6 +298,30 @@ if torch is not None:
             q = q.transpose(1, 2)  # (B, H, T, D)
             k = k.transpose(1, 2)
             v = v.transpose(1, 2)
+            # Phase D: a local layer with a large-context backend never sees
+            # the (T, T) mask (KislapTorch._masks still builds it for the
+            # sdpa backend and for global layers' parity checks).
+            if self.kind == "local" and self.attn_backend != "sdpa":
+                if self.attn_backend == "flex" and _FLEX_AVAILABLE:
+                    y = _flex_local_attention(q, k, v, self.cfg.local_window)
+                    return self.wo(y.transpose(1, 2).contiguous().view(B, T, -1))
+                if self.attn_backend == "flex":
+                    # Requested but unavailable on this torch: fall back loudly
+                    # once (same discipline as the GQA fallback, audit N17).
+                    if not Attention._flex_fallback_logged:
+                        Attention._flex_fallback_logged = True
+                        print(
+                            "[kislap] attn_backend=flex but FlexAttention is "
+                            "unavailable (torch < 2.5?); falling back to the "
+                            "chunked windowed path (same math, no Triton)",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                y = _chunked_local_attention(
+                    q, k, v, self.cfg.local_window,
+                    use_gqa=self.use_gqa and not self._gqa_unavailable,
+                )
+                return self.wo(y.transpose(1, 2).contiguous().view(B, T, -1))
             kwargs = {"is_causal": True} if self.kind == "global" else {"attn_mask": mask}
             rep = self.n_heads // self.n_kv
             # Native GQA avoids materialising K/V repeats (memory + bandwidth).
@@ -318,6 +436,14 @@ if torch is not None:
             # (T, T) bool per kind per step is pure allocation waste (8 MB per
             # step at T=2048; unbounded at the 32k/64k context stages). Same
             # pattern as the RoPE cache.
+            #
+            # Only the "sdpa" local backend consumes a materialised mask:
+            # global layers are is_causal, and the flex/chunked local backends
+            # build their own index geometry — so a non-sdpa backend returns
+            # an empty dict and NO (T, T) tensor is ever allocated (that is
+            # the entire point of Phase D at 32k/64k).
+            if self.cfg.attn_backend != "sdpa":
+                return {}
             key = (seq_len, device)
             cached = self._mask_cache.get(key)
             if cached is None:
@@ -346,7 +472,7 @@ if torch is not None:
             cos, sin = self._rope(T, idx.device)
             masks = self._masks(T, idx.device)
             for block in self.blocks:
-                mask = masks[block.attn.kind]
+                mask = masks.get(block.attn.kind)
                 if self.grad_checkpointing and self.training and _grad_checkpoint is not None:
                     x = _grad_checkpoint(
                         block, x, cos, sin, mask, use_reentrant=False
