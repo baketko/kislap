@@ -162,6 +162,9 @@ def main() -> int:
     steps = int(os.environ.get("KISLAP_STEPS", "300"))
     preset = os.environ.get("KISLAP_PRESET", "pilot")
     seq_len = os.environ.get("KISLAP_SEQ_LEN", "1024")
+    # Muon LR sweep knob (ablation ladder): the config JSON carries the
+    # architecture; the optimizer LR is a training hyperparameter.
+    lr_matrix = os.environ.get("KISLAP_LR_MATRIX", "0.01")
     config_json = os.environ.get("KISLAP_CONFIG_JSON")
     model_vocab = model_vocab_for(preset, config_json)
     print("model vocab:", model_vocab, flush=True)
@@ -185,9 +188,8 @@ def main() -> int:
         print("torch missing")
         return 4
 
-    steps = int(os.environ.get("KISLAP_STEPS", "300"))
-    preset = os.environ.get("KISLAP_PRESET", "pilot")
-    seq_len = os.environ.get("KISLAP_SEQ_LEN", "1024")
+    # steps/preset/seq_len already parsed above — the second parse here used
+    # to shadow them silently if the two drifted; now they are single-sourced.
     argv = [
         "--data-dir", data_dir,
         "--out-dir", "/kaggle/working/run",
@@ -199,7 +201,7 @@ def main() -> int:
         "--steps", str(steps),
         "--warmup", "20",
         "--decay-ratio", "0.3",
-        "--lr-matrix", "0.01",
+        "--lr-matrix", lr_matrix,
         "--lr-other", "0.001",
         "--log-every", "10",
         "--save-every", "100",

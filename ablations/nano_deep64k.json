@@ -1,5 +1,5 @@
 {
-  "name": "kislap-1-nano-deep-64k",
+  "name": "buntuan-1-nano-deep-64k",
   "vocab_size": 64000,
   "dim": 1024,
   "n_layers": 22,
