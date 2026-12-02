@@ -3,10 +3,12 @@ __pycache__/
 *.py[cod]
 
 # Checkpoints and other heavy run artifacts (durable copies go to HF; see
-# CONTRIBUTING.md — kernel outputs land in artifacts/kaggle-<slug>/output/,
-# reports stay small and trackable but .pt files never belong in git)
+# CONTRIBUTING.md — raw kernel outputs land in artifacts/kaggle-<slug>/output/
+# and are git-ignored, curated reports under artifacts/<slug>/ stay trackable,
+# and .pt files never belong in git)
 *.pt
 *.pt.tmp
+artifacts/kaggle-*/
 
 # Runtime state
 .kislap/

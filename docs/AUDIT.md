@@ -174,43 +174,32 @@ local gate: 356 stdlib tests, compileall, pyflakes, end-to-end smoke - ALL GREEN
 
 ## Open risks (tracked, not hidden)
 
-> **Status 2026-12-01:** risks 0, 1, 3 and 6 below are **closed** — the
-> parameter-parity run completed (ADR 0006: bpe32k), LFS upload was verified
-> live, the 546 MB checkpoint downloaded through the resumable client, and the
-> parity run replaced the confounded first bake-off.
+> **Status 2026-12-02:** the list below is renumbered (the edits had left two
+> items numbered 2 and 3). Closed risks are kept, struck through, for the
+> decision trail. New closures: the streaming-shard-order risk is closed by the
+> interleaved corpus builder (commit `eba955c`); the tokenizer choice is closed
+> by ADR 0006 with a shuffled-protocol re-confirmation in flight.
 
-0. **Tokenizer decision is provisional** — the bake-off was confounded by
-   capacity and its validation slice was English-only. The parameter-parity
-   confirmation run decides; ADR 0006 supersedes ADR 0005 if it contradicts.
-1. **LFS uploads** — `upload_file` inlines base64 and refuses > 24 MB. Checkpoints and
-   datasets need the `lfsFile` + preupload flow. Tokenizers are unaffected.
-2. **The pilot corpus must match the model's vocabulary** — now enforced
-   (A32), but the rule only holds if every kernel passes the model's vocab
-   into the resolver. The `selftest` and `bench` kernels do not read corpus
-   shards, so they are unaffected.
-3. **The 546 MB checkpoint is still not on the phone** — the resumable
-   downloader (A33) is written and tested, but the actual download has not
-   been re-attempted. Until it is, "resume from a downloaded checkpoint"
-   is unproven.
-2. **HF commit retries** — the commit POST is still retried on a transient error.
+0. ~~**Tokenizer decision is provisional**~~ — **closed (ADR 0006, bpe32k)** on the
+   parameter-parity evidence; a seeded-shuffle re-run of the deciding kernel is
+   in flight and must confirm (or flip via ADR 0007) before the 1B corpus build.
+1. ~~**LFS uploads**~~ — **closed**: the preupload→batch→streamed-PUT flow was
+   verified live with a 30 MB probe.
+2. ~~**Pilot corpus must match the model's vocabulary**~~ — **closed (A32)**:
+   the pilot kernel's resolver is fatal on mismatch.
+3. ~~**546 MB checkpoint not on the phone**~~ — **closed**: the resumable
+   downloader delivered the 554 MB v2 checkpoint end-to-end.
+4. **HF commit retries** — the commit POST is still retried on a transient error.
    `parentCommit` is now sent (P2), so a duplicate attempt lands on the same
    parent with identical content: a redundant history entry, not a lost write.
    A stale-parent conflict is not yet reconciled against the remote tree.
-3. **T0 output bound** — stdout/stderr are buffered by `subprocess.run` and truncated
+5. **T0 output bound** — stdout/stderr are buffered by `subprocess.run` and truncated
    afterwards; `max_output` limits what is returned, not peak memory.
-4. **`preexec_fn`** — unsafe with threads (CPython caveat). The console server is
+6. **`preexec_fn`** — unsafe with threads (CPython caveat). The console server is
    threaded but never calls the sandbox; keep it that way.
-5. **Streaming shard order** — `datasets` streaming walks shards in order, so a
-   fixed byte budget samples the first shards of each source. Acceptable for the
-   pilot; the real run must shuffle shards (`IterableDataset.shuffle`).
-6. **Tokenizer choice is not final** — measured bake-off (1000 steps, same
-   text): bpe48k 1.2844 val_bpb, bpe32k 1.3047, bpe48k_nopretok 1.3657. The 32k
-   run predates the per-vocabulary fix, and its handicap (≤0.135 bpb) exceeds
-   the measured gap, so a fair re-run decides. Note that compression alone
-   ranks the candidates *backwards*: the best-compressing tokenizer is the
-   worst model.
-7. **No CI** — the repo has no remote yet; `scripts/check.sh` is the gate to wire in
-   when one exists.
+7. ~~**Streaming shard order**~~ — **closed (2026-12-02)**: the corpus builder now
+   interleaves sources through a weighted scheduler, so every written shard
+   carries the mixture instead of per-source blocks.
 8. **Digit-aware pretokenizer is unexecuted** — `bpe48k_digits` uses
    `Split(pattern=DIGITS_RE, behavior="isolated")` + `ByteLevel(use_regex=False)`.
    `tokenizers` is unavailable on the phone, so the first Kaggle run of that
@@ -219,4 +208,13 @@ local gate: 356 stdlib tests, compileall, pyflakes, end-to-end smoke - ALL GREEN
 9. **Pilot scale vs Nano scale** — shape ablations (`deep`/`wide`/`hd128`) run at
    53M for budget reasons; the depth:width ratio at pilot scale is not the Nano
    ratio, so those results are directional only and a survivor needs a Nano
+   confirmation run.
+10. **No CI** — the repo has no git remote yet; `scripts/check.sh` is the gate
+    to wire in when one exists. The workflow file (`.github/workflows/ci.yml`)
+    already mirrors it.
+11. **Eval-set claims were unverified until 2026-12-02** — the bench had never
+    run, and its Belebele reader targeted a schema that does not exist while
+    the protocol's "XNLI-fil" dataset has no Filipino config. Fixed in code
+    (`build_belebele` real schema; NLI slot recorded UNAVAILABLE pending the
+    Batayan integration); the frozen protocol doc needs the same correction.
    confirmation run.

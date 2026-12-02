@@ -18,9 +18,17 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Lint
         run: |
-          python -m pip install --quiet pyflakes
+          python -m pip install --quiet pyflakes ruff
           python -m compileall -q kislap tests scripts
           python -m pyflakes kislap tests scripts
+      # ruff is CI-only: it is a Rust binary with no Termux/Android wheel, so
+      # the on-device gate stays pyflakes (scripts/check.sh). The rules come
+      # from the [tool.ruff] section of pyproject.toml. Non-blocking for now —
+      # the codebase predates ruff and the I/UP/B rules will have findings;
+      # fix those, then drop continue-on-error.
+      - name: Ruff (advisory)
+        continue-on-error: true
+        run: python -m ruff check kislap tests scripts
       - name: Unit tests
         run: python -m unittest discover -s tests -v
       - name: Smoke
