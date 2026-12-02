@@ -31,9 +31,12 @@ This file is the checklist view of the same plan.
 - [x] Self-test kernel: **22/22 on Tesla T4** (torch 2.11.0+cu130) — includes the
       C3 full-forward parity, C4 softcap and the new I1 checkpoint-roundtrip check;
       H1 now verifies the shipping bpe32k tokenizer
-- [ ] **Resume smoke**: `resume_smoke` kernel continues the published pilot v2
-      checkpoint (HF `Caasiyatnilab/kislap-pilot`, 554 MB) for 3 steps through
-      the real `--resume` path — run once the checkpoint upload completes
+- [x] **Resume smoke**: the published pilot v2 checkpoint (HF
+      `Caasiyatnilab/kislap-pilot`, 554 MB, sha-pinned) downloaded inside the
+      kernel, rebuilt its config from the artifact, and continued training
+      three steps through the real `--resume` path — `resumed_at: 300`,
+      finite post-resume losses (24.78 → 24.55 on a random-token toy shard),
+      clean finish. The audit's last open training-loop claim is closed.
 - [x] Architecture upgrades adopted (ADR 0004) + ablation ladder generator
 - [x] Tokenizer loss bake-off run: **bpe64k wins by 2.78%** → ADR 0005 (provisional)
 - [x] **Parameter-parity confirmation** of the tokenizer (equal budget, stratified val) —

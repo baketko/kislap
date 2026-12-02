@@ -51,7 +51,10 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
   `2b981143…`), and the kernel downloads it, rebuilds the config from the
   artifact itself, and continues training three steps past the saved step
   through pretrain.py's real `--resume` path — asserting the `resumed`
-  event, finite post-resume loss and a clean finish.
+  event, finite post-resume loss and a clean finish. **Ran green on T4:
+  `RESUME_SMOKE_OK` — resumed_at 300, ran_to 303, losses finite
+  (24.78 → 24.55 on a random-token shard), optimizer and RNG state
+  restored.**
 - **Spec-review round (2026-12-02):** CHANGELOG de-duplicated (the
   Session/console-auth blocks existed ×3 — every stale entry kept exactly
   once, verified against the pre-edit file), `docs/AUDIT.md` risk list
