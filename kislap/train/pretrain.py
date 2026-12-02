@@ -13,6 +13,7 @@ Run (on Kaggle):  python pretrain.py --data-dir /kaggle/input/... --out-dir /kag
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -188,29 +189,86 @@ def _config_from_args(args) -> KislapConfig:
     return cfg
 
 
-def train(args) -> int:
+def _ddp_worker(rank: int, world_size: int, args) -> int:
+    """mp.spawn adapter: spawn calls fn(rank, *args) — keep the public
+    ``train(args, ...)`` signature untouched for the single-GPU path. This
+    MUST be module-level: spawn pickles the callable by reference, and a
+    nested function cannot be pickled."""
+    return train(args, rank=rank, world_size=world_size)
+
+
+def train(args, rank: int = 0, world_size: int = 1) -> int:
+    """One training run. Single-GPU by default; with world_size > 1 this is
+    one DDP worker (called via torch.multiprocessing.spawn from main()).
+
+    DDP contract (docs-verified):
+    - the FORWARD and BACKWARD of every micro-step except the last of an
+      accumulation group run inside ``ddp.no_sync()`` — gradients accumulate
+      locally and the all-reduce happens on the group's final backward;
+    - GradScaler: one ``unscale_`` → clip → ``step`` → ``update`` per
+      effective batch, scale constant while accumulating (amp_examples);
+    - the non-finite-loss guard is all-reduced (MAX) so all ranks skip or
+      abort together — per-rank batches differ, so a local-only skip would
+      silently fork the optimizer states;
+    - rank 0 owns checkpoints, eval and logging; DDP broadcasts rank-0
+      weights at construction, so a resumed rank-0 checkpoint reaches every
+      rank; per-rank loader streams use ``seed + rank`` (independent random
+      windows; the loader-RNG restore is a single-stream concept and is
+      skipped when world_size > 1).
+    """
     if torch is None:
         raise RuntimeError("torch is required to train")
     from kislap.train.model_torch import KislapTorch
 
+    ddp_on = world_size > 1
+    if ddp_on:
+        import torch.distributed as dist
+
+        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+        os.environ.setdefault("MASTER_PORT", "29517")
+        dist.init_process_group(
+            "nccl", rank=rank, world_size=world_size, init_method="env://"
+        )
     torch.manual_seed(args.seed)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = f"cuda:{rank}" if ddp_on else (
+        "cuda" if torch.cuda.is_available() else "cpu"
+    )
     cfg = _config_from_args(args)
     out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if rank == 0:
+        out_dir.mkdir(parents=True, exist_ok=True)
 
-    model = KislapTorch(cfg, grad_checkpointing=args.grad_checkpointing).to(device)
+    bare = KislapTorch(cfg, grad_checkpointing=args.grad_checkpointing).to(device)
     if getattr(args, "logit_budget", 0):
-        model.logit_budget = int(args.logit_budget)
-    n_params = model.num_params()
-    print(json.dumps({"event": "model", "params": n_params, "device": device,
-                      "config": asdict(cfg)}), flush=True)
+        bare.logit_budget = int(args.logit_budget)
+    if getattr(args, "compile", False):
+        # Compile BEFORE the DDP wrap (documented PyTorch order). The compiled
+        # wrapper is used only for forward calls; state_dict/num_params come
+        # from `bare` (an OptimizedModule prefixes its keys with _orig_mod).
+        # The chunked loss's variable tail chunk recompiles per shape: raise
+        # the cache limit so a long run does not hit the default ceiling.
+        import torch._dynamo
 
-    muon, adamw = model.configure_optimizers(
+        torch._dynamo.config.cache_size_limit = 16
+        bare = torch.compile(bare)
+    model = bare
+    if ddp_on:
+        model = torch.nn.parallel.DistributedDataParallel(
+            bare, device_ids=[rank]
+        )
+    # bare may now be an OptimizedModule wrapper: keep an uncompiled handle
+    # for state_dict()/num_params() so checkpoints stay key-stable.
+    params_host = getattr(bare, "_orig_mod", bare)
+    n_params = params_host.num_params()
+    if rank == 0:
+        print(json.dumps({"event": "model", "params": n_params, "device": device,
+                          "config": asdict(cfg)}), flush=True)
+
+    muon, adamw = params_host.configure_optimizers(
         lr_matrix=args.lr_matrix, lr_other=args.lr_other, weight_decay=args.weight_decay
     )
-    use_fp16 = device == "cuda" and not args.bf16
-    if args.bf16 and device == "cuda" and not torch.cuda.is_bf16_supported():
+    use_fp16 = device.startswith("cuda") and not args.bf16
+    if args.bf16 and device.startswith("cuda") and not torch.cuda.is_bf16_supported():
         # T4 (sm_75) has no native bf16: PyTorch would silently emulate it
         # (or fail) and the run would be slow at best, wrong at worst.
         raise RuntimeError(
@@ -218,9 +276,12 @@ def train(args) -> int:
             f"({torch.cuda.get_device_name(0)}). Drop --bf16 for fp16 AMP."
         )
     amp_dtype = torch.bfloat16 if args.bf16 else torch.float16
-    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
+    scaler = torch.amp.GradScaler(device.split(":")[0], enabled=use_fp16)
 
-    loader = ShardLoader(args.data_dir, args.seq_len, seed=args.seed)
+    # Per-rank data streams: with world_size > 1 each rank samples its own
+    # random windows (seed + rank); the streams are independent, and the DDP
+    # all-reduce averages their gradients exactly like a bigger batch.
+    loader = ShardLoader(args.data_dir, args.seq_len, seed=args.seed + rank)
     if args.val_batches:
         val_loader = ShardLoader(
             args.val_data_dir or args.data_dir, args.seq_len, seed=args.seed + 991
@@ -242,8 +303,9 @@ def train(args) -> int:
             # Refuse rather than silently train from scratch: the next save
             # would overwrite the other variant's checkpoint, and the log
             # would still look like a successful run.
-            print(json.dumps({"event": "resume_refused", "reason": "config mismatch",
-                              "fields": diff}), flush=True)
+            if rank == 0:
+                print(json.dumps({"event": "resume_refused", "reason": "config mismatch",
+                                  "fields": diff}), flush=True)
             if not getattr(args, "force_restart", False):
                 print(
                     "refusing to train: a mismatched checkpoint would be overwritten.\n"
@@ -251,47 +313,53 @@ def train(args) -> int:
                     flush=True,
                 )
                 return 2
-            print(json.dumps({"event": "restart_forced", "fields": diff}), flush=True)
+            if rank == 0:
+                print(json.dumps({"event": "restart_forced", "fields": diff}), flush=True)
         else:
-            model.load_state_dict(state["model"])
+            params_host.load_state_dict(state["model"])
             muon.load_state_dict(state["muon"])
             adamw.load_state_dict(state["adamw"])
             scaler.load_state_dict(state["scaler"])
             start_step = int(state["step"])
             tokens_seen = int(state.get("tokens", 0))
             # Restore the data stream too: without the RNG state a resumed run
-            # replays the exact windows the first run saw.
+            # replays the exact windows the first run saw. DDP workers keep
+            # their own per-rank streams (seed + rank) — restoring rank 0's
+            # stream to every rank would make them all read the same windows.
             rng_state = state.get("rng") or {}
             try:
-                if rng_state.get("numpy"):
+                if rng_state.get("numpy") and world_size == 1:
                     loader.rng.bit_generator.state = rng_state["numpy"]
                 if rng_state.get("torch") is not None:
                     torch.set_rng_state(rng_state["torch"].cpu())
-                if device == "cuda" and rng_state.get("cuda"):
+                if device.startswith("cuda") and rng_state.get("cuda"):
                     torch.cuda.set_rng_state_all([s.cpu() for s in rng_state["cuda"]])
             except Exception as e:  # noqa: BLE001
                 print(json.dumps({"event": "rng_restore_failed", "error": str(e)}), flush=True)
-            print(json.dumps({"event": "resumed", "step": start_step}), flush=True)
+            if rank == 0:
+                print(json.dumps({"event": "resumed", "step": start_step}), flush=True)
 
     tokens_at_start = tokens_seen
-    print(
-        json.dumps(
-            {
-                "event": "start",
-                "preset": cfg.name,
-                "params": cfg.param_count(),
-                "device": device,
-                "amp": "fp16" if use_fp16 else ("bf16" if args.bf16 else "fp32"),
-                "bundle_sha": os.environ.get("KISLAP_BUNDLE_SHA", ""),
-                "bundle_version": os.environ.get("KISLAP_BUNDLE_VERSION", ""),
-            }
-        ),
-        flush=True,
-    )
+    if rank == 0:
+        print(
+            json.dumps(
+                {
+                    "event": "start",
+                    "preset": cfg.name,
+                    "params": cfg.param_count(),
+                    "device": device,
+                    "amp": "fp16" if use_fp16 else ("bf16" if args.bf16 else "fp32"),
+                    "world_size": world_size,
+                    "bundle_sha": os.environ.get("KISLAP_BUNDLE_SHA", ""),
+                    "bundle_version": os.environ.get("KISLAP_BUNDLE_VERSION", ""),
+                }
+            ),
+            flush=True,
+        )
 
     def save(step: int) -> None:
         state = {
-            "model": model.state_dict(),
+            "model": params_host.state_dict(),
             "muon": muon.state_dict(),
             "adamw": adamw.state_dict(),
             "scaler": scaler.state_dict(),
@@ -329,15 +397,34 @@ def train(args) -> int:
         muon.zero_grad(set_to_none=True)
         adamw.zero_grad(set_to_none=True)
         loss_sum = 0.0
-        for _ in range(args.grad_accum):
+        for micro in range(args.grad_accum):
             x, y = loader.batch(args.batch_size, device)
-            with torch.autocast(device_type=device, dtype=amp_dtype, enabled=use_fp16 or args.bf16):
-                _, raw_loss = model(x, y)
-            loss = raw_loss / args.grad_accum
-            scaler.scale(loss).backward()
+            # no_sync() covers the forward AND the backward (docs): gradients
+            # accumulate locally; the group's last micro-step syncs.
+            last_micro = micro == args.grad_accum - 1
+            ctx = (model.no_sync()
+                   if (ddp_on and not last_micro) else contextlib.nullcontext())
+            with ctx:
+                with torch.autocast(device_type=device, dtype=amp_dtype,
+                                    enabled=use_fp16 or args.bf16):
+                    _, raw_loss = model(x, y)
+                loss = raw_loss / args.grad_accum
+                scaler.scale(loss).backward()
             # log the un-scaled-by-accumulation loss so train/val are comparable
             loss_sum += float(raw_loss.detach())
-        if not math.isfinite(loss_sum):
+        if ddp_on:
+            # Per-rank batches differ: one rank's non-finite loss must stop
+            # EVERY rank, or the optimizer states silently fork.
+            import torch.distributed as dist
+
+            flag = torch.tensor(
+                0.0 if math.isfinite(loss_sum) else 1.0, device=device
+            )
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+            loss_bad = flag.item() > 0
+        else:
+            loss_bad = not math.isfinite(loss_sum)
+        if loss_bad:
             # A non-finite *loss* is not the GradScaler's normal overflow case
             # (that is inf grads with a finite loss, and the skipped step is
             # the fix). This means the forward pass itself blew up, so the run
@@ -345,14 +432,16 @@ def train(args) -> int:
             # checkpoint (audit N15 / K10). One bad step is tolerated so a
             # single anomalous batch cannot kill a healthy run.
             nonfinite += 1
-            print(json.dumps({"event": "nonfinite", "step": step + 1,
-                              "streak": nonfinite}), flush=True)
+            if rank == 0:
+                print(json.dumps({"event": "nonfinite", "step": step + 1,
+                                  "streak": nonfinite}), flush=True)
             muon.zero_grad(set_to_none=True)
             adamw.zero_grad(set_to_none=True)
             scaler.update()
             if nonfinite_action(nonfinite, args.max_nonfinite) == "abort":
-                print(json.dumps({"event": "abort", "reason": "non-finite loss",
-                                  "step": step + 1, "streak": nonfinite}), flush=True)
+                if rank == 0:
+                    print(json.dumps({"event": "abort", "reason": "non-finite loss",
+                                      "step": step + 1, "streak": nonfinite}), flush=True)
                 return 4
             # Retry the step: no update happened, so neither the step counter
             # nor tokens_seen may advance — the dead batch used to burn the
@@ -368,7 +457,7 @@ def train(args) -> int:
 
         step += 1
         tokens_seen += micro * args.grad_accum
-        if step % args.log_every == 0 or step == start_step + 1:
+        if rank == 0 and (step % args.log_every == 0 or step == start_step + 1):
             elapsed = time.monotonic() - t0
             print(
                 json.dumps(
@@ -385,8 +474,9 @@ def train(args) -> int:
                 ),
                 flush=True,
             )
-        if val_loader is not None and (step % args.eval_every == 0 or step == args.steps):
-            model.eval()
+        if (val_loader is not None and rank == 0
+                and (step % args.eval_every == 0 or step == args.steps)):
+            bare.eval()
             # Same val windows at every eval: without this, model-vs-model and
             # tokenizer-vs-tokenizer comparisons are pure noise.
             val_loader.rng = np.random.default_rng(args.seed + 991)
@@ -397,7 +487,7 @@ def train(args) -> int:
                     with torch.autocast(device_type=device, dtype=amp_dtype, enabled=use_fp16 or args.bf16):
                         _, vl = model(x, y)
                     losses.append(float(vl))
-            model.train()
+            bare.train()
             val_loss = sum(losses) / len(losses)
             if not math.isfinite(val_loss):
                 # Same rule as the training loss: a non-finite validation loss
@@ -411,11 +501,17 @@ def train(args) -> int:
                     bits_per_byte(val_loss, args.bytes_per_token), 4
                 )
             print(json.dumps(payload), flush=True)
-        if step % args.save_every == 0 or step == args.steps:
+        if rank == 0 and (step % args.save_every == 0 or step == args.steps):
             save(step)
             print(json.dumps({"event": "ckpt", "step": step}), flush=True)
 
-    print(json.dumps({"event": "done", "steps": step, "tokens": tokens_seen}), flush=True)
+    if rank == 0:
+        print(json.dumps({"event": "done", "steps": step, "tokens": tokens_seen}),
+              flush=True)
+    if ddp_on:
+        import torch.distributed as dist
+
+        dist.destroy_process_group()
     return 0
 
 
@@ -447,6 +543,12 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--batch-size", type=int, default=8, help="per-device micro batch")
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--grad-checkpointing", action="store_true")
+    parser.add_argument("--ddp", action="store_true",
+                        help="train across every visible CUDA GPU "
+                             "(torch.multiprocessing.spawn; needs NCCL)")
+    parser.add_argument("--compile", action="store_true",
+                        help="torch.compile the model (T4-verified in the "
+                             "selftest before the big run; optimizers stay eager)")
     parser.add_argument("--logit-budget", type=int, default=0,
                         help="bytes of fp32 logits per loss chunk (0 = 32 MB default); "
                              "bigger = fewer matmuls, more peak memory")
@@ -471,6 +573,19 @@ def main(argv: Optional[list] = None) -> int:
                         help="train from scratch even if an existing checkpoint has a "
                              "different config (it will be overwritten)")
     args = parser.parse_args(argv)
+    if args.ddp:
+        if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+            print(json.dumps({"event": "ddp_unavailable",
+                              "gpus": torch.cuda.device_count()
+                              if torch.cuda.is_available() else 0,
+                              "action": "single-GPU fallback"}), flush=True)
+            return train(args)
+        world_size = torch.cuda.device_count()
+        # torch.multiprocessing.spawn: notebook/kernel-safe (no torchrun
+        # launcher needed). args is an argparse.Namespace — picklable.
+        torch.multiprocessing.spawn(_ddp_worker, args=(world_size, args),
+                                    nprocs=world_size, join=True)
+        return 0
     return train(args)
 
 
