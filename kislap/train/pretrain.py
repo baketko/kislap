@@ -54,15 +54,28 @@ def wsd_lr(
     return base_lr * (1.0 - t) + base_lr * final_frac * t
 
 
+def _normalize(value):
+    """JSON round-trips turn tuples into lists — a config rebuilt from
+    ``--config-json`` must compare equal to the same config as saved in a
+    checkpoint (``layer_pattern`` is a tuple in memory, a list on disk).
+    """
+    if isinstance(value, (list, tuple)):
+        return [_normalize(v) for v in value]
+    return value
+
+
 def config_mismatches(saved: dict, current: dict) -> list:
     """Config fields that differ between a checkpoint and the current run.
 
     Resuming an ablation from another variant's weights is a silent way to
     waste GPU hours and to publish a meaningless comparison, so the loop
-    refuses to resume unless the configs match exactly.
+    refuses to resume unless the configs match exactly. Comparison is
+    tuple/list-normalized: a preset-built config (tuples) and the same
+    config from JSON (lists) are the same config, not a resume refusal.
     """
     keys = set(saved) | set(current)
-    return sorted(k for k in keys if saved.get(k) != current.get(k))
+    return sorted(k for k in keys
+                  if _normalize(saved.get(k)) != _normalize(current.get(k)))
 
 
 def nonfinite_action(streak: int, limit: int) -> str:

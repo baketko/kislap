@@ -217,6 +217,14 @@ def main() -> int:
         log(event="fatal", error="eval shingle index is empty — "
                                  "refusing to build an uncontaminated corpus blind")
         return 2
+    # Hot path: per-document probing with the vectorised hash (the stdlib
+    # reference proved equal just above). Pure-Python shingling of every
+    # training document would cost hours at 1B tokens; numpy costs minutes.
+    eval_hash_set = set(eval_index.hashes)
+
+    def doc_contaminated(ids) -> bool:
+        return any(int(h) in eval_hash_set
+                   for h in _np_shingle_hashes(ids).tolist())
 
     quotas = resolve_quotas(MIX, TARGET_TOKENS, VAL_TOKENS)
     eos_id = tok.token_to_id("<|eos|>")
@@ -299,7 +307,7 @@ def main() -> int:
                 src["val_open"] = False
             if src["got"] >= src["quota"]:
                 break
-            if len(ids) >= NGRAM and eval_index.contaminated(ids):
+            if len(ids) >= NGRAM and doc_contaminated(ids):
                 src["contaminated"] += 1
                 continue
             add_ids(ids)
@@ -323,7 +331,15 @@ def main() -> int:
             interleaver.retire(i)
             continue
         before = src["got"]
-        draw_batch(src)
+        try:
+            draw_batch(src)
+        except Exception as e:  # noqa: BLE001
+            # A stream that dies mid-read is the old fail-loud rule: the
+            # corpus would silently lose a language, so the kernel fails —
+            # but with the structured fatal event, not a bare traceback.
+            log(event="fatal", reason="source_failed", dataset=src["dataset"],
+                config=src["config"], error=f"{type(e).__name__}: {e}")
+            return 2
         # credit the *delta*: the scheduler weighs remaining quota, and
         # crediting the cumulative total would zero a source after one batch.
         interleaver.credit(i, src["got"] - before)

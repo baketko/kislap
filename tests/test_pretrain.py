@@ -103,6 +103,28 @@ class TestConfigMismatches(unittest.TestCase):
 
         self.assertEqual(config_mismatches({}, {}), [])
 
+    def test_tuple_vs_list_from_json_roundtrip_matches(self):
+        # A config rebuilt from JSON holds lists where Python held tuples
+        # (layer_pattern is the live case). _config_from_args coerces the
+        # known fields back, but the guard itself must not false-positive on
+        # the representation — one new tuple field must not silently break
+        # every resume.
+        from kislap.train.pretrain import config_mismatches
+
+        saved = {"layer_pattern": ("local", "local", "global")}
+        current = {"layer_pattern": ["local", "local", "global"]}
+        self.assertEqual(config_mismatches(saved, current), [])
+
+    def test_nested_tuple_list_matches(self):
+        from kislap.train.pretrain import config_mismatches
+
+        saved = {"rows": [(1, 2), (3, 4)]}
+        current = {"rows": [[1, 2], [3, 4]]}
+        self.assertEqual(config_mismatches(saved, current), [])
+        # a real difference inside the nesting is still caught
+        current2 = {"rows": [[1, 2], [3, 5]]}
+        self.assertEqual(config_mismatches(saved, current2), ["rows"])
+
 
 class TestNonFinitePolicy(unittest.TestCase):
     """N15/K10: a dead forward pass must stop the run, not burn quota."""

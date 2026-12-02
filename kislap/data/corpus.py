@@ -52,6 +52,12 @@ class ShingleSet:
     def __len__(self) -> int:
         return len(self._hashes)
 
+    @property
+    def hashes(self) -> set:
+        """The raw hash set — for kernels that probe with a faster
+        (vectorised) implementation of the same hash function."""
+        return self._hashes
+
     def add_ids(self, ids: Sequence[int]) -> None:
         self._hashes.update(shingle_hashes(ids, self.n))
 
