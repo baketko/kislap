@@ -8,6 +8,11 @@
 # Protocol + anti-gaming rules: docs/audit/06-bench.md (frozen 2026-11-25).
 # Every score published without a decontamination count is not a result.
 #
+# Requires the kislap.data.corpus bundle (the stdlib shingle-hash reference
+# the equivalence assert pins to):
+#   python3 scripts/kaggle_run.py bench --gpu \
+#     --bundle kislap/config.py,kislap/data/corpus.py,kislap/train/model_torch.py
+#
 # Inputs (Kaggle datasets attached via --kernel-source):
 #   /kaggle/input/<...>/latest.pt     the checkpoint (pretrain.py's format:
 #                                     {"model", "muon", "adamw", "scaler",
@@ -237,6 +242,12 @@ def _shingle_hashes(ids, n=NGRAM):
     Polynomial hash h[i] = sum_j a[i+j] * base**(n-1-j) mod 2**64. Computed
     with n vectorised multiply-adds, not a Python loop: the training corpus is
     ~1e9 tokens and a Python loop over that would take hours.
+
+    This is one of TWO numpy copies of the same definition (the corpus
+    builder's decontamination probe is the other), both pinned to the stdlib
+    reference in kislap/data/corpus.shingle_hashes: main() asserts the
+    equivalence on this machine at start-up, so a drift in either copy fails
+    the run instead of silently scoring against a different corpus hash.
     """
     a = np.asarray(ids, dtype=np.uint64)
     length = len(a) - n + 1
@@ -247,6 +258,28 @@ def _shingle_hashes(ids, n=NGRAM):
     for j in range(n):
         out = out * base + a[j : j + length]
     return out
+
+
+def check_hash_equivalence(rng) -> None:
+    """This kernel's numpy hash must equal the stdlib reference.
+
+    The bench decontaminates its eval items against the training shards with
+    THIS hash; the corpus builder decontaminated the corpus with its own
+    numpy copy, pinned to the stdlib reference. If the two numpy copies ever
+    drift, the bench would probe with a different hash than the corpus was
+    cleaned with — the decontamination counts would be silently meaningless.
+    """
+    from kislap.data.corpus import shingle_hashes
+
+    for trial in range(8):
+        length = int(rng.integers(0, 600))
+        ids = [int(x) for x in rng.integers(0, 1 << 16, size=length)]
+        want = shingle_hashes(ids)
+        got = _shingle_hashes(ids).tolist()
+        assert got == want, (
+            f"shingle hash divergence (bench numpy vs stdlib) on trial {trial}: "
+            f"{len(got)} vs {len(want)} hashes"
+        )
 
 
 def decontaminate(texts, train_shards, tok, n=NGRAM, chunk=1_000_000):
@@ -326,6 +359,13 @@ def main() -> int:
     t0 = time.time()
     device = "cuda" if torch.cuda.is_available() else "cpu"
     log(event="start", torch=torch.__version__, device=device)
+
+    # Pin the decontamination hash to the stdlib reference before scoring
+    # anything (see check_hash_equivalence — the corpus builder runs the same
+    # assert, so both sides of the "bench should find ~zero" guarantee are
+    # machine-checked on the machine that runs them).
+    check_hash_equivalence(np.random.default_rng(SEED))
+    log(event="hash_equivalence_ok", ngram=NGRAM)
 
     ckpt = find_checkpoint()
     if not ckpt:
