@@ -283,6 +283,7 @@ if torch is not None:
             if not cfg.tie_embeddings:
                 self.lm_head = nn.Linear(cfg.dim, cfg.vocab_size, bias=False)
             self._rope_cache: dict = {}
+            self._mask_cache: dict = {}
             self.apply(self._init_weights)
             if cfg.zero_init_residual:
                 # Start every block as an identity map. The residual stream is
@@ -313,13 +314,24 @@ if torch is not None:
             return self._rope_cache[key]
 
         def _masks(self, seq_len: int, device):
-            needed = {}
-            for kind in self.cfg.layer_types():
-                if kind not in needed:
-                    needed[kind] = build_attention_mask(
-                        seq_len, kind, self.cfg.local_window, device
-                    )
-            return needed
+            # Bounded cache: `_masks` runs on every forward call, and a fresh
+            # (T, T) bool per kind per step is pure allocation waste (8 MB per
+            # step at T=2048; unbounded at the 32k/64k context stages). Same
+            # pattern as the RoPE cache.
+            key = (seq_len, device)
+            cached = self._mask_cache.get(key)
+            if cached is None:
+                needed = {}
+                for kind in self.cfg.layer_types():
+                    if kind not in needed:
+                        needed[kind] = build_attention_mask(
+                            seq_len, kind, self.cfg.local_window, device
+                        )
+                if len(self._mask_cache) >= 8:
+                    self._mask_cache.clear()
+                self._mask_cache[key] = needed
+                cached = needed
+            return cached
 
         def forward(self, idx, targets: Optional[object] = None, return_logits: bool = False):
             cfg = self.cfg
