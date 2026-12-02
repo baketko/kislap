@@ -34,7 +34,7 @@ Start with [`docs/README.md`](docs/README.md) — the documentation index.
 - **Name:** Kislap (`Kislap 1 Nano` first; `Kislap 1 Mini` ~600M later)
 - **Architecture:** dim 1024, 20 layers, 16 heads / 4 KV, head_dim 64, SwiGLU, RMSNorm,
   QK-norm, RoPE (theta 1e6) + NoPE every 4th layer, 3 local (w=2048) : 1 global attention,
-  tied embeddings, 48k vocab, 64k max context (staged: 4k → 8k → 32k → 64k)
+  tied embeddings, 32k vocab (ADR 0006), 64k max context (staged: 4k → 8k → 32k → 64k)
 - **Budgets:** ~20B tokens on free T4 tiers (Kaggle + Colab); tokenizer/data recipes tested
   on a 50M pilot first
 - **Training philosophy:** ablation ladder on the pilot; winners ship in Nano

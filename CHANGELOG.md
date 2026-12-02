@@ -37,6 +37,68 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
   full-forward oracle.
 
 ### Fixed
+- **Tokenizer bake-off val split is seeded-shuffled (P12 gap).** The deciding
+  ADR 0006 experiment (`kernels/tokenizer_loss`) took validation from the head
+  of each source stream — the exact order-bias the audit fixed in
+  `pilot_data` and `tokenizer_bakeoff` had survived in the one kernel whose
+  verdict everything downstream depends on. Groups are now shuffled per group
+  with `random.Random(1337)` before the val/train split. A shuffled
+  re-confirmation run is required before the 1B-token corpus build; ADR 0006
+  stays accepted until it says otherwise.
+- **Parity evidence moved to the shipping bpe32k tokenizer.** The parity
+  kernel and `tests/fixtures/tokenizer_parity.json` pinned the superseded
+  bpe48k file, leaving the loader the corpus will actually use unproven. The
+  kernel now pins `bpe32k.json` (sha256 `5e8267ac…`), and the fixture test
+  flags a stale fixture instead of comparing unknowns. New CJK-numeral probes
+  (第五章 / 〇 / 壹…) pin the `isnumeric`-vs-`\p{N}` class: Python accepts
+  Numeric_Type=Numeric hanzi Rust does not, and the splitter's letter-first
+  class order is now proven, not assumed; the wrong "isnumeric is precisely
+  Nd/Nl/No" docstring claim is corrected. *Re-run live: v2 of the parity
+  kernel passed 27/27 probes on Kaggle and the regenerated fixture is
+  installed — the on-device loader now has parity evidence for the exact
+  tokenizer the corpus will use.*
+- **Range-resume can no longer splice two different files (found live).** The
+  output downloader resumed from a local file's size assuming it was a prefix
+  of the same remote file; a same-named but older output (the v1 bpe48k
+  parity fixture) made the v2 download append the new file's tail onto the
+  old file's body — silent corruption. A 64 KiB head comparison now guards
+  every resume; any mismatch or probe failure falls back to a fresh download.
+  Genuine partials still resume (tests pin both behaviors).
+- **`torch.load` hardened to `weights_only=True`** at both checkpoint loads
+  (pretrain resume + bench). The checkpoint format holds tensors and
+  primitives only (the numpy PCG64 state is plain ints), so the safe
+  unpickler covers everything and a hostile `.pt` under `/kaggle/input` can
+  no longer execute code.
+- **bench tokenizer inference is fatal for unknown vocabularies** (was: a
+  silent fallback to bpe48k — the A32 failure class pilot_train refuses).
+- **bench `sha256_file` dead `limit` branch removed** (`h.hexdigest()` was
+  always truthy; no caller passed a limit).
+- **`mask_key` no longer leaks key material**: it showed the first 9
+  characters, i.e. 3 secret characters past the constant `nvapi-` prefix;
+  now it shows the prefix plus the last 4 only.
+- **Skipped non-finite steps no longer advance the step counter** — a dead
+  batch used to burn the step budget and shift the WSD schedule while doing
+  no learning; the step is now retried.
+- **RoPE caches are bounded** (torch: 16 entries; reference: 8) — varied
+  sequence lengths no longer grow them without limit.
+- **chmod failures now warn loudly** in the vault and the Kaggle token
+  install (0600/0700 are best-effort on FUSE filesystems; "no silent
+  success").
+- Dead code removed (`config.LayerKind` alias, unused Makefile `KERNELS`
+  variable), `.gitignore` added, README/ROADMAP synced with ADR 0006 and
+  pilot v2, config docstring unified on the Buntuan naming convention.
+- **Selftest: new `I1_checkpoint_roundtrip` check + H1 moved to bpe32k.** The
+  hardware gate now pins the save/resume format under the safe unpickler
+  (tensors + plain-int RNG states, restored into a live numpy Generator) —
+  the exact path the `weights_only` change touches — and verifies the
+  shipping 32k tokenizer instead of the superseded 64k file.
+  **22/22 on Tesla T4** (first C3/C4 hardware run: C4 itself was broken — it
+  called `model(x, y)` expecting logits, but that contract returns
+  `(None, loss)` unless `return_logits=True`; fixed and re-run green).
+- **Downloader: HTTP 416 on resume now falls back to a fresh download**
+  instead of giving up (an errored kernel run produces less output than the
+  previous version, so the stale local file is larger than the remote —
+  found live when the selftest log refused to download).
 - **Console authentication (security audit S1/A34).** The local API had no
   authentication; any app on the phone could overwrite or delete credentials.
   Every `/api/*` call now requires a per-launch token (`X-Kislap-Token`,

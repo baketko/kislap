@@ -272,5 +272,110 @@ class TestFetchRetries(unittest.TestCase):
             server.server_close()
 
 
+class _RangeHandler(BaseHTTPRequestHandler):
+    """Serves one blob with Range support; records every Range header seen."""
+
+    blob = b""
+    ranges = []
+
+    def log_message(self, *args):  # quiet
+        return
+
+    def do_GET(self):
+        rng = self.headers.get("Range")
+        _RangeHandler.ranges.append(rng)
+        data = _RangeHandler.blob
+        if rng and rng.startswith("bytes="):
+            start_s, _, end_s = rng[6:].partition("-")
+            start = int(start_s)
+            end = int(end_s) if end_s else len(data) - 1
+            if start >= len(data):
+                # mirrors real servers: a range past the end is unsatisfiable
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{len(data)}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            part = data[start:end + 1]
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+            self.send_header("Content-Length", str(len(part)))
+        else:
+            part = data
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Type", "application/octet-stream")
+        self.end_headers()
+        self.wfile.write(part)
+
+
+class TestResumeSafety(unittest.TestCase):
+    """Range-resume must never splice two different files (found live when a
+    v2 parity fixture downloaded onto a same-named v1 file and the tail of
+    the new file was appended to the old one — silent corruption)."""
+
+    def setUp(self):
+        _RangeHandler.ranges = []
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.api = KaggleApi(
+            token=TOKEN,
+            base_url=f"http://127.0.0.1:{self.server.server_port}",
+            max_retries=2,
+            retry_base_delay=0.01,
+            timeout=5,
+        )
+        self.tmp = make_tmp()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        clean_tmp(self.tmp)
+
+    def _url(self):
+        return f"http://127.0.0.1:{self.server.server_port}/blob"
+
+    def test_same_name_different_content_is_not_spliced(self):
+        remote = bytes(range(256)) * 768  # 192 KiB, distinct from the stale file
+        _RangeHandler.blob = remote
+        path = os.path.join(self.tmp, "parity.json")
+        with open(path, "wb") as fh:
+            fh.write(b"OLD-VERSION-CONTENT" * 900)  # 16.2 KiB complete old file
+        self.api._download_file(self._url(), path)
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), remote)
+
+    def test_true_partial_still_resumes(self):
+        remote = bytes(range(256)) * 768
+        _RangeHandler.blob = remote
+        path = os.path.join(self.tmp, "latest.pt")
+        with open(path, "wb") as fh:
+            fh.write(remote[: len(remote) // 2])  # genuine partial download
+        self.api._download_file(self._url(), path)
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), remote)
+        # the main request must have resumed, not restarted: a Range header
+        # for the second half is in the log (head probes use bytes=0-…).
+        resume_calls = [r for r in _RangeHandler.ranges
+                        if r and r.startswith("bytes=")
+                        and not r.startswith("bytes=0-")]
+        self.assertTrue(resume_calls, f"no resume request seen: {_RangeHandler.ranges}")
+
+    def test_oversized_local_falls_back_to_fresh_on_416(self):
+        # Head matches (same first 64 KiB) but the local file is larger than
+        # the remote: the resume request gets 416, and the downloader must
+        # retry fresh instead of giving up (found live when an errored kernel
+        # produced less output than the previous version had).
+        head = bytes(range(256)) * 256  # 64 KiB
+        remote = head + b"tail-only-in-new-version" * 100
+        _RangeHandler.blob = remote
+        path = os.path.join(self.tmp, "selftest.md")
+        with open(path, "wb") as fh:
+            fh.write(head + b"STALE-LONGER-OLD-CONTENT" * 5000)
+        self.api._download_file(self._url(), path)
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), remote)
+
+
 if __name__ == "__main__":
     unittest.main()

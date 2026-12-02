@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import warnings
 from typing import Dict, List, Optional
 
 VAULT_DIR = os.environ.get("KISLAP_HOME") or os.path.join(os.path.expanduser("~"), ".kislap")
@@ -30,8 +31,14 @@ class Vault:
         os.makedirs(d, exist_ok=True)
         try:
             os.chmod(d, 0o700)
-        except OSError:
-            pass  # some filesystems (FUSE) refuse chmod; perms best-effort
+        except OSError as e:
+            # Some filesystems (FUSE) refuse chmod; permissions are
+            # best-effort there. Say so — a silently-open vault is worse.
+            warnings.warn(
+                f"vault directory {d!r}: chmod 0700 failed ({e}); "
+                "credentials may be readable by other apps on this filesystem",
+                stacklevel=3,
+            )
 
     def _load(self) -> dict:
         if not os.path.exists(self.path):
@@ -47,8 +54,12 @@ class Vault:
                 json.dump(data, f, indent=2, sort_keys=True)
             try:
                 os.chmod(tmp, 0o600)
-            except OSError:
-                pass
+            except OSError as e:
+                warnings.warn(
+                    f"vault file {self.path!r}: chmod 0600 failed ({e}); "
+                    "credentials may be readable by other apps on this filesystem",
+                    stacklevel=3,
+                )
             os.replace(tmp, self.path)
         finally:
             if os.path.exists(tmp):

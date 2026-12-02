@@ -2,7 +2,6 @@
 # On-device Python is stdlib-only; GPU work runs on Kaggle via scripts/kaggle_run.py.
 
 PY ?= python3
-KERNELS = smoke tokenizer_bakeoff tokenizer_loss pilot_data pilot_train selftest
 
 .PHONY: help check test lint smoke selftest tokenizers kernels clean
 

@@ -27,12 +27,21 @@ class NimError(Exception):
 
 
 def mask_key(key: str) -> str:
-    """Mask a secret for display. Never show full keys anywhere."""
+    """Mask a secret for display. Never show full keys anywhere.
+
+    Only a *known constant* prefix is echoed back (``nvapi-`` for NIM keys):
+    everything else is replaced, and at most the last 4 characters survive —
+    the usual "identify the credential" tail. The previous versions leaked
+    key material (``key[:9]`` showed 3 secret chars past ``nvapi-``; a naive
+    ``key[:6]`` would leak a character of any *other* key shape, e.g. a
+    ``KGAT_`` token).
+    """
     if not key:
         return ""
-    if len(key) <= 8:
-        return "…"
-    return key[:9] + "…"
+    prefix = "nvapi-" if key.startswith("nvapi-") else ""
+    if len(key) - len(prefix) <= 8:
+        return prefix + "…"
+    return prefix + "…" + key[-4:]
 
 
 def key_from_opencode_db(db_path: str = OPENCODE_DB) -> Optional[str]:

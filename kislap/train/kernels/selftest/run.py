@@ -15,6 +15,8 @@
 #      optimizer param groups exclude embeddings from weight decay
 #   G. uint16 shards load and shift correctly (ShardLoader)
 #   H. tokenizer roundtrip, specials are single tokens, ids fit uint16
+#   I. the save/resume checkpoint format round-trips under the safe
+#      unpickler (weights_only=True) — pretrain.py's resume path
 #
 # Exits non-zero if any check fails, and writes selftest.json/md.
 import json
@@ -24,6 +26,7 @@ import random
 import traceback
 import urllib.request
 from array import array
+from dataclasses import asdict
 
 import torch
 
@@ -326,7 +329,9 @@ def t_softcap_logits_loss_agreement():
     x, y = idx[:, :-1], idx[:, 1:]
 
     with torch.no_grad():
-        logits, loss = model(x, y)
+        # return_logits=True is the contract for "logits alongside a loss":
+        # with targets alone the model returns (None, loss) by design.
+        logits, loss = model(x, y, return_logits=True)
     manual = torch.nn.functional.cross_entropy(
         logits.reshape(-1, cfg.vocab_size), y.reshape(-1)
     )
@@ -339,9 +344,9 @@ def t_softcap_logits_loss_agreement():
     if torch.cuda.is_available():
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
             model.cfg = replace(cfg, logit_softcap=0.0)
-            raw16, _ = model(x, y)
+            raw16, _ = model(x, y, return_logits=True)
             model.cfg = cfg
-            capped16, loss16 = model(x, y)
+            capped16, loss16 = model(x, y, return_logits=True)
         expected = softcap_logits(raw16, cfg.logit_softcap)
         cap_err = float((capped16 - expected).abs().max())
         assert cap_err == 0.0, f"softcap path diverged from the helper ({cap_err})"
@@ -660,8 +665,10 @@ def t_shard_loader():
 def t_tokenizer():
     from tokenizers import Tokenizer
 
-    url = "https://huggingface.co/Caasiyatnilab/kislap-tokenizers/resolve/main/bpe64k.json"
-    path = os.path.join(WORK, "bpe64k.json")
+    # The shipping vocabulary is 32k (ADR 0006); the selftest verifies the
+    # tokenizer the corpus will actually use.
+    url = "https://huggingface.co/Caasiyatnilab/kislap-tokenizers/resolve/main/bpe32k.json"
+    path = os.path.join(WORK, "bpe32k.json")
     urllib.request.urlretrieve(url, path)
     tok = Tokenizer.from_file(path)
     text = "Kislap ay isang maliit na modelo. It prints JSON, then stops."
@@ -675,6 +682,63 @@ def t_tokenizer():
         ids = tok.encode(special).ids
         assert len(ids) == 1, f"{special} is {len(ids)} tokens: {ids}"
     return {"vocab": vocab, "chars_per_token": round(len(text) / len(enc.ids), 2)}
+
+
+# ---------------------------------------------------------------------------
+# I. checkpoint round-trip under the safe unpickler
+# ---------------------------------------------------------------------------
+
+
+def t_checkpoint_roundtrip():
+    """pretrain.py's save/resume format must survive ``weights_only=True``.
+
+    The resume path now loads with the safe unpickler so a hostile .pt under
+    /kaggle/input cannot execute code. That only works because the checkpoint
+    holds tensors, primitives and plain-int RNG state — the numpy PCG64
+    bit-generator state is ints, not arrays. This check pins that claim on
+    the hardware that actually resumes runs.
+    """
+    import numpy as np
+
+    cfg = _micro()
+    model = KislapTorch(cfg)
+    muon, adamw = model.configure_optimizers(0.01, 0.001, 0.1)
+    scaler = torch.amp.GradScaler("cpu", enabled=False)
+    data_rng = np.random.default_rng(1337)
+
+    state = {
+        "model": model.state_dict(),
+        "muon": muon.state_dict(),
+        "adamw": adamw.state_dict(),
+        "scaler": scaler.state_dict(),
+        "step": 123,
+        "tokens": 123 * 64,
+        "config": asdict(cfg),
+        "rng": {
+            "numpy": data_rng.bit_generator.state,
+            "torch": torch.get_rng_state(),
+            "cuda": None,
+        },
+    }
+    path = os.path.join(WORK, "selftest_ckpt.pt")
+    torch.save(state, path)
+    # map_location must not matter to the safe unpickler; pretrain.py resumes
+    # with weights_only=True and the same call shape.
+    loaded = torch.load(path, map_location="cpu", weights_only=True)
+    assert int(loaded["step"]) == 123
+    assert int(loaded["tokens"]) == 123 * 64
+    assert loaded["config"]["vocab_size"] == cfg.vocab_size
+    for k, v in model.state_dict().items():
+        assert torch.equal(loaded["model"][k], v), f"model state mismatch: {k}"
+    assert muon.state_dict()["param_groups"][0]["lr"] == loaded["muon"]["param_groups"][0]["lr"]
+    # the numpy bit-generator state must restore into a live Generator
+    g1 = np.random.default_rng()
+    g2 = np.random.default_rng()
+    g1.bit_generator.state = loaded["rng"]["numpy"]
+    g2.bit_generator.state = loaded["rng"]["numpy"]
+    assert int(g1.integers(0, 1 << 30)) == int(g2.integers(0, 1 << 30))
+    os.remove(path)
+    return {"step": int(loaded["step"]), "params": model.num_params()}
 
 
 # ---------------------------------------------------------------------------
@@ -701,6 +765,7 @@ CHECKS = [
     ("F4_optimizer_groups", t_optimizer_groups),
     ("G1_shard_loader", t_shard_loader),
     ("H1_tokenizer", t_tokenizer),
+    ("I1_checkpoint_roundtrip", t_checkpoint_roundtrip),
 ]
 
 

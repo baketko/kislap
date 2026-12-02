@@ -184,6 +184,29 @@ class KaggleApi:
                 time.sleep(min(1.0 * (attempt + 1), 5.0))
         raise KaggleApiError(f"download failed: {last}")
 
+    def _head_matches(self, url: str, path: str,
+                      probe_len: int = 1 << 16,
+                      timeout: Optional[float] = None) -> bool:
+        """True if the local file's head equals the remote's head.
+
+        Used to decide whether a Range-resume is safe: a local file that does
+        not share the remote's first bytes is a different file, not a partial
+        download of this one.
+        """
+        with open(path, "rb") as fh:
+            local_head = fh.read(probe_len)
+        if not local_head:
+            return False
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "kislap/0.0.1",
+                "Range": f"bytes=0-{len(local_head) - 1}",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+            return resp.read() == local_head
+
     def _download_file(self, url: str, path: str,
                        timeout: Optional[float] = None) -> str:
         """Stream a URL to ``path``, resuming if the connection drops.
@@ -192,18 +215,38 @@ class KaggleApi:
         connection: the first attempt at the 546 MB pilot checkpoint died
         with ``IncompleteRead`` after 7.7 MB. So the file is written
         incrementally and a retry asks for the **remaining bytes** with an
-        HTTP ``Range`` header. If the server ignores the range and replies
-        ``200`` (the whole body), the file is rewritten from scratch
-        rather than silently corrupted.
+        HTTP ``Range`` header. Two guards keep a resume honest:
+
+        - if the server ignores the range and replies ``200`` (the whole
+          body), the file is rewritten from scratch rather than silently
+          corrupted;
+        - before resuming, the local head is compared against the remote
+          head — a same-named but different file (an older kernel version's
+          output) is rewritten from scratch instead of spliced.
         """
         attempts = max(1, self.max_retries)
         last: Optional[Exception] = None
         for attempt in range(attempts):
             offset = os.path.getsize(path) if os.path.exists(path) else 0
-            headers = {"User-Agent": "kislap/0.0.1"}
-            if offset:
-                headers["Range"] = f"bytes={offset}-"
             try:
+                if offset:
+                    # Resuming assumes the local file is a **prefix of the
+                    # same remote file**. A stale output under the same name
+                    # (an older kernel version's parity fixture, say) is not:
+                    # Range-resuming onto it splices two different files
+                    # together — silent corruption, found live when the v2
+                    # parity download appended to the v1 fixture. A 64 KiB
+                    # head comparison is a cheap, decisive guard; any probe
+                    # problem falls back to a safe fresh download.
+                    try:
+                        prefix_ok = self._head_matches(url, path, timeout=timeout)
+                    except Exception:  # noqa: BLE001
+                        prefix_ok = False
+                    if not prefix_ok:
+                        offset = 0
+                headers = {"User-Agent": "kislap/0.0.1"}
+                if offset:
+                    headers["Range"] = f"bytes={offset}-"
                 req = urllib.request.Request(url, headers=headers)
                 with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
                     status = getattr(resp, "status", None) or resp.getcode()
@@ -229,9 +272,22 @@ class KaggleApi:
                         )
                 return path
             except urllib.error.HTTPError as e:
-                if 400 <= e.code < 500:
+                if e.code == 416:
+                    # "Requested range not satisfiable": the local file is at
+                    # least as large as the remote one — a stale same-named
+                    # output, or an errored kernel run that produced less
+                    # than the previous version. The local bytes are not a
+                    # usable resume base: delete and retry from scratch
+                    # instead of giving up on the file.
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                    last = e
+                elif 400 <= e.code < 500:
                     raise KaggleApiError(f"download failed: {e}") from e
-                last = e
+                else:
+                    last = e
             except (
                 urllib.error.URLError,
                 TimeoutError,

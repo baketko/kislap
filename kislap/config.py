@@ -1,14 +1,15 @@
 """Kislap model configuration — the single source of truth for architecture.
 
-Defaults describe **Kislap 1 Nano** as locked in the project decisions.
+Defaults describe **Buntuan 1 Nano** — the first model of the successor family
+whose reference implementation is this repo (see ``docs/MASTER_LOOP.md`` for
+the naming convention: Kislap is the family/code, Buntuan the model
+generation).
 `KislapConfig.micro()` returns a tiny config used by pure-python tests.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Tuple
-
-LayerKind = "str"
 
 SPECIAL_TOKENS = {
     "pad": "<|pad|>",

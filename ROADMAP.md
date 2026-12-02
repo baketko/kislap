@@ -28,15 +28,21 @@ This file is the checklist view of the same plan.
 - [x] **Full-forward parity** oracle↔torch (all attention kinds, GQA, QK-norm, RoPE/NoPE, both flag sets) — `selftest` C3
 - [x] Gradient checkpointing is numerically equivalent — verified (grad diff 0.0)
 - [x] fp16 + GradScaler + Muon reduce loss on a T4
-- [x] Self-test kernel: 19/19 on Tesla T4; **21 checks** now (C3 parity, C4 softcap) — T4 re-run pending
+- [x] Self-test kernel: **22/22 on Tesla T4** (torch 2.11.0+cu130) — includes the
+      C3 full-forward parity, C4 softcap and the new I1 checkpoint-roundtrip check;
+      H1 now verifies the shipping bpe32k tokenizer
 - [x] Architecture upgrades adopted (ADR 0004) + ablation ladder generator
 - [x] Tokenizer loss bake-off run: **bpe64k wins by 2.78%** → ADR 0005 (provisional)
-- [🔄] **Parameter-parity confirmation** of the tokenizer (equal budget, stratified val) — Kaggle `kislap-tokenizer-loss` v6
+- [x] **Parameter-parity confirmation** of the tokenizer (equal budget, stratified val) —
+      Kaggle `kislap-tokenizer-loss` v6: **bpe32k wins** (1.2896 < 1.3001 < 1.3078 bpb)
+      → ADR 0006. *Re-confirmation pending: the v6 val slice was a stream prefix
+      (order-biased, P12); a seeded-shuffle re-run must confirm before the 1B corpus build.*
 - [x] **First real training run**: `kislap-pilot-train` v1 — 300 steps, 19.66M tokens,
       val_loss 5.78 → 4.78, checkpoints published (report: `artifacts/kislap-pilot-train/`)
 - [x] A32 fixed: the pilot kernel can no longer train on a wrong-vocabulary corpus
-- [🔄] Pilot train v2 on the **bpe64k** corpus (the run that counts for P3)
-- [ ] 1B-token uint16 corpus tokenized with **bpe64k** (pilot_data rerun with the winning tokenizer)
+- [x] Pilot train v2 on the **bpe64k** corpus — val_loss 6.035 → **4.9581** @ 300 steps,
+      6,695 tok/s, 554 MB checkpoint downloaded end-to-end (`artifacts/kislap-pilot-train/output/`)
+- [ ] 1B-token uint16 corpus tokenized with **bpe32k** (ADR 0006; `pilot_data` defaults to it)
 - [ ] Ablation ladder: 7 pilot variants at ≥1 token/param, winners frozen into Nano
 
 ## M7 exit criteria (Kislap/Buntuan Core — built ahead of the GPU)
@@ -56,11 +62,13 @@ This file is the checklist view of the same plan.
 
 ## Open decisions blocking the next phase
 
-- **Tokenizer (ADR 0005)**: the bake-off was confounded (+16.4M params at pilot
-  scale) and its val slice was English-only. The confirmation run decides; if
-  it contradicts, ADR 0006 supersedes — do not edit ADR 0005 in place.
-- **Nano shape**: the 64k vocabulary frees budget that can go to depth
-  (`KislapConfig.nano_deep_64k`, 22 layers) or to FFN width (default, ffn 2544).
+- **Tokenizer (ADR 0006, pending re-confirmation)**: ADR 0006 adopted bpe32k on the
+  parameter-parity evidence, but the v6 run's validation slice was the head of each
+  source stream (order-biased, audit P12). The seeded-shuffle re-run of
+  `kislap-tokenizer-loss` must confirm (or flip) the decision **before** the 1B-token
+  corpus is built. Do not edit accepted ADRs in place; a flip gets ADR 0007.
+- **Nano shape**: the 32k vocabulary frees budget that can go to depth
+  (a 22-layer variant re-solved at 32k) or to FFN width (default, ffn 3072).
   The pilot ladder decides; until then the default stays one-variable-changed.
 
 ## Non-goals (for now)

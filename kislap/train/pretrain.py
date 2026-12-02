@@ -219,7 +219,11 @@ def train(args) -> int:
     tokens_seen = 0
     ckpt_path = out_dir / "latest.pt"
     if args.resume and ckpt_path.exists():
-        state = torch.load(ckpt_path, map_location=device, weights_only=False)
+        # weights_only=True: the checkpoint holds tensors, primitives and
+        # plain-int RNG state (the numpy PCG64 bit-generator state is ints,
+        # not arrays), so the safe unpickler covers everything and a hostile
+        # .pt under /kaggle/input can no longer execute arbitrary code.
+        state = torch.load(ckpt_path, map_location=device, weights_only=True)
         diff = config_mismatches(state.get("config") or {}, asdict(cfg))
         if diff:
             # Refuse rather than silently train from scratch: the next save
@@ -337,7 +341,9 @@ def train(args) -> int:
                 print(json.dumps({"event": "abort", "reason": "non-finite loss",
                                   "step": step + 1, "streak": nonfinite}), flush=True)
                 return 4
-            step += 1
+            # Retry the step: no update happened, so neither the step counter
+            # nor tokens_seen may advance — the dead batch used to burn the
+            # step budget and shift the WSD schedule while doing no learning.
             continue
         nonfinite = 0
         scaler.unscale_(muon)

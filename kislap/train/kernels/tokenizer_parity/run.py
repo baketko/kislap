@@ -8,18 +8,29 @@
 #
 # The probes were chosen to exercise every branch of the GPT-2 split regex:
 # contractions, one vs many spaces, tabs/newlines, digits, punctuation runs,
-# Tagalog diacritics, emoji with a skin-tone modifier, CJK, combining marks,
-# code, NBSP, and the special tokens in the middle of text.
+# Tagalog diacritics, emoji with a skin-tone modifier, CJK, CJK numerals,
+# combining marks, code, NBSP, and the special tokens in the middle of text.
+#
+# CJK numerals (五, 〇, 壹 …) deserve their own probes: Python's ``isnumeric``
+# accepts Numeric_Type=Numeric hanzi that Rust's ``\p{N}`` does not. The
+# splitter's class order (space → letter → number) routes them through the
+# letter branch in both implementations, but that ordering is now *evidence*,
+# not an assumption: if either library ever changes, these probes diverge and
+# the fixture test fails loudly.
+#
+# Shipping tokenizer: bpe32k (ADR 0006). The fixture used to pin the
+# superseded bpe48k file, which left the loader the corpus actually uses
+# unproven (audit follow-up A1/ADR-0006).
 import hashlib
 import json
 import urllib.request
 
 from tokenizers import Tokenizer
 
-URL = "https://huggingface.co/Caasiyatnilab/kislap-tokenizers/resolve/main/bpe48k.json"
+URL = "https://huggingface.co/Caasiyatnilab/kislap-tokenizers/resolve/main/bpe32k.json"
 # Pinned: the local test compares against the same bytes. A silently updated
 # Hub file would turn this from a parity check into a comparison of unknowns.
-EXPECTED_SHA256 = "b05a470261ab55c51861211185435f9c02f978985a3b3b8b6026bf058f736abb"
+EXPECTED_SHA256 = "5e8267ac007fd2d42e502a2e719bea2e9c0019d50dbcdfa3b919689e2da7bdf2"
 
 PROBES = [
     "",
@@ -33,6 +44,10 @@ PROBES = [
     "Ang wika ay bahagi ng ating kultura at pagkakakilanlan.",
     "Nakatira siya sa Maynila. Maligayang pagdating!",
     "emoji \U0001f600\U0001f44d\U0001f3fd and CJK \u4e2d\u6587 \u65e5\u672c\u8a9e",
+    # Numeric_Type=Numeric hanzi: Python isnumeric() says yes, Rust \p{N} no.
+    # The splitter must class them as letters in both (isalpha wins first).
+    "CJK numerals: \u7b2c\u4e94\u7ae0 \u7b2c\u3007\u8282 \u56db\u5341\u516d \u58f9\u4f70\u8d30\u62fe\u53c1",
+    "\u4e94\u5341\u4f59\u5e74\uff0c\u4eba\u751f\u767e\u5473\u3002",
     "caf\u00e9 na\u00efve r\u00e9sum\u00e9",
     "combining: e\u0301 a\u0308",
     "def f(x):\n    return x ** 2\n",
@@ -51,7 +66,7 @@ PROBES = [
 
 
 def main() -> int:
-    path = "/kaggle/working/bpe48k.json"
+    path = "/kaggle/working/bpe32k.json"
     urllib.request.urlretrieve(URL, path)
     with open(path, "rb") as fh:
         sha = hashlib.sha256(fh.read()).hexdigest()

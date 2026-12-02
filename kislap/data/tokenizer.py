@@ -66,8 +66,12 @@ _BYTE_CHARS = tuple(_BYTE_TO_CHAR[b] for b in range(256))
 #   's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
 # Python's ``re`` has no ``\p{L}``/``\p{N}``, so the same alternation is
 # implemented directly. A scanned split beats a translated regex here because
-# it is exact: ``isalpha`` is the Unicode L* categories and ``isnumeric`` is
-# Nd/Nl/No, which is precisely what the Rust classes mean.
+# it is exact: ``isalpha`` is precisely the Unicode L* categories. For
+# numbers, ``isnumeric`` is *wider* than ``\p{N}`` — it also accepts
+# Numeric_Type=Numeric hanzi such as 五, which Unicode classes as letters —
+# but the class order below settles every such character as a letter before
+# the numeric branch is consulted, so the effective classes match Rust
+# exactly. The parity kernel pins this with dedicated CJK-numeral probes.
 # ---------------------------------------------------------------------------
 
 _CONTRACTIONS = ("s", "t", "re", "ve", "m", "ll", "d")

@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import random
 import sys
 import time
 import urllib.request
@@ -128,6 +129,13 @@ def collect_corpus():
             log(event="fatal", reason="source_underdelivered", dataset=dataset,
                 mb=round(got, 1), quota_mb=round(mb, 1))
             raise SystemExit(2)
+        # Seeded document shuffle (audit P12). Streaming order is arbitrary —
+        # often crawl-snapshot or length order — so taking validation from the
+        # head of the stream (the pre-fix behavior) made the deciding
+        # experiment's val slice a biased sample. Shuffling per group with a
+        # fixed seed makes the split unbiased and reproducible, and identical
+        # for every candidate: the groups are collected once, up front.
+        random.Random(SEED).shuffle(texts)
         log(event="collected", group=group, dataset=dataset, mb=round(got, 1))
         groups.append({"group": group, "dataset": dataset, "share": share, "texts": texts})
     total = sum(len(t.encode("utf-8")) for g in groups for t in g["texts"]) / 1e6
@@ -138,9 +146,12 @@ def collect_corpus():
 def tokenize_candidate(tok, groups, out_dir):
     """Tokenize, with a **stratified** held-out split (same mix as training).
 
-    Per group: the first ``VAL_TOKENS*share`` tokens are validation, the next
-    ``TRAIN_TOKENS*share`` are training. Documents are separated by EOS, so
-    the token stream is the same shape the shipping pipeline produces.
+    Per group: documents arrive pre-shuffled (seeded, audit P12 — see
+    ``collect_corpus``), the first ``VAL_TOKENS*share`` tokens become
+    validation and the next ``TRAIN_TOKENS*share`` become training, so the
+    val slice is a random sample of the group rather than a prefix of the
+    stream. Documents are separated by EOS, so the token stream is the same
+    shape the shipping pipeline produces.
     """
     os.makedirs(os.path.join(out_dir, "val"), exist_ok=True)
     val_ids, train_ids = array("H"), array("H")

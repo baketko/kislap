@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence
 
@@ -55,15 +56,17 @@ def install_access_token(token: str, path: str = ACCESS_TOKEN_PATH) -> str:
     os.makedirs(d, exist_ok=True)
     try:
         os.chmod(d, 0o700)
-    except OSError:
-        pass
+    except OSError as e:
+        warnings.warn(f"{d!r}: chmod 0700 failed ({e}); permissions best-effort",
+                      stacklevel=2)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(token + "\n")
     try:
         os.chmod(tmp, 0o600)
-    except OSError:
-        pass
+    except OSError as e:
+        warnings.warn(f"{tmp}: chmod 0600 failed ({e}); permissions best-effort",
+                      stacklevel=2)
     os.replace(tmp, path)
     return path
 

@@ -122,6 +122,10 @@ class ReferenceKislap:
     def _tables(self, seq_len: int):
         key = (seq_len, self.cfg.head_dim, self.cfg.rope_theta)
         if key not in self._rope_cache:
+            if len(self._rope_cache) >= 8:
+                # Bound the cache: varied sequence lengths would otherwise
+                # grow it without limit on a memory-tight phone.
+                self._rope_cache.clear()
             self._rope_cache[key] = rope_tables(seq_len, self.cfg.head_dim, self.cfg.rope_theta)
         return self._rope_cache[key]
 

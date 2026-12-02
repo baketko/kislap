@@ -302,6 +302,11 @@ if torch is not None:
         def _rope(self, seq_len: int, device):
             key = (seq_len, device)
             if key not in self._rope_cache:
+                if len(self._rope_cache) >= 16:
+                    # Bound the cache: varied sequence lengths (staged context
+                    # extension, eval windows) would otherwise grow it without
+                    # limit. 16 covers any realistic working set.
+                    self._rope_cache.clear()
                 self._rope_cache[key] = rope_tables_torch(
                     seq_len, self.cfg.head_dim, self.cfg.rope_theta, device
                 )

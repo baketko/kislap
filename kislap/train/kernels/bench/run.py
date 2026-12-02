@@ -83,16 +83,11 @@ def find_val_shards():
     return sorted(hits)
 
 
-def sha256_file(path, limit=None):
+def sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
-        while True:
-            chunk = f.read(1 << 20)
-            if not chunk:
-                break
+        for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
-            if limit and h.hexdigest() and f.tell() >= limit:
-                break
     return h.hexdigest()
 
 
@@ -109,7 +104,9 @@ def load_tokenizer(name):
 
 
 def load_model(ckpt_path, device):
-    state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    # weights_only=True: the checkpoint holds tensors and primitives only
+    # (see pretrain.py) — a hostile .pt must not be able to execute code.
+    state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     cfg_dict = state.get("config")
     if not cfg_dict:
         raise SystemExit("checkpoint has no saved config — cannot rebuild the model")
@@ -344,10 +341,16 @@ def main() -> int:
     model, cfg, state = load_model(ckpt, device)
     tok_name = os.environ.get("KISLAP_TOKENIZER", "")
     if not tok_name:
-        # infer from the model vocabulary: 32k/48k/64k candidates only
-        tok_name = {32000: "bpe32k", 48000: "bpe48k", 64000: "bpe64k"}.get(
-            cfg.vocab_size, "bpe48k"
-        )
+        # Infer from the model vocabulary — but only when we actually know it.
+        # The old silent fallback (unknown vocab → bpe48k) would score a
+        # checkpoint against a mismatched vocabulary: exactly the A32 failure
+        # class pilot_train's resolver refuses. Fail loudly instead.
+        tok_name = {32000: "bpe32k", 48000: "bpe48k", 64000: "bpe64k"}.get(cfg.vocab_size)
+        if not tok_name:
+            raise SystemExit(
+                f"cannot infer a tokenizer for vocab {cfg.vocab_size}: "
+                "set KISLAP_TOKENIZER=<name> explicitly"
+            )
     tok = load_tokenizer(tok_name)
     tok.save(os.path.join(WORK, "bench_tok.json"))
     log(event="model", params=model.num_params(), vocab=cfg.vocab_size, tokenizer=tok_name)

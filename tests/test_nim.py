@@ -76,9 +76,13 @@ class TestNim(unittest.TestCase):
         self.assertIsNone(key_from_opencode_db("/nonexistent/does-not-exist.db"))
 
     def test_mask_key(self):
-        self.assertEqual(mask_key("nvapi-abcdefghijklmnop"), "nvapi-abc…")
+        self.assertEqual(mask_key("nvapi-abcdefghijklmnop"), "nvapi-…mnop")
         self.assertEqual(mask_key(""), "")
         self.assertEqual(mask_key("short"), "…")
+        # Keys too short to mask without overlap show nothing at all.
+        self.assertEqual(mask_key("nvapi-xyz12"), "nvapi-…")
+        # Unknown key shapes leak nothing but the 4-char tail.
+        self.assertEqual(mask_key("KGAT_" + "ab12" * 8), "…ab12")
 
 
 if __name__ == "__main__":
