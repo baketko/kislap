@@ -25,9 +25,11 @@ from typing import Optional, Tuple
 try:
     import numpy as np
     import torch
+    import torch.distributed as dist
 except ImportError:  # on-device: no torch/numpy. Module still imports.
     np = None  # type: ignore[assignment]
     torch = None  # type: ignore[assignment]
+    dist = None  # type: ignore[assignment]
 
 from kislap.config import KislapConfig  # noqa: E402
 
@@ -222,8 +224,9 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
 
     ddp_on = world_size > 1
     if ddp_on:
-        import torch.distributed as dist
-
+        # dist comes from module scope: a bare `import torch.distributed`
+        # inside this function would bind `torch` as a LOCAL name and break
+        # every earlier torch reference (the DDP smoke caught this on T4).
         os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
         os.environ.setdefault("MASTER_PORT", "29517")
         dist.init_process_group(
@@ -247,9 +250,11 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
         # from `bare` (an OptimizedModule prefixes its keys with _orig_mod).
         # The chunked loss's variable tail chunk recompiles per shape: raise
         # the cache limit so a long run does not hit the default ceiling.
-        import torch._dynamo
+        # `from torch import _dynamo` — a bare `import torch._dynamo` would
+        # bind `torch` locally and break the function (DDP smoke, T4).
+        from torch import _dynamo
 
-        torch._dynamo.config.cache_size_limit = 16
+        _dynamo.config.cache_size_limit = 16
         bare = torch.compile(bare)
     model = bare
     if ddp_on:
@@ -415,8 +420,6 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
         if ddp_on:
             # Per-rank batches differ: one rank's non-finite loss must stop
             # EVERY rank, or the optimizer states silently fork.
-            import torch.distributed as dist
-
             flag = torch.tensor(
                 0.0 if math.isfinite(loss_sum) else 1.0, device=device
             )
@@ -509,8 +512,6 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
         print(json.dumps({"event": "done", "steps": step, "tokens": tokens_seen}),
               flush=True)
     if ddp_on:
-        import torch.distributed as dist
-
         dist.destroy_process_group()
     return 0
 

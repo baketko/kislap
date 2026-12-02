@@ -95,10 +95,15 @@ def _chunked_local_attention(q, k, v, window: int, use_gqa: bool):
     the cached banded mask — no (T, T) tensor is ever built, which is the
     whole point at the 32k/64k context stages. Pure PyTorch: no Triton, so
     it works wherever SDPA works.
+
+    The chunks are joined with torch.cat, NOT written in-place into a
+    pre-allocated tensor: in-place slice writes break activation
+    checkpointing (the recomputed forward saves a different autograd set —
+    the T4 selftest caught exactly that at 32k).
     """
     T = q.size(2)
     device = q.device
-    out = torch.empty_like(q)
+    chunks = []
     for c in range(0, T, window):
         q_len = min(window, T - c)
         kv_lo = max(0, c - window + 1)
@@ -109,14 +114,14 @@ def _chunked_local_attention(q, k, v, window: int, use_gqa: bool):
         d = c - kv_lo
         mask = _chunk_mask(window, q_len, kv_hi - kv_lo, d, device)
         if use_gqa:
-            out[:, :, c:c + q_len] = F.scaled_dot_product_attention(
+            chunks.append(F.scaled_dot_product_attention(
                 q_c, k_s, v_s, attn_mask=mask, enable_gqa=True
-            )
+            ))
         else:
-            out[:, :, c:c + q_len] = F.scaled_dot_product_attention(
+            chunks.append(F.scaled_dot_product_attention(
                 q_c, k_s, v_s, attn_mask=mask
-            )
-    return out
+            ))
+    return torch.cat(chunks, dim=2)
 
 
 # ---------------------------------------------------------------------------

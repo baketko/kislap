@@ -412,24 +412,25 @@ def t_local_backends_agree():
     # chunks, the first-chunk causal case and at least one interior chunk.
     cfg = replace(_micro(), local_window=8, max_seq_len=64)
     idx = torch.randint(0, cfg.vocab_size, (1, 37))
-    outs = {}
+    logits = {}
     for backend in ("sdpa", "chunked", "flex"):
         if backend == "flex" and not mt._FLEX_AVAILABLE:
-            outs["flex"] = None
+            logits["flex"] = None
             continue
         m = KislapTorch(replace(cfg, attn_backend=backend))
         m.eval()
         with torch.no_grad():
-            outs[backend] = m(idx, return_logits=True)
-    skipped = [b for b, o in outs.items() if o is None]
+            lg, _ = m(idx, return_logits=True)  # forward returns (logits, loss)
+        logits[backend] = lg
+    skipped = [b for b, o in logits.items() if o is None]
     if skipped:
         return {"skipped": skipped, "note": "FlexAttention unavailable on this torch"}
     for other in ("chunked", "flex"):
-        err = float((outs["sdpa"] - outs[other]).abs().max())
+        err = float((logits["sdpa"] - logits[other]).abs().max())
         assert err < 5e-4, f"{other} diverged from sdpa: max|Δlogit|={err}"
     return {
-        "max_err_chunked": float((outs["sdpa"] - outs["chunked"]).abs().max()),
-        "max_err_flex": float((outs["sdpa"] - outs["flex"]).abs().max()),
+        "max_err_chunked": float((logits["sdpa"] - logits["chunked"]).abs().max()),
+        "max_err_flex": float((logits["sdpa"] - logits["flex"]).abs().max()),
         "seq": 37, "window": 8,
     }
 
