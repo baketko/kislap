@@ -238,8 +238,11 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
     )
     cfg = _config_from_args(args)
     out_dir = Path(args.out_dir)
-    if rank == 0:
-        out_dir.mkdir(parents=True, exist_ok=True)
+    # EVERY rank creates/ sees out_dir: the resume path checks
+    # ckpt_path.exists() per rank, and a rank-1 check racing a rank-0 mkdir
+    # would make rank 1 train from scratch while rank 0 resumed — permanent
+    # weight divergence under DDP.
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     bare = KislapTorch(cfg, grad_checkpointing=args.grad_checkpointing).to(device)
     if getattr(args, "logit_budget", 0):
@@ -457,6 +460,16 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
         scaler.step(muon)
         scaler.step(adamw)
         scaler.update()
+        if ddp_on:
+            # Keep the AMP scale identical on every rank: per-rank overflow
+            # histories (different batches) would otherwise fork the scale,
+            # and DDP all-reduces SCALED gradients — mixed scales silently
+            # corrupt the average. MIN adopts the most conservative scale.
+            scale_t = torch.tensor([scaler.get_scale()], device=device,
+                                   dtype=torch.float64)
+            dist.all_reduce(scale_t, op=dist.ReduceOp.MIN)
+            if float(scale_t.item()) != scaler.get_scale():
+                scaler.update(float(scale_t.item()))
 
         step += 1
         tokens_seen += micro * args.grad_accum
