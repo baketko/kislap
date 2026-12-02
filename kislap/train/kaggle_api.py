@@ -205,7 +205,10 @@ class KaggleApi:
             },
         )
         with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
-            return resp.read() == local_head
+            # Read exactly the probe length: a server that ignores the Range
+            # and replies 200 would otherwise stream its whole body (a 554 MB
+            # checkpoint) just to compare 64 KiB.
+            return resp.read(len(local_head)) == local_head
 
     def _download_file(self, url: str, path: str,
                        timeout: Optional[float] = None) -> str:

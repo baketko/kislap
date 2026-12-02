@@ -87,6 +87,7 @@ MIX = [
 # dataset that datasets>=3 refuses to load — so the NLI eval text is
 # decontaminated at *bench* time instead, where the bench probes the finished
 # train shards itself and reports n_dropped_decontam (its own protocol rule).
+# Every entry is (name, dataset, config, text_field) — a single plain column.
 EVAL_SOURCES = [
     ("belebele_tgl", "facebook/belebele", "tgl_Latn", "flores_passage"),
     ("belebele_ceb", "facebook/belebele", "ceb_Latn", "flores_passage"),
@@ -172,10 +173,7 @@ def build_eval_shingles(tok) -> ShingleSet:
         n_docs = 0
         texts = []
         for row in ds:
-            if field is None:  # XNLI: premise + hypothesis
-                texts.append(row["premise"] + " " + row["hypothesis"])
-            else:
-                texts.append(row[field])
+            texts.append(row[field])
         for chunk_start in range(0, len(texts), 256):
             for enc in tok.encode_batch(
                 texts[chunk_start : chunk_start + 256]

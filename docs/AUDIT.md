@@ -218,4 +218,3 @@ local gate: 356 stdlib tests, compileall, pyflakes, end-to-end smoke - ALL GREEN
     the protocol's "XNLI-fil" dataset has no Filipino config. Fixed in code
     (`build_belebele` real schema; NLI slot recorded UNAVAILABLE pending the
     Batayan integration); the frozen protocol doc needs the same correction.
-   confirmation run.
