@@ -5,6 +5,11 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
 
 ## [Unreleased]
 ### Changed
+- **License adopted: Apache-2.0** (was `TBD`). The ML-industry standard —
+  an explicit patent grant matters for published model weights, and it is
+  compatible with the Apache-2.0/MIT-class teacher pool the license gate
+  already restricts to (Gemma, Qwen3, DeepSeek-R1, SEA-LION). The LICENSE
+  file ships the canonical text.
 - **Tokenizer: 32k, on parity evidence (ADR 0006).** The parameter-parity
   confirmation run that ADR 0005 deferred completed: at an equal ~52.9M
   parameter budget, bpe32k scores **1.2896** val bpb, bpe48k 1.3001 and
@@ -44,6 +49,20 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
   before adoption. The working tree stays the proven reference implementation.
 
 ### Added
+- **Buntuan Serve lands (P7/M9 code).** `kislap/serve/`: one process, two
+  wire formats — `/v1/chat/completions` (OpenAI, streaming as one delta) and
+  `/v1/messages` (Anthropic) — over a thin transport that takes any
+  `chat(messages) -> str` (a `ChatModel`, a `Session`, or a fake). Backend
+  resolution via `module:attribute`; `--demo` echoes for wiring clients
+  before weights exist. Security-hardened in the same landing: the CLI mints
+  a per-launch token (`secrets.token_urlsafe(32)`, printed once — never
+  tokenless), Host allowlist blocks DNS rebinding and an Origin check refuses
+  cross-site POSTs (both enforced before auth, mirrored from the console),
+  model-crash 500 bodies are generic with detail on stderr, `--trace` is
+  capped at 16 MB. Core gains `LoopResult.last_error`,
+  `verify.find_artifacts` and workspace tool expansion; `pyproject` ships
+  `buntuan-serve` / `kislap-serve` entry points. 26 serve tests + the P7
+  gate test; 767 total green.
 - **`resume_smoke` kernel + published pilot checkpoint.** The audit's
   "resume from a downloaded checkpoint" claim gets its end-to-end proof:
   the 554 MB pilot v2 artifact is published to

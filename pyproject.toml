@@ -8,7 +8,7 @@ version = "0.0.1"
 description = "Kislap — a from-scratch Filipino/English edge LLM family and its agent harness"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "TBD" }
+license = { text = "Apache-2.0" }
 authors = [{ name = "Kislap" }]
 keywords = ["llm", "filipino", "tagalog", "edge", "pretraining"]
 classifiers = [
