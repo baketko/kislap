@@ -10,10 +10,8 @@
 # Run: python3 scripts/kaggle_run.py ddp_smoke --gpu \
 #        --bundle kislap/config.py,kislap/train/pretrain.py,kislap/train/model_torch.py
 import json
-import math
 import os
 import random
-import sys
 from array import array
 
 import torch
