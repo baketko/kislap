@@ -348,11 +348,47 @@ the skill's checklist; findings with file:line.
 gap above. **Net:** no RED findings; the two YELLOW-grade notes (vault
 plaintext-at-rest, unpinned GPU deps) are already tracked as P12 work.
 
+## 5c. Independent verification passes (subagents, 2026-12-04 round 2)
+
+Two tightly-scoped read-only agents re-audited the areas the first round
+covered; their findings, folded in:
+
+**Training/math spot-check — 6/6 invariants hold** (file:line evidence):
+WSD boundaries are continuous (no off-by-one at warmup or decay start);
+Muon owns every 2D non-embedding matrix with decoupled wd while
+embeddings+norms sit at AdamW `wd=0`; chunked CE is a true
+sum-then-divide with `ignore_index` and softcap chunk-invariant (fp32
+accumulation, only summation order differs); ShardLoader cannot read
+past a shard end and the val loader re-seeds before every eval;
+decontamination builds the eval shingle set **before** any train write
+with val exempt for a stated reason; `tokens_per_step` is the single
+source of every token count (no other shadowed counter).
+
+**Capability table — confirms F6/F7 and adds one precision**: every
+`core/` module is working code, but the *only* production composition
+point is `Session` (itself reachable only via `serve --backend`
+user-glue today); subagents/MCP/workspace tools have no production
+caller. **One hypothesis disproved** (a result, not a failure): the
+suggested "vacuous success" of `Verifier.check_answer("")` does **not**
+exist — `VerifiedReport.all_verified` is `bool(claims) and …`, so an
+empty answer is already `all_verified=False`
+(`kislap/core/verify.py:104`; verified by execution, not by reading).
+
+**Status deltas this round:**
+- **F6 CLOSED (code)**: `kislap/train/kv_cache.py` — a torch KV decoder
+  with the same contract as the stdlib cache, plus
+  `chat_model_from_checkpoint()` (`weights_only=True`, vocab-mismatch
+  fatal). Proof: selftest `J1_torch_kv_parity` (25th check) + 9 static
+  tests; the check must still pass on a T4 run to close F6 in full.
+- **F7 unchanged** (composition still open), now with an exact map of
+  what is composed (`Session`) and what is inert (`Orchestrator`,
+  `McpClient` construction, `workspace.register`).
+
 ## 6. Open risks
 
 | # | Risk | Severity | Mitigation |
 |---|---|---|---|
-| R-a | No torch inference path (F6) | high | build a torch KV-cache + `ChatModel.from_checkpoint` before M9's compatibility claim; it is CPU-side work that can proceed while the GPU is busy |
+| R-a | ~~No torch inference path (F6)~~ **closed in code (round 2)** — `kislap/train/kv_cache.py` + `chat_model_from_checkpoint()`, selftest `J1` written; **pending its T4 run** | was high | run the selftest when a GPU slot frees; then wire `kislap-serve --backend` docs |
 | R-b | Ladder decisions below the noise floor (F5) | high | ≥16 val batches; 2-seed confirmation of the winner; publish σ |
 | R-c | 64k stage cost (research §5) | high | cap the 64k stage at a few hundred M tokens; stage θ with the context |
 | R-d | BATAYAN gate: the Hub account with access (`Thegreatunknown77`) is **not** the account in the vault (`Caasiyatnilab`, 403 on gated files) | med | put a token for the account that accepted the gate into the vault, or keep Belebele + own-cloze as the primary bench |
