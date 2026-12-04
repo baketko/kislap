@@ -417,6 +417,12 @@ def t_local_backends_agree():
         if backend == "flex" and not mt._FLEX_AVAILABLE:
             logits["flex"] = None
             continue
+        # IDENTICAL weights per backend: reseed before each construction —
+        # a single seed before the loop gave every model different inits,
+        # and the "divergence" was just different weights (two T4 runs
+        # reproduced the same 0.70 delta because the wrong comparison was
+        # deterministic).
+        torch.manual_seed(11)
         m = KislapTorch(replace(cfg, attn_backend=backend))
         m.eval()
         with torch.no_grad():
@@ -431,11 +437,13 @@ def t_local_backends_agree():
     # head_dim re-set so dim == n_heads*head_dim still holds at 1 head
     sh_cfg = replace(cfg, attn_backend="chunked", n_heads=1, n_kv_heads=1,
                      head_dim=cfg.dim)
+    torch.manual_seed(11)
     m_sh = KislapTorch(sh_cfg)
     m_sh.eval()
     with torch.no_grad():
         lg_sh, _ = m_sh(idx, return_logits=True)
     sh_cfg_sdpa = replace(cfg, n_heads=1, n_kv_heads=1, head_dim=cfg.dim)
+    torch.manual_seed(11)
     m_sh_sdpa = KislapTorch(sh_cfg_sdpa)
     m_sh_sdpa.eval()
     with torch.no_grad():
