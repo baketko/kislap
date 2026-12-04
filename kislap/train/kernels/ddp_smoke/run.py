@@ -31,11 +31,13 @@ def main() -> int:
         log(event="fatal", error=f"this proof needs 2 GPUs, found {n_gpus}")
         return 2
 
-    # toy shard: 1M random tokens inside the pilot vocabulary
+    # toy shard: 1M random tokens INSIDE the pilot vocabulary (32000) —
+    # ids past the vocab are embedding index out-of-bounds: a CUDA
+    # device-side assert that kills both DDP ranks (found the hard way).
     data_dir = os.path.join(WORK, "toy")
     os.makedirs(data_dir, exist_ok=True)
     rng = random.Random(1337)
-    toks = array("H", (rng.randrange(64000) for _ in range(1_000_000)))
+    toks = array("H", (rng.randrange(32000) for _ in range(1_000_000)))
     with open(os.path.join(data_dir, "train_00000.bin"), "wb") as f:
         toks.tofile(f)
 

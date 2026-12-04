@@ -428,12 +428,14 @@ def t_local_backends_agree():
     # single-head control: isolates the chunk/geometry from any GQA head
     # mapping — if chunked diverges here too, the chunk math itself is wrong;
     # if it agrees, the divergence lives in the head broadcast.
-    sh_cfg = replace(cfg, attn_backend="chunked", n_heads=1, n_kv_heads=1)
+    # head_dim re-set so dim == n_heads*head_dim still holds at 1 head
+    sh_cfg = replace(cfg, attn_backend="chunked", n_heads=1, n_kv_heads=1,
+                     head_dim=cfg.dim)
     m_sh = KislapTorch(sh_cfg)
     m_sh.eval()
     with torch.no_grad():
         lg_sh, _ = m_sh(idx, return_logits=True)
-    sh_cfg_sdpa = replace(cfg, n_heads=1, n_kv_heads=1)
+    sh_cfg_sdpa = replace(cfg, n_heads=1, n_kv_heads=1, head_dim=cfg.dim)
     m_sh_sdpa = KislapTorch(sh_cfg_sdpa)
     m_sh_sdpa.eval()
     with torch.no_grad():
@@ -475,10 +477,14 @@ def t_large_context_no_mask():
     muon, adamw = model.configure_optimizers(0.01, 0.001, 0.1)
     idx = torch.randint(0, cfg.vocab_size, (1, 32768), device="cuda")
     targets = idx.clone()
+    # pre-shift to match the model's (inputs, shifted-targets) contract —
+    # passing unshifted targets lets the model copy the input token, which
+    # makes the reported loss meaninglessly low
+    inputs, targets = idx[:, :-1], idx[:, 1:]
     scaler = torch.amp.GradScaler("cuda")
     model.train()
     with torch.autocast("cuda", dtype=torch.float16):
-        _, loss = model(idx, targets)
+        _, loss = model(inputs, targets)
     assert math.isfinite(float(loss)), f"non-finite loss at 32k: {loss}"
     scaler.scale(loss).backward()
     scaler.step(muon)
