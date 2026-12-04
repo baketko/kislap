@@ -152,6 +152,70 @@ def find_val_dir(data_dir):
     return None
 
 
+def bytes_per_token_from_val(val_dir, max_tokens=65536):
+    """Decode a sample of the held-out tokens to measure bytes/token.
+
+    The ladder's decision rule is written in val_bpb (ADR 0004), and bpb
+    needs the corpus's bytes-per-token. The honest source is the corpus
+    itself: the pinned tokenizer from ``meta.json``, decoded over a slice of
+    the val shards. Returns ``None`` (and the run continues without bpb)
+    when anything is missing — a missing metric must not fail a training
+    run, but a *guessed* constant must never be used either.
+    """
+    import hashlib
+    import urllib.request
+
+    for meta_path in (os.path.join(val_dir, "meta.json"),
+                      os.path.join(os.path.dirname(val_dir.rstrip("/")), "meta.json"),
+                      os.path.join(os.path.dirname(os.path.dirname(val_dir.rstrip("/"))),
+                                   "meta.json")):
+        try:
+            with open(meta_path, encoding="utf-8") as fh:
+                meta = json.load(fh)
+            url, sha = meta.get("tokenizer_url"), meta.get("tokenizer_sha256")
+            if url and sha:
+                break
+        except (OSError, json.JSONDecodeError, TypeError):
+            continue
+    else:
+        return None
+
+    tok_path = "/tmp/kislap_val_tokenizer.json"
+    try:
+        urllib.request.urlretrieve(url, tok_path)
+        h = hashlib.sha256()
+        with open(tok_path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        if h.hexdigest() != sha:
+            print("bytes/token: pinned tokenizer sha mismatch — skipping bpb",
+                  flush=True)
+            return None
+        from tokenizers import Tokenizer
+
+        tok = Tokenizer.from_file(tok_path)
+        shards = sorted(
+            p for p in glob.glob(os.path.join(val_dir, "*.bin"))
+            if os.path.getsize(p) >= 2 * 2
+        )
+        if not shards:
+            return None
+        import numpy as np
+
+        ids = np.fromfile(shards[0], dtype=np.uint16)[:max_tokens].astype(int)
+        text = tok.decode(ids.tolist())
+        n_bytes = len(text.encode("utf-8"))
+        if n_bytes <= 0 or len(ids) == 0:
+            return None
+        bpt = n_bytes / len(ids)
+        print(f"bytes/token (val sample, {len(ids)} tokens): {bpt:.4f}", flush=True)
+        return round(bpt, 4)
+    except Exception as e:  # noqa: BLE001 — a metric must never fail the run
+        print("bytes/token measurement failed:", type(e).__name__, str(e)[:120],
+              flush=True)
+        return None
+
+
 def main() -> int:
     try:
         from kislap.train import pretrain
@@ -206,7 +270,10 @@ def main() -> int:
         "--log-every", "10",
         "--save-every", "100",
         "--eval-every", "100",
-        "--val-batches", "4",
+        # 16 batches = 131,072 val tokens per estimate: the numerics audit
+        # (02-numerics N16) showed a 4-batch (32k-token) estimate cannot
+        # resolve the pre-registered 0.5% rule.
+        "--val-batches", "16",
     ]
     # Ablation configs travel as JSON in an env var (kaggle_run --ablation).
     cfg_json = os.environ.get("KISLAP_CONFIG_JSON")
@@ -228,10 +295,16 @@ def main() -> int:
         argv += ["--no-gqa-sdpa"]
     # Vocabulary-invariant quality metric: the ladder's decision rule is
     # stated in val_bpb (ADR 0004), so the runner must emit it when the
-    # corpus can say how many bytes a token covers.
+    # corpus can say how many bytes a token covers. An explicit env value
+    # wins; otherwise it is measured from the val shards with the corpus's
+    # own pinned tokenizer.
     bpt = os.environ.get("KISLAP_BYTES_PER_TOKEN")
     if bpt:
         argv += ["--bytes-per-token", bpt]
+    elif val_dir:
+        measured = bytes_per_token_from_val(val_dir)
+        if measured:
+            argv += ["--bytes-per-token", str(measured)]
     print("pretrain argv:", argv, flush=True)
     return pretrain.main(argv)
 
