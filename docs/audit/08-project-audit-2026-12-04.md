@@ -323,6 +323,31 @@ and an honest ledger — with the model itself still ahead of the pipeline.
 stage explicitly — it is a month of quota, not a stage; (c) keep 32k
 (already upheld by the project's own parity measurement).
 
+## 5b. Security pass — OWASP Top 10 over the trust-boundary files
+
+Scope: `serve/server.py`, `console/server.py`, `console/vault.py`,
+`sandbox/t0.py`, `sandbox/tiers.py`, `core/workspace.py`, `core/mcp.py`,
+`core/tools.py`, `train/secrets.py`, `train/kaggle_api.py`, `train/hf_hub.py`,
+`scripts/*.py`. Method: every category A01–A10 checked line-by-line against
+the skill's checklist; findings with file:line.
+
+| Category | Verdict | Notes |
+|---|---|---|
+| A01 Broken access control | **PASS** | both servers authenticate every route (`serve/server.py:307-330` auth after Host/Origin; console `X-Kislap-Token` with `hmac.compare_digest`); no IDOR surface (single-user, local daemons); GET routes are read-only |
+| A02 Cryptographic failures | **PASS (documented gap)** | tokens are `secrets.token_urlsafe(32)`; vault is plaintext-at-rest at 0600/0700 with a loud warning when chmod fails (FUSE) — the module docstring declares this the M0 guarantee and names encryption as the later upgrade; no hardcoded secrets anywhere (verified by pattern grep + `git grep`) |
+| A03 Injection | **PASS** | no `shell=True`, no `os.system`, no SQL; T0 refuses shell-string `cmd` by type (`t0.py:106`); workspace refuses shell metacharacters in tool args; the bundler's `exec` (`jobs.py:193`) runs the repo's own modules inside the kernel — the same trust act as pushing the kernel, and the payload is sha-pinned (`KISLAP_BUNDLE_SHA`) |
+| A04 Insecure design | **PASS** | state-changing console POSTs need the token + same-origin + JSON content-type; the runner refuses credential-shaped `--env` values outright; no batch endpoints without limits (body cap 8 MiB, output caps everywhere) |
+| A05 Misconfiguration | **PASS** | generic 500s (exception detail to stderr, never the client — `serve/server.py:295-300`); `Cache-Control: no-store` + `nosniff` + CSP on the console; no debug flags; server version string is the only banner (`BuntuanServe/0.1`, harmless) |
+| A06 Vulnerable components | **PASS (n/a)** | on-device code is stdlib-only by policy; the GPU extras (`torch/numpy/datasets/tokenizers`) are unpinned in `pyproject.toml` — pinned versions belong to P12, noted below |
+| A07 Auth failures | **PASS** | per-launch random tokens (no default credentials); `main()` refuses to serve tokenless; constant-time compares; no session state to hijack. **One real defect found here and fixed**: the `--env` allow-list did not contain the new Phase D runner keys, and `KISLAP_BYTES_PER_TOKEN` ends in `TOKEN`, so the guard would have **refused the ladder's own metric knob** (`train/secrets.py:46`) — fixed in commit `54f5091`, and the test iterates the list so future keys stay covered |
+| A08 Integrity failures | **PASS** | no `pickle.loads` on untrusted data — checkpoints load with `weights_only=True` (`bench/run.py:114`), and `pretrain` resumes through a safe-unpickler allow-list; pushed kernels carry a sha256 manifest the trainer writes into the checkpoint |
+| A09 Logging/monitoring | **PASS** | secrets never printed (vault `status()` is lengths only; `--env` prints keys only; `set_credential.py` uses `getpass`); auth failures are not logged on the serve daemon (`log_message` quiet) — acceptable for a loopback daemon, worth an access log when it ever binds beyond loopback |
+| A10 SSRF | **PASS (by construction)** | no endpoint fetches a client-supplied URL. MCP server URLs are operator config (vault), never model-provided — that invariant is now stated as the control. The Kaggle/HF URLs the clients fetch come from those APIs' own responses |
+
+**New finding fixed in this pass:** F15 (MED, A07) — the secrets allow-list
+gap above. **Net:** no RED findings; the two YELLOW-grade notes (vault
+plaintext-at-rest, unpinned GPU deps) are already tracked as P12 work.
+
 ## 6. Open risks
 
 | # | Risk | Severity | Mitigation |
