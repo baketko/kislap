@@ -8,6 +8,20 @@ Navigation pointers for agents working in this repo. Keep it short.
 bash scripts/check.sh          # unit tests + end-to-end smoke; must be green
 ```
 
+## GPU quota is the scarcest resource — CPU-validate first
+
+The weekly Kaggle GPU budget (30 h) is the binding constraint. **Never
+push a changed kernel straight to GPU.** The selftest suite runs on
+Kaggle's **free CPU tier** (`make selftest-cpu`): it self-skips the
+intrinsically-GPU checks and executes all the logic. Workflow for any
+kernel/check change:
+
+```bash
+make selftest-cpu   # free; the D4/DDP check bugs of 2026-12-04 would
+                    # have been caught here for 0 GPU minutes
+make selftest       # only after the CPU run is green
+```
+
 ## Golden rules
 
 - **On-device code is stdlib-only.** The phone's Python has no numpy/torch. Do not add
