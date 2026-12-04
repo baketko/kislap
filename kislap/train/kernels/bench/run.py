@@ -91,6 +91,46 @@ def find_checkpoint():
     return pool[0][0]
 
 
+def download_checkpoint(dest_dir):
+    """Fetch the checkpoint named by the environment, with a sha256 pin.
+
+    A ladder row's checkpoint lives in that run's kernel output, which the
+    next push overwrites — the bench cannot rely on an attached copy. The
+    honest route is the same one the resume smoke proved: stream from the
+    published HF file, verify the pinned sha256, refuse anything else.
+    Both variables are required: a URL without a digest would score
+    whatever the network returned, which is exactly the "selection must be
+    explicit and deterministic" rule.
+    """
+    import hashlib
+
+    url = os.environ.get("KISLAP_CKPT_URL", "")
+    want = os.environ.get("KISLAP_CKPT_SHA256", "")
+    if not url or not want:
+        return None
+    os.makedirs(dest_dir, exist_ok=True)
+    path = os.path.join(dest_dir, "latest.pt")
+    log(event="checkpoint_download", url=url.split("?")[0])
+    tmp = path + ".tmp"
+    h = hashlib.sha256()
+    with urllib.request.urlopen(url, timeout=120) as resp, open(tmp, "wb") as fh:
+        while True:
+            chunk = resp.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+            fh.write(chunk)
+    got = h.hexdigest()
+    if got != want:
+        os.unlink(tmp)
+        raise SystemExit(
+            f"checkpoint sha256 mismatch: want {want}, got {got} — refusing "
+            "to score an artifact whose provenance does not match")
+    os.replace(tmp, path)
+    log(event="checkpoint_download_ok", sha256=got, bytes=os.path.getsize(path))
+    return path
+
+
 def find_val_shards():
     """uint16 shards that look like a held-out val split."""
     hits = []
@@ -401,7 +441,9 @@ def main() -> int:
 
     ckpt = find_checkpoint()
     if not ckpt:
-        log(event="error", message="no checkpoint found under /kaggle/input")
+        ckpt = download_checkpoint("/kaggle/working/ckpt")
+    if not ckpt:
+        log(event="error", message="no checkpoint found and no KISLAP_CKPT_URL set")
         return 3
     log(event="checkpoint", path=ckpt, sha256=sha256_file(ckpt))
 
