@@ -9,6 +9,7 @@ import json
 import tempfile
 import unittest
 
+from kislap.core.verify import Verifier
 from kislap.train.sft_examples import (
     render,
     roundtrip_ok,
@@ -166,6 +167,62 @@ class TestTeacherGate(unittest.TestCase):
             require_teacher("openai/gpt-5-mini")
         with self.assertRaises(TeacherLicenseError):
             require_teacher("")
+
+
+class TestTraceFactory(unittest.TestCase):
+    """The harness → trajectory pipeline, proven offline end-to-end."""
+
+    FIX_SCRIPT = [
+        "<|think|>Read the code before touching anything.</|think|>\n"
+        "<|tool_call|>\n{\"tool\": \"read_file\", \"args\": {\"path\": "
+        "\"mathutil.py\"}, \"id\": \"t1\"}\n<|/tool_call|>",
+        "<|tool_call|>\n{\"tool\": \"write_file\", \"args\": {\"path\": "
+        "\"mathutil.py\", \"content\": \"def add(a, b):\\n    return a + b\\n\"}, "
+        "\"id\": \"t2\"}\n<|/tool_call|>",
+        "<|tool_call|>\n{\"tool\": \"run_command\", \"args\": {\"command\": "
+        "\"python3 -m unittest test_mathutil\"}, \"id\": \"t3\"}\n<|/tool_call|>",
+        "<|think|>The run after the fix is green.</|think|>\nadd() returned "
+        "a-b; I fixed the code, not the test, and the suite passes.",
+    ]
+
+    def test_fix_test_produces_a_real_verified_trajectory(self):
+        from kislap.train.sft_examples import write_examples
+        from kislap.train.trace_factory import (
+            build_fix_test_workspace,
+            run_task,
+            scripted_model,
+        )
+
+        verifier = Verifier()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = run_task(build_fix_test_workspace(tmp),
+                         scripted_model(self.FIX_SCRIPT),
+                         teacher="scripted-offline", example_id="fix-0001",
+                         root=tmp, verifier=verifier)
+        # The sandbox REALLY ran: the verifier holds the named check.
+        self.assertTrue(any(c["name"].startswith("unittest") and c["ok"]
+                            for c in t["checks"]), t["checks"])
+        self.assertEqual(validate(t), [])
+        ok, wire = roundtrip_ok(t)
+        self.assertTrue(ok, wire)
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/out.jsonl"
+            summary = write_examples(path, [t])
+            self.assertEqual(summary["written"], 1)
+            with open(path, encoding="utf-8") as fh:
+                record = json.loads(fh.readline())
+            self.assertIn("<|tool_call|>", record["text"])
+            self.assertIn("unittest", record["checks"][0]["name"])
+
+    def test_nim_model_refuses_an_unlicensed_teacher_before_any_network(self):
+        from kislap.train.trace_factory import nim_model
+
+        class Boom:  # any network use would explode here
+            def chat(self, *a, **k):
+                raise AssertionError("network touched")
+
+        with self.assertRaises(ValueError):
+            nim_model(Boom(), "meta-llama/Llama-3.1-8B")
 
 
 if __name__ == "__main__":

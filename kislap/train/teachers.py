@@ -30,6 +30,13 @@ ALLOWED_FAMILIES: Dict[str, Tuple[str, str]] = {
     "qwen": ("Apache-2.0", "license grants synthetic-data rights"),
     "deepseek": ("MIT", "license grants synthetic-data rights"),
     "sea-lion": ("Apache-2.0 class", "SEA-language teacher, open license"),
+    # The offline stand-in for FACTORY PIPELINE TESTS only — it proves the
+    # harness-to-SFT plumbing without network or credentials. It is NOT a
+    # teacher: any trajectory labeled with it must never enter a shipped
+    # SFT set (the set builder filters it out; a shipped set that contains
+    # it is a bug this comment exists to catch).
+    "scripted-offline": ("none (offline pipeline proof)",
+                         "factory plumbing test only — never ship"),
 }
 
 #: Substrings that identify a refused family. The Llama clause is the
