@@ -3,7 +3,12 @@ import importlib
 import math
 import unittest
 
-from kislap.train.pretrain import bits_per_byte, nonfinite_action, wsd_lr
+from kislap.train.pretrain import (
+    bits_per_byte,
+    nonfinite_action,
+    tokens_per_step,
+    wsd_lr,
+)
 
 
 class TestConfigFromArgs(unittest.TestCase):
@@ -32,6 +37,19 @@ class TestConfigFromArgs(unittest.TestCase):
         cfg = _config_from_args(self._args(preset="nano_v2"))
         self.assertEqual(cfg.logit_softcap, 30.0)
         self.assertGreater(cfg.embed_scale, 0.0)
+
+    def test_attn_backend_override(self):
+        from kislap.train.pretrain import _config_from_args
+
+        # The long-context path (chunked) has to be reachable from the
+        # training CLI, not only by hand-editing a config JSON.
+        cfg = _config_from_args(self._args(attn_backend="chunked"))
+        self.assertEqual(cfg.attn_backend, "chunked")
+
+    def test_attn_backend_untouched_by_default(self):
+        from kislap.train.pretrain import _config_from_args
+
+        self.assertEqual(_config_from_args(self._args()).attn_backend, "sdpa")
 
     def test_ablation_flags(self):
         from kislap.train.pretrain import _config_from_args
@@ -178,6 +196,19 @@ class TestWsdLr(unittest.TestCase):
     def test_module_imports_without_torch(self):
         module = importlib.import_module("kislap.train.pretrain")
         self.assertTrue(hasattr(module, "ShardLoader"))
+
+
+class TestTokensPerStep(unittest.TestCase):
+    def test_matches_micro_batches(self):
+        # 8 x 1024 x grad_accum 8 = 65,536 tokens per optimizer step.
+        self.assertEqual(tokens_per_step(8, 1024, 8), 65_536)
+
+    def test_one_micro_batch(self):
+        self.assertEqual(tokens_per_step(4, 2048, 1), 8_192)
+
+    def test_scales_with_accumulation(self):
+        self.assertEqual(tokens_per_step(2, 512, 16),
+                         16 * tokens_per_step(2, 512, 1))
 
 
 if __name__ == "__main__":

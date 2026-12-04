@@ -218,6 +218,20 @@ def main() -> int:
         print("ablation config:", cfg_json.replace("\n", " ")[:240], flush=True)
     if val_dir:
         argv += ["--val-data-dir", val_dir]
+    # Long-context switches (Phase D). The sm75 finding — native GQA + a
+    # causal mask at >=16k dispatches a non-fused kernel and OOMs — is only
+    # avoidable from the runner, so the knobs travel as env vars.
+    backend = os.environ.get("KISLAP_ATTN_BACKEND")
+    if backend:
+        argv += ["--attn-backend", backend]
+    if os.environ.get("KISLAP_NO_GQA_SDPA") == "1":
+        argv += ["--no-gqa-sdpa"]
+    # Vocabulary-invariant quality metric: the ladder's decision rule is
+    # stated in val_bpb (ADR 0004), so the runner must emit it when the
+    # corpus can say how many bytes a token covers.
+    bpt = os.environ.get("KISLAP_BYTES_PER_TOKEN")
+    if bpt:
+        argv += ["--bytes-per-token", bpt]
     print("pretrain argv:", argv, flush=True)
     return pretrain.main(argv)
 

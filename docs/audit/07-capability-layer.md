@@ -1,5 +1,13 @@
 # Capability-Layer Audit — `docs/audit/07-capability-layer.md`
 
+> **Status 2026-12-04:** this track's per-module verdicts still hold. Two
+> composition facts it could not see then: `Session` now wires recall →
+> compact → act → check → repair → remember end to end (P7 gate green), but
+> `core/subagents.py` and most of `core/selfcorrect.py` remain
+> **library-only** (no production caller), and the MCP client is an adapter
+> with no config-file launcher. See
+> [`08-project-audit-2026-12-04.md`](08-project-audit-2026-12-04.md) F7.
+
 ## Overview
 
 This track audits the code written most recently and having had the least scrutiny — the **capability layer** modules that implement the agent harness's core functionality: tool calling, MCP, RAG, memory, compaction, subagents, verified mode, self-correction, and the output-language policy. All 510 stdlib tests pass green.

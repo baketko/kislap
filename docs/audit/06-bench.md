@@ -8,6 +8,13 @@ behind it is decoration.
 Status: protocol frozen. The runner is specified but not yet built. No model
 has been trained yet, so nothing here is a result.
 
+> **Status 2026-12-04:** the runner now **exists**
+> (`kislap/train/kernels/bench/run.py`) and was fixed in this round
+> (deterministic checkpoint selection, correct choice scoring) — but it has
+> **never been executed**, so no score exists. The XNLI correction below
+> stands; the runner records the NLI slot as `UNAVAILABLE`, and the only
+> real NLI option (BATAYAN `SEA-NLI`) is manual-gated.
+
 > **Correction 2026-12-02 (does not unfreeze the protocol's intent):** this
 > document names **XNLI-fil** as a task source. That dataset does not exist —
 > `facebook/xnli` has no Filipino config — and NewsPH-NLI is a loading-script

@@ -162,6 +162,29 @@ are not negotiable without an explicit new instruction from the user.
 
 ## 2. Current state (2026-11-29) — read this first
 
+### 2.0 Update — 2026-12-04 (the authoritative state)
+
+The table in §2.1 is the **2026-11-29 snapshot** and is kept for history.
+This block is the current one; the full audit behind it is
+[`audit/08-project-audit-2026-12-04.md`](audit/08-project-audit-2026-12-04.md).
+
+| Area | State on 2026-12-04 |
+|---|---|
+| Repo | 60+ commits, **769** local stdlib tests green (`bash scripts/check.sh`), Apache-2.0, git remote `baketko/kislap` (private, subtree-synced) |
+| Blueprint | Nano `20×1024`, 16/4 heads, hd 64, SwiGLU 3072, **vocab 32k**, `273,985,024` params, 64k ctx. Pilot `10×512`, ffn 1952, `52,932,352` params |
+| Tokenizer | **bpe32k** (ADR 0006 parameter-parity + ADR 0007 shuffled re-confirmation) |
+| GPU gate | `selftest` **24/24** on Tesla T4 (torch 2.11.0+cu130) — artifact `artifacts/kaggle-kislap-selftest/output/selftest.md` |
+| Phase D | **proven**: D4 chunked/flex/sdpa agree at **0.0** max-logit error; D5 32k step with an empty mask cache; `DDP_SMOKE_OK` on 2× T4; `--compile` wired; `--attn-backend chunked` reachable from the CLI with an sm75 guard |
+| Data | **200M tokens** (EN 50 / FIL 20 across 4 sources / code 25 / math 5), interleaved, 13-gram decontaminated, per-source counts published. The 1B-token build is still open |
+| Ladder (P3) | **row 1 of 7**: `pilot_base` val 6.0184 → **3.7165** @1000 steps, 7,884 tok/s; `pilot_deep` in flight. Tracker: `ablations/results.jsonl` |
+| Core (P7) | **built and gated**: tools, modes, memory, RAG, compaction, MCP, Verified Mode, language policy, workspace, sandbox tiers — P7 gate green (a real sandbox run, a real edit, a real re-run). Subagents and self-correction are library-only so far |
+| Serve (P6) | transport complete + hardened (OpenAI + Anthropic, per-launch token, Host/Origin); **no torch backend** — a checkpoint → `ChatModel` path is still open |
+| Bench (P8) | runner written and fixed (deterministic checkpoint pick, correct choice scoring), **never run**; the NLI slot stays `UNAVAILABLE` (no Filipino XNLI exists; BATAYAN `SEA-NLI` is manual-gated) |
+| Not started | Forge, multimodal, Nano pretrain, Mini, SFT/distillation, the torch inference path, the 1B corpus |
+| Blocked on the owner | the BATAYAN account that accepted the gate is **not** the account in the vault; the family-name decision (Kislap vs Buntuan) |
+
+### 2.1 The 2026-11-29 snapshot (history)
+
 This is the state of the **Kislap reference implementation** — the code and
 the evidence Buntuan inherits. Buntuan's own ledger starts empty except for
 this table and §0.2's checklist.
@@ -296,46 +319,58 @@ client, Console vault+server, Kaggle API client, auto-bundler, HF publisher,
 **Gate (met):** `bash scripts/check.sh` green; no third-party import
 reachable from local tests.
 
-### P1 — Data + tokenizer 🔄 (85%)
+### P1 — Data + tokenizer 🔄 (90%)
 
 - [x] Corpus mix audited (EN 50 / FIL 20 / code 25 / math 5)
 - [x] Tokenizer bake-off harness (val bits/byte, per-vocab models)
 - [x] **Decisive 3-way run** → bpe64k wins by 2.78%
 - [x] ADR 0005 (adopt 64k, re-solve budget)
-- [🔄] **Parameter-parity confirmation** (v5, running)
-- [ ] 1B-token uint16 corpus **tokenized with bpe64k** (pilot_data rerun)
-- [ ] Per-source token counts published with the corpus (meta.json)
+- [x] **Parameter-parity confirmation** → bpe32k wins (ADR 0006), upheld by
+      the shuffled re-confirmation (ADR 0007)
+- [x] **200M-token uint16 corpus** tokenized with bpe32k, interleaved across
+      sources, 13-gram decontaminated, per-source counts published
+      (`artifacts/kaggle-kislap-pilot-data/output/meta.json`)
+- [ ] 1B-token uint16 corpus (the Nano build; 200M is enough for the ladder)
 
 **Gate:** a corpus whose tokenizer is the adopted one, whose mix matches the
 spec, whose validation split is held out **per source**, with published token
 counts — and a tokenizer decision that survives a parameter-parity check.
+*Met at 200M tokens; the 1B-token build remains.*
 
-### P2 — Training correctness ✅ (95%)
+### P2 — Training correctness ✅ (100%)
 
 - [x] Torch model + chunked CE (no T4 OOM), Muon, WSD schedule, resume guard
-- [x] 19/19 selftest on T4
+- [x] **24/24 selftest on T4** (2026-12-04) — artifact published
 - [x] **Numerics hardening** (ADR-free, `docs/audit/02-numerics.md`):
       one softcap path, bf16 guard, safe resume, RNG state, `weights_only`,
       parameter-count conventions
 - [x] **Full-forward parity** oracle↔torch (`C3`), softcap/logits agreement
       (`C4`)
-- [ ] **Re-run the 21-check selftest on T4** and publish the artifact
+- [x] **Large-context + DDP** (`D4` 0.0 backend agreement, `D5` 32k step
+      with no materialised mask, `DDP_SMOKE_OK` on 2× T4)
 
-**Gate:** 21/21 on Tesla T4, artifact in `artifacts/`, and every torch claim
-in the docs traceable to a named check.
+**Gate:** met — 24/24 on Tesla T4, artifact in `artifacts/`, and every torch
+claim in the docs traceable to a named check.
 
-### P3 — Pilot evidence ⬜ (0%)
+### P3 — Pilot evidence 🔄 (15%)
 
-The ablation ladder at pilot scale (52.8M, 1000 steps ≈ 1.6 GPU-h each):
+The ablation ladder at pilot scale (52.8M, 1000 steps ≈ 2.3 GPU-h each):
 architecture (`pilot_deep`, `pilot_wide`, `pilot_hd128`), attention
 (`pilot_win512`, `pilot_all_rope`), training (`pilot_v2` = embed_scale +
 softcap), plus LR/mix sweeps.
 
 **Gate:** every variant within 1% of the base parameter count (enforced by
-`scripts/ablation_configs.py`), each with a val_bpb and a throughput number,
-and a **pre-registered decision rule** (e.g. ">0.5% bpb at <5% throughput
+`scripts/ablation_configs.py` — verified: all seven pilot variants are
+within 0.12%), each with a val_bpb and a throughput number, and a
+**pre-registered decision rule** (e.g. ">0.5% bpb at <5% throughput
 cost") written *before* the runs. Winner(s) frozen into the Nano config by an
 ADR.
+
+**Status:** row 1 of 7 done (`pilot_base`: val 3.7165 @ 1000 steps,
+7,884 tok/s; tracker `ablations/results.jsonl`). **Two repairs before the
+next row**: the runner must emit `val_bpb` (`KISLAP_BYTES_PER_TOKEN`) and the
+val estimate must be raised from 4 to ≥16 batches, because a 32k-token
+estimate cannot resolve a 0.5% rule (`docs/audit/02-numerics.md` N16).
 
 ### P4 — Nano pretrain ⬜ (0%)
 
@@ -360,7 +395,7 @@ format, license-gated distillation from the user's NVIDIA NIM teachers
 no thinking block; think emits a bounded one; boost emits a longer one plus
 tool use), and a Taglish-input test shows Filipino/English output.
 
-### P6 — Serving: "Buntuan Serve" ⬜ (0%)
+### P6 — Serving: "Buntuan Serve" 🔄 (40%)
 
 One process, two API surfaces: OpenAI-compatible (`/v1/chat/completions`,
 `/v1/models`) for OpenCode/Cline/Kilo/Codex/DeepSeek Harness, plus an
@@ -369,26 +404,54 @@ One process, two API surfaces: OpenAI-compatible (`/v1/chat/completions`,
 without GGUF conversion); GGUF/llama.cpp is the edge route, not a dependency.
 Ollama: recon only.
 
+**Status (2026-12-04):** the wire formats, the auth model (per-launch token,
+Host/Origin checks before auth), the trace log and 26 tests are done, and the
+harness backend (`session_backend`) is wired. **The missing half is the
+model:** there is no torch KV-cache decoder and no `checkpoint → ChatModel`
+factory, so the server can only serve `--demo` or a caller-written backend.
+
 **Gate:** the same model answers through all six harnesses with one prompt and
 one tool call; a 64k context survives a compaction round-trip.
 
-### P7 — Buntuan Core (the agent harness) ⬜ (0%)
+### P7 — Buntuan Core (the agent harness) ✅ (85%)
 
 See §6 for the contracts. Build order: tool schema + registry → tool loop →
 MCP client → memory → RAG → compaction → subagents → sandbox tiers →
 self-correction → Verified Mode.
 
+**Status (2026-12-04):** the whole chain is implemented, stdlib-only and
+tested — flat tool dialect with structured errors, mode budgets, the tool
+loop with a replayable trace, durable typed memory (BM25 + recency), RAG with
+resolvable citations, structured compaction that survives a restart, the MCP
+client (streamable HTTP + stdio), workspace file tools with path
+containment, sandbox T0/T1/T2, Verified Mode (verified/flagged) and the
+Taglish output policy. The **P7 gate is green**: a scripted task reads real
+files, runs a real failing test inside the sandbox, fixes it through the
+tool, re-runs it, and has the explanation verified against that run.
+
+**Open:** subagents (`core/subagents.py`) and the self-correction loop are
+library-only — nothing composes them into `Session` yet — and no launcher
+loads an MCP server from a config file.
+
 **Gate:** a scripted task ("read these files, fix the failing test, explain
 the change") completes end-to-end through the harness with every step logged
 and replayable.
 
-### P8 — Bench + Verified Mode 🔄 (40%)
+### P8 — Bench + Verified Mode 🔄 (45%)
 
 Protocol frozen (`docs/audit/06-bench.md`): teacher-forced loglikelihood
 first (Belebele `tgl_Latn` + `ceb_Latn` negative control, XNLI `fil`,
 Global-MMLU Filipino, own holdout cloze), with **13-gram decontamination**
 and a published drop count; generation tasks (IFEval, HumanEval, MBPP,
 Taglish-output check) after the serving path exists.
+
+**Corrections (2026-12-04):** `facebook/xnli` has **no Filipino config** —
+the slot cannot exist as written. The BATAYAN NLI set (`aisingapore/SEA-NLI`)
+is **manual-gated**; `aisingapore/NLR-NLI` is summarization data, not NLI.
+The runner therefore records the slot as `UNAVAILABLE` and the protocol
+document needs the same correction. The runner itself is written and was
+fixed in this audit (deterministic checkpoint selection, correct choice
+scoring) — but **it has never run**, so no score exists yet.
 
 **Gate:** a score without a decontamination count is not a result; baselines
 are scored by the identical code path in the identical kernel; the private

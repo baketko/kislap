@@ -24,7 +24,7 @@ sharp enough to be useful — plus its own agent harness.
 | `kislap/train/kernels/` | The code that actually runs on Kaggle (data, training, selftest, bake-offs) |
 | `kislap/sandbox/` | Tiered execution sandbox (T0 rlimits now; proot/WASM later) |
 | `kislap/console/` | Kislap Console — local credential UI + vault (hardened against CSRF) |
-| `kislap/core/` | Agent harness — **planned (M7)**; contracts in `docs/MASTER_LOOP.md` §5 |
+| `kislap/core/` | Agent harness — built and tested (tools, modes, memory, RAG, compaction, MCP, Verified Mode, language policy; subagents/self-correction are library-only so far) |
 | `docs/` | [Intel](docs/research/), [decisions](docs/decisions/), [audit](docs/AUDIT.md) |
 
 Start with [`docs/README.md`](docs/README.md) — the documentation index.
@@ -64,12 +64,27 @@ NIM client, Console vault + server, tests.
 corpus sizes audited; tokenizer bake-off run and published to
 `Caasiyatnilab/kislap-tokenizers` (public, 4 candidates).
 
-**M2 — pilot pipeline. Active.** PyTorch model matches the blueprint exactly
-(52,768,512 params); the `kaggle-selftest` kernel passes **13/13 on a Tesla T4**
-(torch 2.11.0+cu130): RoPE/mask parity with the stdlib oracle (err 0.0), chunked
-cross-entropy equal to the naive path, gradient-checkpoint equivalence, fp16 +
-GradScaler + Muon all verified. Remaining: tokenizer decision by val bits/byte, 1B-token
-shard build, 1k-step pilot run.
+**M2/M3 — pilot pipeline and tokenizer. Done (one open item).** The PyTorch
+model matches the blueprint exactly (**52,932,352** params at the shipping 32k
+vocabulary); the `kislap-selftest` kernel passes **24/24 on a Tesla T4**
+(torch 2.11.0+cu130) — RoPE/mask parity with the stdlib oracle (err 0.0),
+chunked cross-entropy equal to the naive path, gradient-checkpoint
+equivalence, fp16 + GradScaler + Muon verified, **DDP across 2× T4**
+(`DDP_SMOKE_OK`), and a **32k forward+backward+step with no materialised
+mask** (the `chunked` backend). The tokenizer is settled on evidence:
+**bpe32k** (ADR 0006 parameter-parity + ADR 0007 shuffled re-confirmation).
+A 200M-token interleaved, 13-gram-decontaminated corpus is built and
+published. Open: the **1B-token** corpus.
+
+**M4 — ablation ladder. Active.** Row 1 of 7: `pilot_base` (53M, 1000 steps,
+65.5M tokens) — val loss 6.0184 → **3.7165**, 7,884 tok/s on one T4. The
+runner and the decision rule are stated in `docs/audit/08-project-audit-2026-12-04.md`.
+
+**The model itself is not trained yet.** No Nano weights exist; the harness
+(`kislap/core/`), the serving layer (`kislap/serve/`) and the bench
+(`kislap/train/kernels/bench/`) are built and tested, but a torch inference
+path and a bench score are still open. The honest capability ledger is
+[`docs/audit/08-project-audit-2026-12-04.md`](docs/audit/08-project-audit-2026-12-04.md) §4.
 
 See [`ROADMAP.md`](ROADMAP.md) for milestones and [`docs/AUDIT.md`](docs/AUDIT.md)
 for the correctness audit and open risks.

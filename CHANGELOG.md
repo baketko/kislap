@@ -4,6 +4,37 @@ All notable changes to Kislap. Format: [Keep a Changelog](https://keepachangelog
 versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
 
 ## [Unreleased]
+### Fixed
+- **Token accounting (every run since 2026-12-02).** The DDP refactor
+  shadowed the per-micro token count with the micro-batch *index*, so
+  `train` events reported 56 tokens/step instead of 65,536 and `tok_per_s`
+  was wrong by ~1000×; checkpoints written in that window store a wrong
+  `tokens` value. Training math was unaffected. Now a pure
+  `tokens_per_step()` helper with regression tests.
+- **The long-context backend had no route from the CLI.** `pretrain.py`
+  gains `--attn-backend {sdpa,flex,chunked}` (plus runner env
+  `KISLAP_ATTN_BACKEND` / `KISLAP_NO_GQA_SDPA`), refuses the known sm75
+  trap (native GQA + causal mask at ≥16k → naive kernel → ~32 GiB OOM) with
+  the remedy in the message, and the ladder runner can emit `val_bpb`
+  (`KISLAP_BYTES_PER_TOKEN`) — the metric ADR 0004's decision rule is
+  written in.
+- **Bench runner scoring bugs** (found before its first run): a truncated
+  prompt+choice scored prompt tokens as the answer; position 0 indexed the
+  last position's logits; `find_checkpoint()` picked whatever glob returned
+  first. Choices are now never cut, position 0 is never scored, and the
+  checkpoint pick is deterministic.
+- **`scripts/kaggle_run.py` exited 0 after a failed kernel** — a chained
+  watcher reported green over a dead run. Terminal `error`/`cancel`/`fail`
+  now exits 8 after the log is fetched.
+
+### Added
+- **Track 8 — full-project audit** (`docs/audit/08-project-audit-2026-12-04.md`):
+  plan-vs-reality for the 13 locked requirements and every phase (7
+  implemented · 5 partial · 1 planned, 0 absent), the honest capability
+  ledger (no Nano weights, no torch inference path, no bench score yet),
+  external validation of the six core technical choices with sources, and
+  14 documented stale-claim corrections across README/ROADMAP/MASTER_LOOP.
+
 ### Changed
 - **License adopted: Apache-2.0** (was `TBD`). The ML-industry standard —
   an explicit patent grant matters for published model weights, and it is

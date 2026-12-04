@@ -7,6 +7,17 @@ Hugging Face client via DeepWiki) and executed on real hardware (Kaggle T4).
 This file records what was verified, what was broken, and what remains open. It is
 the evidence behind "all green" — not a claim of perfection.
 
+> **2026-12-04 update (current).** The full-project audit for this round is
+> **[`audit/08-project-audit-2026-12-04.md`](audit/08-project-audit-2026-12-04.md)**:
+> 14 findings, 5 of them fixed in the same round — a token-accounting bug that
+> survived since the DDP refactor (every run since 2026-12-02 reported 56
+> tokens/step), a missing route to the long-context backend (`--attn-backend`
+> + an sm75 OOM guard), two bench scoring bugs and non-deterministic
+> checkpoint selection, and a Kaggle runner that exited 0 after a failed
+> kernel. The plan-vs-reality matrix for the 13 locked requirements and every
+> phase, and the honest capability ledger for the model itself, are in that
+> file. The gate on this tree: **769 stdlib tests + 24/24 hardware checks**.
+
 > **2026-11-29 update.** A second, deeper audit ran in six tracks (spec, security,
 > numerics, protocols, kernel execution, design, bench). The per-track reports are
 > in **[`docs/audit/`](audit/)** — start at

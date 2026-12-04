@@ -10,27 +10,34 @@ This file is the checklist view of the same plan.
 |---|---|---|---|
 | M0 | Foundation | Repo, config blueprint, stdlib reference model, smoke BPE, T0 sandbox, NIM client, Console vault/server, tests | **done** |
 | M1 | Kaggle loop + data audit | Push → run → fetch proven; corpus sizes audited; tokenizer bake-off published | **done** |
-| M2 | Pilot pipeline | PyTorch model parity, pretrain loop, auto-bundler, pilot data/train kernels, first GPU run | **active** |
-| M3 | Tokenizer decision + pilot data | Loss bake-off picks the tokenizer; ~1B-token uint16 shards on Kaggle | active |
-| M4 | Pilot ablations | 53M pilot: architecture/mix/LR ablations; winners frozen into Nano | planned |
+| M2 | Pilot pipeline | PyTorch model parity, pretrain loop, auto-bundler, pilot data/train kernels, first GPU run | **done** (24/24 selftest on T4, first real run published) |
+| M3 | Tokenizer decision + pilot data | Loss bake-off picks the tokenizer; ~1B-token uint16 shards on Kaggle | **active** — tokenizer settled (bpe32k, ADR 0006/0007); 200M-token corpus built, the 1B-token build is open |
+| M4 | Pilot ablations | 53M pilot: architecture/mix/LR ablations; winners frozen into Nano | **active** — row 1 of 7 done (`pilot_base` val 3.7165) |
 | M5 | Nano pretrain | 275M model, staged context 4k→8k→32k→64k, ~20B tokens on free T4 tiers | planned |
 | M6 | Post-training | SFT on Filipino/English + reasoning traces (distilled from licensed teachers), tool-call format | planned |
-| M7 | Kislap Core | Agent harness: tools, MCP, RAG, memory, sandbox tiers, subagents, self-correction | in progress (core built; P7 gate green) |
-| M8 | Forge + Bench + Console | Builder workflows, eval suite (incl. Verified Mode), credentials console polish | planned |
-| M9 | Kislap Serve | One server, two API surfaces (OpenAI + Anthropic Messages), six-harness compatibility | code landed + security-hardened; six-harness compatibility untested |
+| M7 | Kislap Core | Agent harness: tools, MCP, RAG, memory, sandbox tiers, subagents, self-correction | in progress (core built + P7 gate green; subagents/self-correction not composed) |
+| M8 | Forge + Bench + Console | Builder workflows, eval suite (incl. Verified Mode), credentials console polish | planned (bench runner written, never run) |
+| M9 | Kislap Serve | One server, two API surfaces (OpenAI + Anthropic Messages), six-harness compatibility | code landed + security-hardened; **no torch backend yet** and six-harness compatibility untested |
 | M10 | Multimodal | Frozen vision tower + projector, cached embeddings, captioning/VQA gate | planned |
 | M11 | Kislap 1 Mini | ~600M applying everything Nano learned; beats Nano on the frozen bench | planned |
 
 ## M2 exit criteria (current focus)
 
-- [x] Torch model matches the blueprint exactly (52,850,432 params at 64k vocab) — verified on T4
+- [x] Torch model matches the blueprint exactly (**52,932,352** params at the
+      shipping 32k vocabulary) — verified on T4 (`selftest` `A1`)
 - [x] RoPE / mask parity with the stdlib oracle — verified (err 0.0)
 - [x] **Full-forward parity** oracle↔torch (all attention kinds, GQA, QK-norm, RoPE/NoPE, both flag sets) — `selftest` C3
 - [x] Gradient checkpointing is numerically equivalent — verified (grad diff 0.0)
 - [x] fp16 + GradScaler + Muon reduce loss on a T4
-- [x] Self-test kernel: **22/22 on Tesla T4** (torch 2.11.0+cu130) — includes the
-      C3 full-forward parity, C4 softcap and the new I1 checkpoint-roundtrip check;
-      H1 now verifies the shipping bpe32k tokenizer
+- [x] Self-test kernel: **24/24 on Tesla T4** (torch 2.11.0+cu130) — artifact
+      `artifacts/kaggle-kislap-selftest/output/selftest.md`
+- [x] **Large-context attention**: `chunked` and `flex` backends agree with
+      `sdpa` at **0.0** max-logit error (`D4`), and a 32k fp16
+      forward+backward+step runs with an **empty mask cache** (`D5`)
+- [x] **DDP across 2× T4** — `DDP_SMOKE_OK` (spawn, NCCL, rank-collective
+      non-finite guard, AMP scale sync, resume)
+- [x] `--compile` wired; long-context backend reachable from the CLI
+      (`--attn-backend chunked`) with an sm75 guard for the known OOM trap
 - [x] **Resume smoke**: the published pilot v2 checkpoint (HF
       `Caasiyatnilab/kislap-pilot`, 554 MB, sha-pinned) downloaded inside the
       kernel, rebuilt its config from the artifact, and continued training
@@ -38,20 +45,21 @@ This file is the checklist view of the same plan.
       finite post-resume losses (24.78 → 24.55 on a random-token toy shard),
       clean finish. The audit's last open training-loop claim is closed.
 - [x] Architecture upgrades adopted (ADR 0004) + ablation ladder generator
-- [x] Tokenizer loss bake-off run: **bpe64k wins by 2.78%** → ADR 0005 (provisional)
-- [x] **Parameter-parity confirmation** of the tokenizer (equal budget, stratified val) —
-      Kaggle `kislap-tokenizer-loss` v6: **bpe32k wins** (1.2896 < 1.3001 < 1.3078 bpb)
-      → ADR 0006
-- [x] **Shuffled re-confirmation** (v7, P12 fix applied) — bpe64k nominally wins by
-      **0.27%**, below the pre-registered 0.5% bar → **bpe32k upheld (ADR 0007)**;
-      no corpus rebuild needed, the pinned builder stays correct
+- [x] Tokenizer decision: **bpe32k** — parameter-parity confirmation
+      (1.2896 < 1.3001 < 1.3078 bpb) → ADR 0006, upheld by the shuffled
+      re-confirmation (v7, 0.27% < the 0.5% bar) → ADR 0007
 - [x] **First real training run**: `kislap-pilot-train` v1 — 300 steps, 19.66M tokens,
       val_loss 5.78 → 4.78, checkpoints published (report: `artifacts/kislap-pilot-train/`)
 - [x] A32 fixed: the pilot kernel can no longer train on a wrong-vocabulary corpus
 - [x] Pilot train v2 on the **bpe64k** corpus — val_loss 6.035 → **4.9581** @ 300 steps,
       6,695 tok/s, 554 MB checkpoint downloaded end-to-end (`artifacts/kislap-pilot-train/output/`)
-- [ ] 1B-token uint16 corpus tokenized with **bpe32k** (ADR 0006; `pilot_data` defaults to it)
+- [x] 200M-token uint16 corpus tokenized with **bpe32k**, interleaved across
+      sources, 13-gram decontaminated, per-source counts published
+      (`artifacts/kaggle-kislap-pilot-data/output/meta.json`)
+- [ ] 1B-token uint16 corpus (the pilot corpus is 200M — enough for the ladder,
+      not enough for Nano)
 - [ ] Ablation ladder: 7 pilot variants at ≥1 token/param, winners frozen into Nano
+      (1 of 7 done: `pilot_base`, val 3.7165 @ 1000 steps, 7,884 tok/s)
 
 ## M7 exit criteria (Kislap/Buntuan Core — built ahead of the GPU)
 

@@ -99,6 +99,17 @@ def nonfinite_action(streak: int, limit: int) -> str:
     return "abort" if streak >= limit else "skip"
 
 
+def tokens_per_step(batch_size: int, seq_len: int, grad_accum: int) -> int:
+    """Tokens consumed by one optimizer step on one rank.
+
+    Kept as a pure helper because this number is written to checkpoints and
+    to every ``train`` event: the DDP refactor once shadowed the per-micro
+    token count with the micro-batch *index*, so reports claimed 56 tokens
+    per step instead of 65,536.
+    """
+    return batch_size * seq_len * grad_accum
+
+
 def bits_per_byte(loss_nats: float, bytes_per_token: float) -> float:
     """Vocabulary-invariant quality metric (nanochat-style val_bpb)."""
     if bytes_per_token <= 0:
@@ -174,7 +185,7 @@ def _config_from_args(args) -> KislapConfig:
     overrides = {}
     if getattr(args, "vocab_size", 0):
         overrides["vocab_size"] = int(args.vocab_size)
-    for flag in ("embed_scale", "logit_softcap", "local_window"):
+    for flag in ("embed_scale", "logit_softcap", "local_window", "attn_backend"):
         value = getattr(args, flag, None)
         if value is not None:
             overrides[flag] = value
@@ -237,6 +248,24 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
         "cuda" if torch.cuda.is_available() else "cpu"
     )
     cfg = _config_from_args(args)
+    # -- long-context guard (the sm75 D5 finding) -------------------------
+    # On sm_75 (T4) `enable_gqa=True` with a causal mask at >=16k dispatches
+    # a non-fused kernel that materialises the full attention matrix (~32 GiB
+    # at 32k): the run dies with an OOM after minutes of paid quota. The
+    # chunked backend was proven to take a 32k step on the same GPU
+    # (selftest D4/D5, 24/24 on a T4), so refuse the known-bad combination
+    # instead of discovering it again on a long run.
+    if (device.startswith("cuda") and getattr(args, "seq_len", 0) >= 16384
+            and cfg.attn_backend == "sdpa" and cfg.use_gqa_sdpa
+            and torch.cuda.get_device_capability() < (8, 0)):
+        major, minor = torch.cuda.get_device_capability()
+        raise RuntimeError(
+            "refusing to train at seq_len=%d with native SDPA GQA on sm_%d%d: "
+            "that combination dispatches a non-fused kernel and materialises "
+            "the full attention matrix. Use --attn-backend chunked (proven at "
+            "32k by selftest D4/D5) and/or --no-gqa-sdpa."
+            % (args.seq_len, major, minor)
+        )
     out_dir = Path(args.out_dir)
     # EVERY rank creates/ sees out_dir: the resume path checks
     # ckpt_path.exists() per rank, and a rank-1 check racing a rank-0 mkdir
@@ -391,7 +420,7 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
     model.train()
     t0 = time.monotonic()
     step = start_step
-    micro = args.batch_size * args.seq_len
+    step_tokens = tokens_per_step(args.batch_size, args.seq_len, args.grad_accum)
     nonfinite = 0
     while step < args.steps:
         # -- learning rate
@@ -405,11 +434,11 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
         muon.zero_grad(set_to_none=True)
         adamw.zero_grad(set_to_none=True)
         loss_sum = 0.0
-        for micro in range(args.grad_accum):
+        for micro_idx in range(args.grad_accum):
             x, y = loader.batch(args.batch_size, device)
             # no_sync() covers the forward AND the backward (docs): gradients
             # accumulate locally; the group's last micro-step syncs.
-            last_micro = micro == args.grad_accum - 1
+            last_micro = micro_idx == args.grad_accum - 1
             ctx = (model.no_sync()
                    if (ddp_on and not last_micro) else contextlib.nullcontext())
             with ctx:
@@ -472,7 +501,7 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
                 scaler.update(float(scale_t.item()))
 
         step += 1
-        tokens_seen += micro * args.grad_accum
+        tokens_seen += step_tokens
         if rank == 0 and (step % args.log_every == 0 or step == start_step + 1):
             elapsed = time.monotonic() - t0
             print(
@@ -553,6 +582,11 @@ def main(argv: Optional[list] = None) -> int:
                         help="apply weight decay to embeddings (ablation)")
     parser.add_argument("--no-gqa-sdpa", action="store_true",
                         help="materialise K/V repeats instead of native SDPA GQA")
+    parser.add_argument("--attn-backend", default=None,
+                        choices=["sdpa", "flex", "chunked"],
+                        help="attention backend (default: the config's own). "
+                             "'chunked' is the long-context path proven on sm75 "
+                             "by selftest D4/D5 (no (T,T) mask is materialised)")
     parser.add_argument("--seq-len", type=int, default=2048)
     parser.add_argument("--batch-size", type=int, default=8, help="per-device micro batch")
     parser.add_argument("--grad-accum", type=int, default=4)

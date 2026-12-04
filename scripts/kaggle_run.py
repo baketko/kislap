@@ -187,6 +187,11 @@ def main() -> int:
         time.sleep(delay)
         delay = min(delay * 1.5, 60.0)
 
+    # A kernel that ended in error/cancel/fail is a FAILED run: the exit code
+    # must say so, or a chained watcher keeps going and reports a green
+    # pipeline over a kernel that never produced a result.
+    failed = any(t in status.lower() for t in ("error", "cancel", "fail"))
+
     if args.no_download:
         print("fetching log only (--no-download) ...")
         try:
@@ -202,7 +207,7 @@ def main() -> int:
         except KaggleApiError as e:
             print("log fetch failed:", str(e)[:140])
             return 7
-        return 0
+        return 8 if failed else 0
 
     print("downloading output ...")
     files = None
@@ -227,6 +232,9 @@ def main() -> int:
         print("log tail:")
         for line in lines[-10:]:
             print("  ", line)
+    if failed:
+        print("KERNEL FAILED (status:", status, ") — see the log above", flush=True)
+        return 8
     return 0
 
 

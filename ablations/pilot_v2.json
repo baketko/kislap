@@ -27,5 +27,6 @@
   "wd_exclude_embeddings": true,
   "use_gqa_sdpa": true,
   "embed_scale": 22.627416997969522,
-  "logit_softcap": 30.0
+  "logit_softcap": 30.0,
+  "attn_backend": "sdpa"
 }

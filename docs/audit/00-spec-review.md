@@ -1,5 +1,13 @@
 # Track 0 — Spec and standards review
 
+> **Snapshot (2026-11-29, commit `99c9e0e`..`7fb68d9`).** The requirement
+> statuses below were true at that commit and are **superseded** for several
+> rows: the output-language policy, the mode runtime, Verified Mode, the
+> whole `kislap/core/` layer and the serve transport now exist in code with
+> tests (rows 2, 3, 5, 8, 9). The current statuses live in
+> [`08-project-audit-2026-12-04.md`](08-project-audit-2026-12-04.md) §2.
+> The honesty-audit method of this track is unchanged and still applies.
+
 Scope: the 13 locked requirements from the project spec, checked against the
 code, plus the repository's own documented standards, plus an honesty audit of
 every claim in the docs.

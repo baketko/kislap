@@ -66,17 +66,29 @@ from tokenizers import Tokenizer  # noqa: E402
 
 
 def find_checkpoint():
-    """The newest/ largest checkpoint under /kaggle/input."""
+    """Pick the checkpoint to score — deterministically, and visibly.
+
+    Failure mode 12 of the project: "a blind 'largest directory wins' —
+    selection must be explicit and deterministic". The old version took
+    whatever glob returned first, so attaching two runs silently scored a
+    random one. The rule is now: ``latest.pt`` wins; otherwise the most
+    recently modified checkpoint; ties broken by path so the order never
+    depends on the filesystem.
+    """
     candidates = []
     for pattern in ("/kaggle/input/**/*.pt", "/kaggle/working/**/*.pt"):
         for path in glob.glob(pattern, recursive=True):
-            if os.path.basename(path) == "latest.pt":
-                candidates.insert(0, path)
-            else:
-                candidates.append(path)
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                mtime = 0.0
+            candidates.append((path, mtime))
     if not candidates:
         return None
-    return candidates[0]
+    latest = [c for c in candidates if os.path.basename(c[0]) == "latest.pt"]
+    pool = latest or candidates
+    pool.sort(key=lambda c: (-c[1], c[0]))
+    return pool[0][0]
 
 
 def find_val_shards():
@@ -128,14 +140,28 @@ def load_model(ckpt_path, device):
 
 
 def choice_logprobs(model, tok, prompt, choices, device, batch_size=8):
-    """Summed and byte-normalised logprob of each choice given the prompt."""
+    """Summed and byte-normalised logprob of each choice given the prompt.
+
+    Sequences that do not fit the model's context are handled explicitly:
+    the *choice* is never cut (a truncated choice would be scored on text
+    the model never saw), the prompt is truncated from the left instead, and
+    a choice longer than the whole context is cut on the right with the
+    scored length reduced to what actually fits. The old code truncated the
+    concatenation and kept the original continuation length, which scored
+    prompt tokens as if they were the answer.
+    """
     prompt_ids = tok.encode(prompt).ids
+    max_len = int(model.cfg.max_seq_len)
     seqs, conts = [], []
     for choice in choices:
         choice_ids = tok.encode(choice).ids
         if not choice_ids:
             choice_ids = tok.encode(" ").ids
-        seqs.append((prompt_ids + choice_ids)[: model.cfg.max_seq_len])
+        if len(choice_ids) >= max_len:
+            choice_ids = choice_ids[: max_len - 1]
+        room = max_len - len(choice_ids)
+        head = prompt_ids[-room:] if room > 0 else []
+        seqs.append(head + choice_ids)
         conts.append(len(choice_ids))
     out = []
     for start in range(0, len(seqs), batch_size):
@@ -155,10 +181,16 @@ def choice_logprobs(model, tok, prompt, choices, device, batch_size=8):
             if n_cont <= 0 or len(s) < 2:
                 out.append((-1e9, -1e9))
                 continue
+            # Position 0 has nothing to condition on, so a continuation that
+            # starts there cannot be scored from its first token.
+            first = max(1, len(s) - n_cont)
+            if first >= len(s):
+                out.append((-1e9, -1e9))
+                continue
             total = 0.0
-            for pos in range(len(s) - n_cont, len(s)):
+            for pos in range(first, len(s)):
                 total += float(logprobs[i, pos - 1, s[pos]])
-            out.append((total, total / max(1, n_cont)))
+            out.append((total, total / max(1, len(s) - first)))
     return out
 
 
