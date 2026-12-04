@@ -114,12 +114,22 @@ def secret_source_reason(source: str) -> Optional[str]:
         if pattern.search(source or ""):
             return label
     # A credential-shaped assignment whose *value* is not a known shape
-    # (a short token, a local password) is still worth refusing.
+    # (a short token, a local password) is still worth refusing — but the
+    # name alone is not enough to refuse: `TOKENIZER_BASE = "https://…"`
+    # contains TOKEN and is a URL, not a secret. Judge the VALUE: refuse
+    # opaque literals, allow URLs, filesystem paths and env lookups.
     for match in re.finditer(
         r"(?im)^\s*[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)"
-        r"[A-Za-z0-9_]*\s*=\s*['\"][^'\"\n]{8,}['\"]",
+        r"[A-Za-z0-9_]*\s*=\s*['\"]([^'\"\n]{8,})['\"]",
         source or "",
     ):
+        value = match.group(1)
+        if value.startswith(("http://", "https://", "/", "./", "~")):
+            continue  # a URL or a path is not a credential
+        if re.fullmatch(r"[A-Za-z0-9_/.\[\]{}() +-]*", value) and (
+            "{" in value or "os." in value or "environ" in value
+        ):
+            continue  # an interpolation/env expression, not a literal
         return "a credential-shaped assignment"
     return None
 
