@@ -42,7 +42,9 @@ VALUE_PATTERNS: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
 SECRET_NAME_SUFFIXES = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PWD", "CREDENTIAL")
 
 # Our own pipeline variables. These are counts, URLs and config blobs — never
-# credentials — and they must stay usable through --env.
+# credentials — and they must stay usable through --env. (Note how many of
+# them end in TOKEN-ish words: the suffix deny-list alone would refuse them,
+# which is exactly why this allow-list exists and is tested.)
 ALLOWED_ENV_KEYS = frozenset(
     {
         "KISLAP_TARGET_TOKENS",
@@ -51,11 +53,17 @@ ALLOWED_ENV_KEYS = frozenset(
         "KISLAP_TOKENIZERS",
         "KISLAP_TOKENIZER_URL",
         "KISLAP_TOKENIZER_VARIANTS",
+        "KISLAP_BYTES_PER_TOKEN",
         "KISLAP_CONFIG_JSON",
         "KISLAP_CORPUS_MB",
         "KISLAP_STEPS",
         "KISLAP_PRESET",
         "KISLAP_SEQ_LEN",
+        "KISLAP_LR_MATRIX",
+        "KISLAP_ATTN_BACKEND",
+        "KISLAP_NO_GQA_SDPA",
+        "KISLAP_DATA_DIR",
+        "KISLAP_ALLOW_ANY_DATA_DIR",
         "PYTORCH_CUDA_ALLOC_CONF",
     }
 )
