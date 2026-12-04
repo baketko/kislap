@@ -123,7 +123,12 @@ def _pilot_ladder() -> dict:
         "pilot_hd128": replace(
             base, name="kislap-pilot-hd128", n_heads=4, n_kv_heads=1, head_dim=128
         ),
-        "pilot_win512": replace(base, name="kislap-pilot-win512", local_window=512),
+        # The window ablation at pilot scale: the base pilot already runs
+        # window 512, so "win512" would be a no-op re-run of the base. The
+        # meaningful single-variable test is the NANO window (2048) — does
+        # the shipping window help or hurt at pilot scale?
+        "pilot_win2048": replace(base, name="kislap-pilot-win2048",
+                                 local_window=2048),
         "pilot_all_rope": replace(base, name="kislap-pilot-all-rope", nope_every=0),
         "pilot_v2": replace(
             base,
