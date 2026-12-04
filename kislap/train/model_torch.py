@@ -107,11 +107,14 @@ def _chunked_local_attention(q, k, v, window: int, use_gqa: bool):
     the geometry is right (pure-python mirror, 0.0 delta) but the sm75 SDPA
     kernel mis-broadcasts the 2D mask across the GQA head mapping.
     """
-    if use_gqa:
-        rep = q.size(1) // k.size(1)
-        if rep > 1:
-            k = k.repeat_interleave(rep, dim=1)
-            v = v.repeat_interleave(rep, dim=1)
+    # Head expansion is UNCONDITIONAL in the chunked path: the per-chunk
+    # SDPA calls carry no enable_gqa (the T4 selftest showed that pairing
+    # mis-broadcasts the 2D mask across the GQA head mapping on sm75), so
+    # k/v must match q's head count exactly — whatever use_gqa_sdpa says.
+    rep = q.size(1) // k.size(1) if k.size(1) else 1
+    if rep > 1:
+        k = k.repeat_interleave(rep, dim=1)
+        v = v.repeat_interleave(rep, dim=1)
     T = q.size(2)
     device = q.device
     chunks = []
@@ -334,7 +337,7 @@ if torch is not None:
                 y = _chunked_local_attention(
                     q, k, v, self.window,
                     use_gqa=self.use_gqa and not self._gqa_unavailable,
-                )
+                )  # use_gqa is advisory here: heads are expanded unconditionally
                 return self.wo(y.transpose(1, 2).contiguous().view(B, T, -1))
             kwargs = {"is_causal": True} if self.kind == "global" else {"attn_mask": mask}
             rep = self.n_heads // self.n_kv

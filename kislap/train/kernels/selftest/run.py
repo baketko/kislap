@@ -425,12 +425,29 @@ def t_local_backends_agree():
     skipped = [b for b, o in logits.items() if o is None]
     if skipped:
         return {"skipped": skipped, "note": "FlexAttention unavailable on this torch"}
+    # single-head control: isolates the chunk/geometry from any GQA head
+    # mapping — if chunked diverges here too, the chunk math itself is wrong;
+    # if it agrees, the divergence lives in the head broadcast.
+    sh_cfg = replace(cfg, attn_backend="chunked", n_heads=1, n_kv_heads=1)
+    m_sh = KislapTorch(sh_cfg)
+    m_sh.eval()
+    with torch.no_grad():
+        lg_sh, _ = m_sh(idx, return_logits=True)
+    sh_cfg_sdpa = replace(cfg, n_heads=1, n_kv_heads=1)
+    m_sh_sdpa = KislapTorch(sh_cfg_sdpa)
+    m_sh_sdpa.eval()
+    with torch.no_grad():
+        lg_sh_sdpa, _ = m_sh_sdpa(idx, return_logits=True)
+    sh_err = float((lg_sh_sdpa - lg_sh).abs().max())
+
     for other in ("chunked", "flex"):
         err = float((logits["sdpa"] - logits[other]).abs().max())
-        assert err < 5e-4, f"{other} diverged from sdpa: max|Δlogit|={err}"
+        assert err < 5e-4, (f"{other} diverged from sdpa: max|Δlogit|={err}; "
+                            f"single-head control err={sh_err:.2e}")
     return {
         "max_err_chunked": float((logits["sdpa"] - logits["chunked"]).abs().max()),
         "max_err_flex": float((logits["sdpa"] - logits["flex"]).abs().max()),
+        "single_head_err": sh_err,
         "seq": 37, "window": 8,
     }
 
