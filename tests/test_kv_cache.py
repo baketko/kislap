@@ -66,6 +66,13 @@ class TestKVCacheStatic(unittest.TestCase):
         module = importlib.import_module("kislap.train.kv_cache")
         self.assertTrue(hasattr(module, "ContextLengthError"))
 
+    def test_pos_scale_reaches_the_cached_path(self):
+        # Inference-time interpolation must apply to the KV decoder too:
+        # a probe that sets cfg.rope_pos_scale would otherwise be silently
+        # ignored by the cached path (positions unscaled = another model).
+        self.assertIn("pos_scale=getattr(self.cfg, \"rope_pos_scale\", 1.0)",
+                      SOURCE)
+
 
 if __name__ == "__main__":
     unittest.main()

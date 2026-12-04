@@ -161,7 +161,12 @@ class TorchIncrementalKislap:
             want = min(self.max_seq_len,
                        max(end, (0 if self._cos is None else len(self._cos)) + 256))
             self._cos, self._sin = rope_tables_torch(
-                want, self.cfg.head_dim, self.cfg.rope_theta, device
+                want, self.cfg.head_dim, self.cfg.rope_theta, device,
+                # Inference-time interpolation must apply here too: a
+                # probe that sets cfg.rope_pos_scale would otherwise be
+                # silently ignored by the cached path (positions would be
+                # the unscaled ones — a different model than scored).
+                pos_scale=getattr(self.cfg, "rope_pos_scale", 1.0),
             )
         return self._cos[start:end], self._sin[start:end]
 
