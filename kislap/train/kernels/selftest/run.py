@@ -17,6 +17,9 @@
 #   H. tokenizer roundtrip, specials are single tokens, ids fit uint16
 #   I. the save/resume checkpoint format round-trips under the safe
 #      unpickler (weights_only=True) — pretrain.py's resume path
+#   J. the torch KV decoder reproduces the training forward exactly
+#      (prefill, step across cache growth and local-window trims) — what
+#      makes a published checkpoint servable
 #
 # Exits non-zero if any check fails, and writes selftest.json/md.
 import json
@@ -856,6 +859,72 @@ def t_checkpoint_roundtrip():
 
 # ---------------------------------------------------------------------------
 
+def t_torch_kv_parity():
+    """The torch KV decoder (kislap/train/kv_cache.py) must reproduce the
+    training forward exactly — prefill, step across cache growth, and step
+    across a local-window trim. This is what makes the published checkpoints
+    servable: the same weights, the same logits, O(1) work per token.
+
+    fp32 / CPU on purpose: the comparison is against the eager forward, not
+    a kernel, so any tolerance here is rounding, not physics.
+    """
+    from kislap.train import kv_cache
+
+    cfg = KislapConfig.micro()
+    model = KislapTorch(cfg).eval()
+    dec = kv_cache.TorchIncrementalKislap(model)
+    g = torch.Generator().manual_seed(7)
+    window = cfg.local_window or 8
+    # Long enough to cross several local-window trims; short enough to be fast.
+    prompt_len = 3 * window + 2
+    ids = torch.randint(0, cfg.vocab_size, (1, prompt_len), generator=g)[0].tolist()
+    with torch.no_grad():
+        full, _ = model(torch.tensor([ids]), return_logits=True)
+    rows = dec.prefill(ids)
+    probes = (0, cfg.vocab_size // 3, cfg.vocab_size - 1)
+    err_prefill = max(
+        abs(rows[p][v] - float(full[0, p, v]))
+        for p in range(prompt_len) for v in probes
+    )
+    assert err_prefill < 1e-4, f"prefill parity broken: {err_prefill}"
+
+    # Step parity: each new token must match a full re-run over the whole
+    # sequence — including steps taken after a trim already happened — and
+    # the greedy choice (the sampler's argmax) must agree too.
+    err_step = 0.0
+    argmax_agree = 0
+    steps = 4
+    seq = list(ids)
+    for _ in range(steps):
+        nxt = int(torch.randint(0, cfg.vocab_size, (1,), generator=g))
+        row = dec.step(nxt)
+        seq.append(nxt)
+        with torch.no_grad():
+            full2, _ = model(torch.tensor([seq]), return_logits=True)
+        err_step = max(
+            err_step,
+            max(abs(row[v] - float(full2[0, -1, v])) for v in probes),
+        )
+        argmax_agree += int(int(row.index(max(row))) == int(full2[0, -1].argmax()))
+    assert err_step < 1e-4, f"step parity broken: {err_step}"
+    assert argmax_agree == steps, f"greedy disagreement: {argmax_agree}/{steps}"
+
+    # Local layers must be trimmed to the window; global layers keep all.
+    kinds = cfg.layer_types()
+    entries = dec.cache_entries()
+    for li, kind in enumerate(kinds):
+        if kind == "local":
+            assert entries[li] <= window, (
+                f"local layer {li} not trimmed: {entries[li]} entries")
+    return {
+        "prompt_len": prompt_len,
+        "max_err_prefill": err_prefill,
+        "max_err_step": err_step,
+        "greedy_agree": f"{argmax_agree}/{steps}",
+        "cache_entries": entries,
+    }
+
+
 CHECKS = [
     ("A1_param_count", t_param_count),
     ("A2_forward_backward", t_forward_backward),
@@ -881,6 +950,7 @@ CHECKS = [
     ("G1_shard_loader", t_shard_loader),
     ("H1_tokenizer", t_tokenizer),
     ("I1_checkpoint_roundtrip", t_checkpoint_roundtrip),
+    ("J1_torch_kv_parity", t_torch_kv_parity),
 ]
 
 
