@@ -138,9 +138,15 @@ def _chunked_local_attention(q, k, v, window: int, use_gqa: bool):
 # ---------------------------------------------------------------------------
 
 
-def rope_tables_torch(seq_len: int, head_dim: int, theta: float, device):
+def rope_tables_torch(seq_len: int, head_dim: int, theta: float, device,
+                      pos_scale: float = 1.0):
+    """RoPE cos/sin tables. ``pos_scale`` is inference-time position
+    interpolation (docs/research/context-1m.md §4): positions are multiplied
+    by the scale before the angle, so a checkpoint trained at length L can
+    be probed at f×L with scale 1/f — no weights change. 1.0 is the training
+    value and is bit-identical to the old call."""
     half = head_dim // 2
-    pos = torch.arange(seq_len, device=device, dtype=torch.float32)
+    pos = torch.arange(seq_len, device=device, dtype=torch.float32) * pos_scale
     idx = torch.arange(half, device=device, dtype=torch.float32)
     angles = pos[:, None] / (theta ** (2.0 * idx / head_dim))[None, :]
     return angles.cos(), angles.sin()
@@ -444,7 +450,8 @@ if torch is not None:
                     # limit. 16 covers any realistic working set.
                     self._rope_cache.clear()
                 self._rope_cache[key] = rope_tables_torch(
-                    seq_len, self.cfg.head_dim, self.cfg.rope_theta, device
+                    seq_len, self.cfg.head_dim, self.cfg.rope_theta, device,
+                    pos_scale=getattr(self.cfg, "rope_pos_scale", 1.0),
                 )
             return self._rope_cache[key]
 

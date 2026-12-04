@@ -83,8 +83,16 @@ class KislapConfig:
     # mask — pure PyTorch, no Triton. GLOBAL layers are is_causal SDPA in
     # every backend.
     attn_backend: str = "sdpa"
+    # Inference-time context extension (docs/research/context-1m.md §4):
+    # position interpolation — every RoPE position is multiplied by this
+    # scale, so a model trained at 8k can be *probed* at 4x the positions
+    # with scale 0.25 without any training. 1.0 = off (bit-identical to the
+    # training forward; pinned by a test).
+    rope_pos_scale: float = 1.0
 
     def __post_init__(self) -> None:
+        if self.rope_pos_scale <= 0:
+            raise ValueError("rope_pos_scale must be positive")
         if self.dim != self.n_heads * self.head_dim:
             raise ValueError(
                 f"dim ({self.dim}) must equal n_heads*head_dim "

@@ -8,6 +8,44 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+class TestLongCtxProbeStatic(unittest.TestCase):
+    """The probe must respect the project's provenance + long-context rules."""
+
+    def setUp(self):
+        self.src = (ROOT / "kislap" / "train" / "kernels" / "longctx_probe"
+                    / "run.py").read_text(encoding="utf-8")
+
+    def test_module_compiles(self):
+        compile(self.src, "longctx_probe.py", "exec")
+
+    def test_checkpoint_load_is_weights_only(self):
+        self.assertIn("weights_only=True", self.src)
+
+    def test_sha_pin_required(self):
+        self.assertIn("KISLAP_CKPT_SHA256", self.src)
+        self.assertIn("mismatch", self.src)
+
+    def test_long_lengths_use_the_proven_path(self):
+        # The D5 rule: at >=16k the probe must force the chunked backend
+        # and disable native GQA — otherwise it measures the OOM, not the
+        # model.
+        self.assertIn('"chunked" if length >= 16384', self.src)
+        self.assertIn("use_gqa_sdpa=False if length >= 16384", self.src)
+
+    def test_filler_is_real_text_not_noise(self):
+        # Random-token filler is out-of-distribution; the probe must fill
+        # its haystack from the val shards.
+        self.assertIn("fromfile", self.src)
+        self.assertIn("uint16", self.src)
+
+
+if __name__ == "__main__":
+    unittest.main()
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
 KERNELS = ROOT / "kislap" / "train" / "kernels"
 
 

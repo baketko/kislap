@@ -185,7 +185,8 @@ def _config_from_args(args) -> KislapConfig:
     overrides = {}
     if getattr(args, "vocab_size", 0):
         overrides["vocab_size"] = int(args.vocab_size)
-    for flag in ("embed_scale", "logit_softcap", "local_window", "attn_backend"):
+    for flag in ("embed_scale", "logit_softcap", "local_window", "attn_backend",
+                 "rope_theta"):
         value = getattr(args, flag, None)
         if value is not None:
             overrides[flag] = value
@@ -587,6 +588,10 @@ def main(argv: Optional[list] = None) -> int:
                         help="attention backend (default: the config's own). "
                              "'chunked' is the long-context path proven on sm75 "
                              "by selftest D4/D5 (no (T,T) mask is materialised)")
+    parser.add_argument("--rope-theta", type=float, default=None,
+                        help="override rope_theta — the staged-context discipline: "
+                             "theta tracks the training length (docs/research/"
+                             "context-1m.md), so later stages raise it")
     parser.add_argument("--seq-len", type=int, default=2048)
     parser.add_argument("--batch-size", type=int, default=8, help="per-device micro batch")
     parser.add_argument("--grad-accum", type=int, default=4)

@@ -293,6 +293,9 @@ def main() -> int:
         argv += ["--attn-backend", backend]
     if os.environ.get("KISLAP_NO_GQA_SDPA") == "1":
         argv += ["--no-gqa-sdpa"]
+    theta = os.environ.get("KISLAP_ROPE_THETA")
+    if theta:
+        argv += ["--rope-theta", theta]
     # Vocabulary-invariant quality metric: the ladder's decision rule is
     # stated in val_bpb (ADR 0004), so the runner must emit it when the
     # corpus can say how many bytes a token covers. An explicit env value
