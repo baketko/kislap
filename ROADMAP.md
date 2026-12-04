@@ -16,7 +16,7 @@ This file is the checklist view of the same plan.
 | M5 | Nano pretrain | 275M model, staged context 4k→8k→32k→64k, ~20B tokens on free T4 tiers | planned |
 | M6 | Post-training | SFT on Filipino/English + reasoning traces (distilled from licensed teachers), tool-call format | planned |
 | M7 | Kislap Core | Agent harness: tools, MCP, RAG, memory, sandbox tiers, subagents, self-correction | in progress (core built + P7 gate green; subagents/self-correction not composed) |
-| M8 | Forge + Bench + Console | Builder workflows, eval suite (incl. Verified Mode), credentials console polish | planned (bench runner written, never run) |
+| M8 | Forge + Bench + Console | Builder workflows, eval suite (incl. Verified Mode), credentials console polish | **bench run** (first real score published; Forge + Console v2 still planned) |
 | M9 | Kislap Serve | One server, two API surfaces (OpenAI + Anthropic Messages), six-harness compatibility | code landed + security-hardened; **no torch backend yet** and six-harness compatibility untested |
 | M10 | Multimodal | Frozen vision tower + projector, cached embeddings, captioning/VQA gate | planned |
 | M11 | Kislap 1 Mini | ~600M applying everything Nano learned; beats Nano on the frozen bench | planned |
@@ -59,7 +59,14 @@ This file is the checklist view of the same plan.
 - [ ] 1B-token uint16 corpus (the pilot corpus is 200M — enough for the ladder,
       not enough for Nano)
 - [ ] Ablation ladder: 7 pilot variants at ≥1 token/param, winners frozen into Nano
-      (1 of 7 done: `pilot_base`, val 3.7165 @ 1000 steps, 7,884 tok/s)
+      (rows done: `pilot_base` 3.7165 leader · `pilot_deep` fails the rule ·
+      `pilot_wide` fails the rule · `pilot_hd128` running)
+- [x] **First bench published** (2026-12-04, `pilot_wide` @1000 steps):
+      own_cloze **1.0042 bpb** / 57.4% next-token acc on 204,600 held-out
+      tokens; Belebele tgl 24.0% / ceb 25.8% (≈25% chance — comprehension
+      is not learned at this token count; that is what the bigger builds
+      must move); decontamination drops = 0 from the eval side. Report:
+      `ablations/bench-pilot-wide.{json,md}`
 
 ## M7 exit criteria (Kislap/Buntuan Core — built ahead of the GPU)
 

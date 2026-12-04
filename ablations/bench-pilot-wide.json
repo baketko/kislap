@@ -1,0 +1,54 @@
+{
+  "type": "bench",
+  "date": "2026-12-04",
+  "checkpoint": {
+    "variant": "pilot_wide",
+    "step": 1000,
+    "tokens": 65536000,
+    "params": 52947520,
+    "sha256": "b6e22c74dd91dcb2\u2026"
+  },
+  "seed": 1337,
+  "ngram": 13,
+  "tasks": [
+    {
+      "task": "own_cloze",
+      "n_items": 200,
+      "tokens": 204600,
+      "bytes_per_token": 3.4265,
+      "bits_per_byte": 1.0042,
+      "next_token_accuracy": 0.5736
+    },
+    {
+      "task": "belebele_tgl",
+      "n_items": 900,
+      "accuracy": 0.24,
+      "accuracy_norm": 0.2344,
+      "n_dropped_decontam": 0,
+      "dataset": "facebook/belebele",
+      "config": "tgl_Latn"
+    },
+    {
+      "task": "belebele_ceb",
+      "n_items": 900,
+      "accuracy": 0.2578,
+      "accuracy_norm": 0.2344,
+      "n_dropped_decontam": 0,
+      "dataset": "facebook/belebele",
+      "config": "ceb_Latn"
+    },
+    {
+      "task": "nli_fil",
+      "status": "unavailable",
+      "dataset": "-",
+      "reason": "facebook/xnli has no 'fil' config; NewsPH-NLI is loading-script-based (datasets>=3 incompatible); Batayan NLI integration pending"
+    }
+  ],
+  "reading": {
+    "own_cloze": "bpb 1.0042 @ 204,600 held-out tokens, next-token acc 57.4% \u2014 the LM core works",
+    "belebele": "tgl 24.0% / ceb 25.8% vs 25% chance \u2014 comprehension NOT yet learned at 65.5M tokens; expected at this scale, this is what the 1B/20B builds must move",
+    "decontamination": "n_dropped = 0 on both Belebele sets \u2014 the corpus builder's 13-gram cleaning verified from the other side",
+    "controls": "hash_equivalence_ok (numpy==stdlib shingle hash); sha-pinned 474MB checkpoint downloaded in-kernel"
+  },
+  "note": "First bench of the project (P8 'never run' closed). Runner fixes from audit F3 held: deterministic checkpoint pick, correct choice scoring."
+}
