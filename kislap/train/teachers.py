@@ -1,0 +1,90 @@
+"""The teacher license gate — **code**, not prose (spec 7 / audit F7).
+
+The rule has always been written down (ADR 0002: block class-C teachers;
+the research intel: the Llama naming clause). A written rule does not stop
+a push; this module does. Every trajectory that carries teacher reasoning
+passes through :func:`require_teacher` before it can enter the SFT set, so
+a Llama-family output is structurally impossible in the training data
+rather than forbidden on paper.
+
+The allowlist is the families the user's NIM deployment offers and whose
+licenses permit distilled outputs:
+
+* **Gemma** — Gemma Terms of Use permit derivative models with distinct
+  naming; Llama's clause is the counterexample, not Gemma's.
+* **Qwen3** — Apache-2.0.
+* **DeepSeek-R1** — MIT.
+* **SEA-LION** — a SEA-language teacher, Apache-2.0 class.
+
+Anything else is refused until an ADR adds it: an allowlist is safer than
+a denylist because new providers default to *blocked*, not to *allowed*.
+"""
+from __future__ import annotations
+
+import re
+from typing import Dict, Tuple
+
+#: family key -> (human license label, the reason it is allowed)
+ALLOWED_FAMILIES: Dict[str, Tuple[str, str]] = {
+    "gemma": ("Gemma Terms of Use", "derivative-model clause permits distillation"),
+    "qwen": ("Apache-2.0", "license grants synthetic-data rights"),
+    "deepseek": ("MIT", "license grants synthetic-data rights"),
+    "sea-lion": ("Apache-2.0 class", "SEA-language teacher, open license"),
+}
+
+#: Substrings that identify a refused family. The Llama clause is the
+#: operative one ("outputs used to improve other models must carry the
+#: Llama name"); unknown providers are refused by not being on the
+#: allowlist at all.
+DENIED_MARKERS = (
+    "llama", "meta-llama",
+    "gpt-4", "gpt-5", "o1", "o3",          # OpenAI ToS: no output training
+    "claude",                                # Anthropic ToS: no output training
+    "gemini",                                # Google ToS: no output training
+)
+
+_FORBIDDEN_RE = re.compile(
+    "|".join(re.escape(marker) for marker in DENIED_MARKERS), re.IGNORECASE
+)
+
+
+class TeacherLicenseError(ValueError):
+    """The named teacher is not licensed for distilled outputs."""
+
+
+def teacher_allowed(name: str) -> Tuple[bool, str]:
+    """``(ok, reason)`` for a teacher model id.
+
+    The reason is safe to log: it names the family and the license, never
+    the credential.
+    """
+    if not name or not name.strip():
+        return False, "no teacher named — provenance is required, not optional"
+    if _FORBIDDEN_RE.search(name):
+        return False, (
+            f"{name!r} belongs to a family whose terms forbid training on "
+            "its outputs (or is unknown and unreviewed)")
+    lowered = name.lower()
+    for family, (license_label, why) in ALLOWED_FAMILIES.items():
+        if family in lowered or family.replace("-", "") in lowered:
+            return True, f"{family} ({license_label}: {why})"
+    return False, (
+        f"{name!r} is not on the allowlist "
+        f"({', '.join(sorted(ALLOWED_FAMILIES))}) — add it by ADR first")
+
+
+def require_teacher(name: str) -> str:
+    """The license label for an allowed teacher, or raise.
+
+    Every write path into the SFT set calls this: a trajectory's
+    ``teacher`` field is checked, not trusted.
+    """
+    ok, reason = teacher_allowed(name)
+    if not ok:
+        raise TeacherLicenseError(reason)
+    label = next(
+        license_label
+        for family, (license_label, _why) in ALLOWED_FAMILIES.items()
+        if family in name.lower() or family.replace("-", "") in name.lower()
+    )
+    return label

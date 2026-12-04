@@ -1,0 +1,172 @@
+"""The SFT trajectory factory: the anti-slop quality bar, in tests.
+
+A trajectory enters the SFT set only when the teacher is licensed, the
+wire format round-trips through the runtime's own parser, and a real
+check passed. These tests pin every refusal the factory must make —
+each one is a slop vector that would otherwise reach training data.
+"""
+import json
+import tempfile
+import unittest
+
+from kislap.train.sft_examples import (
+    render,
+    roundtrip_ok,
+    validate,
+    write_examples,
+)
+from kislap.train.teachers import TeacherLicenseError, require_teacher
+
+
+def good_trajectory(**over):
+    t = {
+        "id": "t-0001", "class": "agentic_task", "mode": "think",
+        "task": "read these files, fix the failing test, explain the change",
+        "system": "Fix the failing test.\nReasoning modes:\n- think …",
+        "teacher": "google/gemma-3-27b-it",
+        "loop": {"thinking": "The test subtracts instead of adding.",
+                 "malformed_calls": 0, "tool_rounds": 3,
+                 "stop_reason": "answer"},
+        "turns": [
+            {"role": "assistant", "thinking": "The test subtracts.",
+             "tool_calls": [{"tool": "read_file",
+                             "args": {"path": "mathutil.py"}, "id": "t1"}]},
+            {"role": "tool_result",
+             "payload": {"id": "t1", "tool": "read_file", "ok": True,
+                         "content": "def add(a, b):\n    return a - b"}},
+            {"role": "assistant", "thinking": "",
+             "tool_calls": [{"tool": "run_command",
+                             "args": {"command": "python3 -m unittest test_mathutil"},
+                             "id": "t2"}]},
+            {"role": "tool_result",
+             "payload": {"id": "t2", "tool": "run_command", "ok": True,
+                         "content": "Ran 1 tests OK"}},
+        ],
+        "answer": "add() returned a-b; now returns a+b and the suite passes.",
+        "checks": [{"name": "unittest test_mathutil", "ok": True}],
+    }
+    t.update(over)
+    return t
+
+
+class TestQualityBar(unittest.TestCase):
+    def test_good_trajectory_passes(self):
+        self.assertEqual(validate(good_trajectory()), [])
+
+    def test_unmeasured_outcome_is_refused(self):
+        t = good_trajectory(checks=[])
+        self.assertTrue(any("no *passed* check" in i for i in validate(t)))
+
+    def test_failing_check_only_is_refused(self):
+        t = good_trajectory(checks=[{"name": "suite", "ok": False}])
+        self.assertTrue(validate(t))
+
+    def test_unlicensed_teacher_is_refused(self):
+        t = good_trajectory(teacher="meta-llama/Llama-3.1-8B")
+        self.assertTrue(any("llama" in i.lower() for i in validate(t)))
+        t2 = good_trajectory(teacher="")
+        self.assertTrue(validate(t2))
+        t3 = good_trajectory(teacher="some/new-model-x")
+        self.assertTrue(any("allowlist" in i for i in validate(t3)))
+
+    def test_flash_must_not_think(self):
+        t = good_trajectory(mode="flash")
+        self.assertTrue(any("flash" in i for i in validate(t)))
+
+    def test_think_must_think(self):
+        t = good_trajectory(loop={"thinking": "", "malformed_calls": 0,
+                                  "tool_rounds": 3, "stop_reason": "answer"})
+        self.assertTrue(any("must think" in i for i in validate(t)))
+
+    def test_unpaired_tool_ids_are_refused(self):
+        t = good_trajectory()
+        t["turns"][1]["payload"]["id"] = "zzz"
+        self.assertTrue(any("do not pair" in i for i in validate(t)))
+
+    def test_malformed_calls_are_capped(self):
+        t = good_trajectory(loop={"thinking": "x", "malformed_calls": 3,
+                                  "tool_rounds": 3, "stop_reason": "answer"})
+        self.assertTrue(any("malformed" in i for i in validate(t)))
+
+    def test_class_needs_its_tool_rounds(self):
+        t = good_trajectory()
+        t["turns"] = t["turns"][2:]  # one round only
+        t["loop"]["tool_rounds"] = 1
+        self.assertTrue(any("agentic_task" in i for i in validate(t)))
+
+    def test_empty_answer_is_refused(self):
+        t = good_trajectory(answer="   ")
+        self.assertTrue(any("empty answer" in i for i in validate(t)))
+
+    def test_unknown_mode_is_refused(self):
+        t = good_trajectory(mode="turbo")
+        self.assertTrue(any("unknown mode" in i for i in validate(t)))
+
+
+class TestWireFormat(unittest.TestCase):
+    def test_roundtrip_through_the_runtime_parser(self):
+        ok, errs = roundtrip_ok(good_trajectory())
+        self.assertTrue(ok, errs)
+
+    def test_render_uses_the_runtime_tokens(self):
+        text = render(good_trajectory())
+        self.assertTrue(text.startswith("<|bos|><|system|>"))
+        self.assertIn("<|think|>", text)
+        self.assertIn("<|tool_call|>", text)
+        self.assertIn('"command": "python3 -m unittest test_mathutil"', text)
+        self.assertIn("<|/tool_result|>", text)
+        self.assertTrue(text.endswith("<|eos|>"))
+        # The flat dialect really is flat: a nested arg would have failed
+        # the parser in roundtrip_ok.
+
+    def test_mode_control_block_travels_for_non_default_modes(self):
+        text = render(good_trajectory(mode="boost"))
+        self.assertIn("<|mode:boost|>", text)
+        # think is the default and needs no marker
+        self.assertNotIn("<|mode:think|>", render(good_trajectory()))
+
+
+class TestBatchRefusal(unittest.TestCase):
+    def test_one_bad_trajectory_fails_the_batch(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/out.jsonl"
+            summary = write_examples(path, [good_trajectory(),
+                                            good_trajectory(id="t-2", checks=[])])
+            self.assertEqual(summary["written"], 1)
+            self.assertEqual(summary["rejected"], 1)
+            self.assertIn("error", summary)
+
+    def test_clean_batch_writes_and_counts(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/out.jsonl"
+            summary = write_examples(path, [good_trajectory(),
+                                            good_trajectory(id="t-2")])
+            self.assertEqual(summary["written"], 2)
+            self.assertEqual(summary["by_class"], {"agentic_task": 2})
+            with open(path, encoding="utf-8") as fh:
+                first = json.loads(fh.readline())
+            self.assertIn("text", first)
+            self.assertIn("teacher", first)
+
+
+class TestTeacherGate(unittest.TestCase):
+    def test_llama_is_refused_by_name(self):
+        ok, reason = require_teacher.__globals__["teacher_allowed"](
+            "meta-llama/Llama-3.1-8B")
+        self.assertFalse(ok)
+
+    def test_allowed_families_pass(self):
+        for name in ("google/gemma-3-27b-it", "Qwen/Qwen3-32B",
+                     "deepseek-ai/DeepSeek-R1", "aisingapore/SEA-LION-8B"):
+            ok, _ = require_teacher.__globals__["teacher_allowed"](name)
+            self.assertTrue(ok, name)
+
+    def test_require_teacher_raises_for_refused(self):
+        with self.assertRaises(TeacherLicenseError):
+            require_teacher("openai/gpt-5-mini")
+        with self.assertRaises(TeacherLicenseError):
+            require_teacher("")
+
+
+if __name__ == "__main__":
+    unittest.main()
