@@ -137,6 +137,12 @@ def main() -> int:
         print(f"pushing {meta['id']} (code: {code_file}) ...")
         try:
             response = api.push_kernel(meta, code)
+            if response.get("hasError") or response.get("error"):
+                # Kaggle rejected the push (GPU session cap reached, invalid
+                # source, quota). Polling a kernel that was never scheduled
+                # just burns 40 strikes on a 404 — fail fast with the reason.
+                print("push FAILED:", response.get("error"), flush=True)
+                return 2
         except KaggleApiError as e:
             print("push failed:", e)
             return 4

@@ -8,6 +8,16 @@ behind it is decoration.
 Status: protocol frozen. The runner is specified but not yet built. No model
 has been trained yet, so nothing here is a result.
 
+> **Correction 2026-12-02 (does not unfreeze the protocol's intent):** this
+> document names **XNLI-fil** as a task source. That dataset does not exist —
+> `facebook/xnli` has no Filipino config — and NewsPH-NLI is a loading-script
+> dataset that `datasets>=3` refuses to load. The NLI slot is recorded as
+> `UNAVAILABLE` by the runner until the **Batayan NLI** integration fills it
+> (BATAYAN, ACL 2025, MIT — the native-speaker-validated Filipino suite this
+> protocol's spirit already pointed at). The Belebele tgl/ceb tasks and the
+> 13-gram decontamination rule are unchanged, and the runner now reads the
+> real Belebele schema (`kernels/bench/run.py::build_belebele`).
+
 ---
 
 ## 1. Why the first runner is loglikelihood-only
