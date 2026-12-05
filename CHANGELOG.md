@@ -57,6 +57,10 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
   an appended query, own-prefix scoring + self-check, 1024 baseline, true
   train length, held-out perplexity, and a memory gate that skips
   known-OOM cells instead of burning GPU quota.
+- **HF model card** (`Caasiyatnilab/kislap-pilot`): YAML
+  `license: apache-2.0`, both LFS sha256 values, the real seq-1024 training
+  context, and `pilot-v2-64k` labelled legacy/unverified. Source copy:
+  `docs/model-card-pilot-wide.md`.
 - **Track 8 — full-project audit** (`docs/audit/08-project-audit-2026-12-04.md`):
   plan-vs-reality for the 13 locked requirements and every phase (7
   implemented · 5 partial · 1 planned, 0 absent), the honest capability

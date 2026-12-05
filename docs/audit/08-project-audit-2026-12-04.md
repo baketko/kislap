@@ -153,6 +153,11 @@ with **no README, no card, no license metadata**. The file is a 64k-vocab,
 a model card that states what the model is good at and how each number was
 produced; right now the Hub repo would mislead anyone who finds it.
 
+**Resolved 2026-12-05:** the card now has `license: apache-2.0`, both LFS
+sha256 values, the true training context (seq 1024), and labels
+`pilot-v2-64k` as a legacy/unverified artifact. The source copy is
+`docs/model-card-pilot-wide.md`.
+
 ### F9 — MED — the frozen bench protocol references a dataset that does not exist
 
 `docs/audit/06-bench.md` freezes "XNLI `fil`" as a scored task.
