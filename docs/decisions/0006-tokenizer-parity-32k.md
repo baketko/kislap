@@ -2,6 +2,16 @@
 
 Status: accepted · Date: 2026-12-01 · Supersedes [0005](0005-tokenizer-and-nano-budget.md)
 
+> **Evidence note (audit track 11, RED-3, 2026-12-05).** The v6 numbers in
+> the table below have **no artifact in this repository**. The v6 kernel's
+> output was not retained; the three copies of `kislap-tokenizer-loss` in
+> `artifacts/` all contain the **v7** re-run
+> (`artifacts/kaggle-kislap-tokenizer-loss/output/report.md`, bpe32k 1.2774 /
+> bpe48k 1.2908 / bpe64k **1.2739** / nopretok 1.3310). The *decision* in this
+> ADR stands — it is also the decision ADR 0007 re-reached on the corrected
+> protocol — but the v6 column is quoted here for the record only and is not
+> reproducible from anything in the repo. **Cite v7, not v6.**
+
 ## Context
 
 ADR 0005 adopted **bpe64k** on the strength of the first bake-off (v4), but

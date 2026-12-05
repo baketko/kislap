@@ -20,7 +20,7 @@ import os
 import time
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 try:
     import numpy as np
@@ -116,6 +116,36 @@ def tokens_per_step(batch_size: int, seq_len: int, grad_accum: int) -> int:
     per step instead of 65,536.
     """
     return batch_size * seq_len * grad_accum
+
+
+#: Fields of the CLI namespace that decide what a checkpoint *is*. A ladder
+#: row is a comparison of runs; a run is not comparable without these.
+#: (audit track 11, YELLOW-1: the pilot_v2 row is unreproducible today
+#: because none of them were recorded.)
+_RUN_FIELDS = (
+    "seed", "preset", "config_json", "steps", "seq_len", "batch_size",
+    "grad_accum", "warmup", "decay_ratio", "lr_matrix", "lr_other",
+    "weight_decay", "val_batches", "bytes_per_token", "logit_budget",
+    "grad_checkpointing", "vocab_size", "logit_softcap", "embed_scale",
+    "untie_embeddings", "attn_backend", "no_gqa_sdpa", "no_zero_init",
+    "no_wd_exclude_embeddings", "local_window",
+)
+
+
+def _run_record(args, cfg: KislapConfig, step_tokens: int) -> dict:
+    """The provenance block written into every checkpoint.
+
+    Only the fields that are actually present on the namespace are recorded
+    (the CLI is the only caller today), so a caller with a partial namespace
+    still produces a usable record instead of an AttributeError.
+    """
+    record: Dict[str, Any] = {"config_name": cfg.name, "tokens_per_step": step_tokens}
+    for name in _RUN_FIELDS:
+        if hasattr(args, name):
+            value = getattr(args, name)
+            if isinstance(value, (str, int, float, bool)) or value is None:
+                record[name] = value
+    return record
 
 
 def bits_per_byte(loss_nats: float, bytes_per_token: float) -> float:
@@ -396,6 +426,13 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
                     "device": device,
                     "amp": "fp16" if use_fp16 else ("bf16" if args.bf16 else "fp32"),
                     "world_size": world_size,
+                    "seed": args.seed,
+                    "seq_len": args.seq_len,
+                    "batch_size": args.batch_size,
+                    "grad_accum": args.grad_accum,
+                    "tokens_per_step": tokens_per_step(args.batch_size,
+                                                       args.seq_len,
+                                                       args.grad_accum),
                     "bundle_sha": os.environ.get("KISLAP_BUNDLE_SHA", ""),
                     "bundle_version": os.environ.get("KISLAP_BUNDLE_VERSION", ""),
                 }
@@ -421,6 +458,10 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
             # script was run directly rather than as a bundle.
             "bundle_sha": os.environ.get("KISLAP_BUNDLE_SHA", ""),
             "bundle_version": os.environ.get("KISLAP_BUNDLE_VERSION", ""),
+            # Everything needed to reproduce this run. A ladder row without
+            # its seed is not a measurement (audit track 11, YELLOW-1: the
+            # published pilot_v2 row has no recorded seed at all).
+            "run": _run_record(args, cfg, step_tokens),
             "rng": {
                 "numpy": loader.rng.bit_generator.state,
                 "torch": torch.get_rng_state(),

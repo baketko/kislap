@@ -7,6 +7,22 @@ Hugging Face client via DeepWiki) and executed on real hardware (Kaggle T4).
 This file records what was verified, what was broken, and what remains open. It is
 the evidence behind "all green" — not a claim of perfection.
 
+## ⚠️ Two bits/byte scales are in circulation — never compare them
+
+Every `bpb` in this repo is `loss / ln(2) / bytes_per_token`. **The divisor is
+per-run, so two bpb numbers are only comparable inside one protocol**
+(audit track 11, YELLOW-2):
+
+| where | corpus | bytes/token | example bpb |
+|---|---|---:|---:|
+| ablation ladder (`ablations/results.jsonl`, pilot runs) | the 200M-token shipping corpus | **3.5833** | 1.4910 (`pilot_v2` @ 1000 steps) |
+| tokenizer bake-off (`artifacts/*/tokenizer-loss/output/report.md`) | its own 700 MB corpus | **3.9798** | 1.2774 (bpe32k) |
+
+Both are internally consistent — `loss/ln2/bytes_per_token` checks out to 4
+decimals in each — and both are honest *within* their protocol. **The 1.49
+and the 1.28 are not the same measurement and must never appear in one
+table.** When quoting a bpb, name the corpus with it.
+
 > **2026-12-05 update (current).** The authoritative round is
 > **[`audit/11-deep-audit-2026-12-05.md`](audit/11-deep-audit-2026-12-05.md)**:
 > it supersedes `10`, `09` and `08` where they disagree, re-derives the

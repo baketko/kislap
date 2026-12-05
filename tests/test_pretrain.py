@@ -3,6 +3,7 @@ import importlib
 import math
 import unittest
 
+from kislap.config import KislapConfig
 from kislap.train.pretrain import (
     bits_per_byte,
     nonfinite_action,
@@ -223,6 +224,60 @@ class TestWsdLr(unittest.TestCase):
     def test_module_imports_without_torch(self):
         module = importlib.import_module("kislap.train.pretrain")
         self.assertTrue(hasattr(module, "ShardLoader"))
+
+
+class TestRunRecord(unittest.TestCase):
+    """A ladder row is only comparable if its seed is recorded.
+
+    Audit track 11, YELLOW-1: the published pilot_v2 row has no ``--seed`` in
+    its argv, so it is not reproducible. This pins the provenance block that
+    now goes into every checkpoint.
+    """
+
+    def _args(self, **kw):
+        from argparse import Namespace
+
+        base = dict(config_json=None, preset="pilot", seed=1337, steps=1000,
+                    seq_len=1024, batch_size=8, grad_accum=8, warmup=20,
+                    decay_ratio=0.3, lr_matrix=0.01, lr_other=0.001,
+                    val_batches=16, bytes_per_token=3.5833)
+        base.update(kw)
+        return Namespace(**base)
+
+    def test_the_seed_is_recorded(self):
+        from kislap.train.pretrain import _run_record
+
+        record = _run_record(self._args(), KislapConfig.pilot(), 65_536)
+        self.assertEqual(record["seed"], 1337)
+        self.assertEqual(record["tokens_per_step"], 65_536)
+        self.assertEqual(record["seq_len"], 1024)
+        self.assertEqual(record["config_name"], "buntuan-pilot-53m")
+
+    def test_a_different_seed_changes_the_record(self):
+        from kislap.train.pretrain import _run_record
+
+        a = _run_record(self._args(seed=1337), KislapConfig.pilot(), 65_536)
+        b = _run_record(self._args(seed=1338), KislapConfig.pilot(), 65_536)
+        self.assertNotEqual(a["seed"], b["seed"])
+
+    def test_a_partial_namespace_still_works(self):
+        from kislap.train.pretrain import _run_record
+
+        class _Partial:
+            seed = 99
+            steps = 10
+
+        record = _run_record(_Partial(), KislapConfig.pilot(), 65_536)
+        self.assertEqual(record["seed"], 99)
+        self.assertNotIn("lr_matrix", record)
+
+    def test_only_json_safe_scalars_are_recorded(self):
+        import json
+
+        from kislap.train.pretrain import _run_record
+
+        record = _run_record(self._args(), KislapConfig.pilot(), 65_536)
+        json.dumps(record)  # must not raise — it is torch.save()d
 
 
 class TestTokensPerStep(unittest.TestCase):

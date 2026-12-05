@@ -296,12 +296,14 @@ def main() -> int:
     theta = os.environ.get("KISLAP_ROPE_THETA")
     if theta:
         argv += ["--rope-theta", theta]
-    seed = os.environ.get("KISLAP_SEED")
-    if seed:
-        # The 2-seed confirmation plan (Track 8 F5): a variant that
-        # approaches the 0.5% bar is re-run at a second seed before any
-        # adoption talk — one env var, no code change.
-        argv += ["--seed", seed]
+    # Always pass the seed, matching pretrain's own default. Reading it from
+    # the environment *and leaving it off the argv* meant a run that did not
+    # set KISLAP_SEED recorded no seed at all and silently used 1337 — which
+    # is why the published pilot_v2 row is unreproducible (audit track 11,
+    # YELLOW-1). An explicit argv makes the run's identity visible in the
+    # kernel log, and KISLAP_SEED still selects the second confirmation seed
+    # (the Track 8 F5 plan).
+    argv += ["--seed", os.environ.get("KISLAP_SEED", "1337")]
     # Vocabulary-invariant quality metric: the ladder's decision rule is
     # stated in val_bpb (ADR 0004), so the runner must emit it when the
     # corpus can say how many bytes a token covers. An explicit env value

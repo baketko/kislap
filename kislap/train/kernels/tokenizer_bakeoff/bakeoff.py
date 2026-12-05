@@ -53,6 +53,35 @@ SPECIALS = [
     "<|memory|>",
 ]
 
+# Core Filipino function words whose single-token coverage decides how
+# expensive Filipino text is (audit track 12 §3: 26% more tokens than
+# English at the natural mix, because only 29 of these 35 are single tokens).
+FILIPINO_FUNCTION_WORDS = [
+    "ang", "ng", "sa", "na", "ay", "mga", "at", "ito", "iyon", "kung",
+    "para", "din", "rin", "lang", "naman", "kasi", "talaga", "po", "opo",
+    "oo", "hindi", "pwede", "gusto", "mahal", "araw", "gabi", "tubig",
+    "bahay", "tao", "bata", "kumusta", "salamat", "walang", "maraming",
+    "kislap",
+]
+
+
+def filipino_word_coverage(tok: Tokenizer) -> dict:
+    """How many of the core Filipino words are a single token, and what the
+    fragmentation costs. Reported per variant so the artifact shows the tax."""
+    single = []
+    fragmented = {}
+    for word in FILIPINO_FUNCTION_WORDS:
+        ids = tok.encode(word, add_special_tokens=False).ids
+        if len(ids) == 1:
+            single.append(word)
+        else:
+            fragmented[word] = len(ids)
+    return {
+        "single_token_words": len(single),
+        "of_total": len(FILIPINO_FUNCTION_WORDS),
+        "fragmented": fragmented,
+    }
+
 SOURCES = [
     ("filipino", "HuggingFaceFW/fineweb-2", "fil_Latn", 40),
     ("filipino", "MaAIos/HLPT2.0-filipino-subset", None, 20),
@@ -69,11 +98,21 @@ GPT2_RE = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\
 DIGITS_RE = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}{1,2}| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
 
 VARIANTS = [
-    ("bpe32k", 32000, "regex"),
-    ("bpe48k", 48000, "regex"),
-    ("bpe64k", 64000, "regex"),
-    ("bpe48k_nopretok", 48000, "none"),
-    ("bpe48k_digits", 48000, "digits"),
+    ("bpe32k", 32000, "regex", {}),
+    ("bpe48k", 48000, "regex", {}),
+    ("bpe64k", 64000, "regex", {}),
+    ("bpe48k_nopretok", 48000, "none", {}),
+    ("bpe48k_digits", 48000, "digits", {}),
+    # The Filipino-first tax, measured rather than assumed (audit track 12 §3):
+    # at the natural mix, Filipino costs ~26% more tokens than English for
+    # equivalent content (3.62 vs 4.56 bytes/token), because only 29 of 35 core
+    # Filipino function words are single tokens. Repeating the Filipino groups
+    # in the BPE *training* stream re-allocates merge budget to them at the
+    # same vocabulary size. This is the cheapest possible tokenizer fix: no
+    # architecture change, no vocabulary change, CPU-only, and it is measured
+    # against the incumbent on the same holdout.
+    ("bpe32k_fil3x", 32000, "regex", {"group_repeat": {"filipino": 3}}),
+    ("bpe32k_fil6x", 32000, "regex", {"group_repeat": {"filipino": 6}}),
 ]
 
 _only = os.environ.get("KISLAP_TOKENIZER_VARIANTS", "")
@@ -169,8 +208,20 @@ def main() -> int:
     print(f"training corpus: {len(train_all)} docs, ~{total_mb:.1f} MB")
 
     results = {}
-    for name, vocab, pretok_mode in VARIANTS:
+    for name, vocab, pretok_mode, options in VARIANTS:
         t0 = time.time()
+        # A group repeated N times in the training stream spends N times its
+        # natural merge budget on that language (audit track 12 §3).
+        repeat = (options.get("group_repeat") or {})
+        stream = train_all
+        if repeat:
+            weighted = []
+            for group in train:
+                copies = max(1, int(repeat.get(group, 1)))
+                weighted.extend(train[group] * copies)
+            stream = weighted
+            print(f"[{name}] weighting groups by {repeat}: "
+                  f"{len(stream)} docs from {len(train_all)}")
         tok = Tokenizer(models.BPE())
         tok.pre_tokenizer = make_pretokenizer(pretok_mode)
         tok.decoder = decoders.ByteLevel()
@@ -179,7 +230,7 @@ def main() -> int:
             special_tokens=SPECIALS,
             initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
         )
-        tok.train_from_iterator(train_all, trainer=trainer)
+        tok.train_from_iterator(stream, trainer=trainer)
 
         metrics = {}
         for g, texts in holdout.items():
@@ -200,6 +251,22 @@ def main() -> int:
         )
         metrics["train_seconds"] = round(time.time() - t0, 1)
         metrics["actual_vocab"] = tok.get_vocab_size()
+        metrics["filipino_word_coverage"] = filipino_word_coverage(tok)
+        # The shipped corpus's byte mix (EN 50 / FIL 20 / code 25 / math 5;
+        # math is not measured by this kernel, so the three measured groups
+        # are renormalised). Reporting the holdout "overall" alone flatters
+        # any Filipino-weighted variant: this bake-off's holdout is ~44%
+        # Filipino by bytes while the shipping corpus is 20% (research note
+        # 2026-12-05). bytes/token is a HARMONIC quantity — the mix figure is
+        # 1 / sum(byte_share / bpt), never a weighted mean of bpt.
+        ship = {"english": 0.50, "filipino": 0.20, "code": 0.25}
+        if all(f"bytes_per_token_{g}" in metrics for g in ship):
+            total_share = sum(ship.values())
+            metrics["bytes_per_token_shipping_mix"] = round(
+                1.0 / sum(ship[g] / total_share / metrics[f"bytes_per_token_{g}"]
+                          for g in ship),
+                4,
+            )
 
         tok.save(f"/kaggle/working/{name}.json")
         results[name] = metrics
@@ -208,21 +275,30 @@ def main() -> int:
     report = {
         "corpus_mb": round(total_mb, 1),
         "sources": SOURCES,
-        "variants": {n: {"vocab": v, "pretok": m} for n, v, m in VARIANTS},
+        "variants": {n: {"vocab": v, "pretok": m, **o} for n, v, m, o in VARIANTS},
         "results": results,
     }
     with open("/kaggle/working/report.json", "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
 
     lines = ["# Kislap tokenizer bake-off v1", "", f"corpus: ~{total_mb:.1f} MB", ""]
-    lines.append("| variant | vocab | fil bpt | eng bpt | code bpt | taglish probe | premium fil/eng |")
-    lines.append("|---|---:|---:|---:|---:|---:|---:|")
+    lines.append("| variant | vocab | fil bpt | eng bpt | code bpt | taglish probe | premium fil/eng | fil words | **shipping-mix bpt** |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for name, m in results.items():
+        coverage = m.get("filipino_word_coverage", {})
+        words = ("—" if not coverage else
+                 f"{coverage.get('single_token_words','—')}/{coverage.get('of_total','—')}")
         lines.append(
             f"| {name} | {m['actual_vocab']} | {m.get('bytes_per_token_filipino','—')} | "
             f"{m.get('bytes_per_token_english','—')} | {m.get('bytes_per_token_code','—')} | "
-            f"{m.get('bytes_per_token_taglish_probe','—')} | {m['token_premium_fil_vs_eng']} |"
+            f"{m.get('bytes_per_token_taglish_probe','—')} | {m['token_premium_fil_vs_eng']} | {words} | "
+            f"{m.get('bytes_per_token_shipping_mix','—')} |"
         )
+    lines.append("")
+    lines.append("**shipping-mix bpt** is the corpus the pilot actually trains on "
+                 "(EN 50 / FIL 20 / code 25, math unmeasured), not this kernel's "
+                 "holdout — which is ~44% Filipino by bytes and therefore flatters "
+                 "Filipino-weighted variants.")
     with open("/kaggle/working/report.md", "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     print("\n".join(lines))
