@@ -1,0 +1,269 @@
+"""Launch MCP servers from a config file and register their tools.
+
+The MCP client (:mod:`kislap.core.mcp`) knows how to talk to *one* server.
+This module is the missing launcher: it reads a config, builds one client per
+enabled server, and registers every tool into a :class:`ToolRegistry`, so a
+harness starts with its MCP tools already present.
+
+The accepted config is a deliberately small, portable subset:
+
+.. code-block:: json
+
+    {
+      "mcpServers": {
+        "local": {
+          "command": ["python3", "server.py"],
+          "env": {"LOG_LEVEL": "warn"},
+          "cwd": "/path/to/server"
+        },
+        "remote": {
+          "url": "https://example.com/mcp",
+          "headers": {"Authorization": "Bearer ..."},
+          "enabled": true
+        }
+      }
+    }
+
+* ``command`` may be a list (argv) **or** a string plus ``args`` (the Claude
+  Desktop shape); exactly one of ``command`` and ``url`` is required.
+* ``env`` is an *allow-list*: a stdio server sees a scrubbed base environment
+  plus these keys, never the whole parent environment (the vault, tokens and
+  shell history are not inherited).
+* ``enabled: false`` keeps a server in the file without starting it.
+* Unknown keys are ignored, so a file written for another client still loads.
+  A malformed transport field is an error, not a silent skip.
+
+Failure policy: by default one broken server does not take the harness down;
+its error is recorded in :attr:`McpSession.failures` while the other servers'
+tools register. ``strict=True`` rolls back every tool this launch registered
+and raises :class:`McpLaunchError`.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from .mcp import (
+    McpClient,
+    default_env,
+    http_client,
+    sanitize_name,
+    stdio_client,
+)
+from .tools import ToolRegistry
+
+CONFIG_KEY = "mcpServers"
+
+
+class McpConfigError(ValueError):
+    """The config is not a valid MCP server map."""
+
+
+class McpLaunchError(RuntimeError):
+    """A server failed to start or register (``strict=True``)."""
+
+    def __init__(self, failures: Mapping[str, str]) -> None:
+        self.failures = dict(failures)
+        detail = "; ".join(f"{name}: {reason}"
+                           for name, reason in sorted(self.failures.items()))
+        super().__init__(f"could not launch MCP server(s): {detail}")
+
+
+@dataclass(frozen=True)
+class ServerSpec:
+    """One validated server entry."""
+
+    name: str
+    command: Tuple[str, ...] = ()
+    url: str = ""
+    env: Dict[str, str] = field(default_factory=dict)
+    headers: Dict[str, str] = field(default_factory=dict)
+    cwd: Optional[str] = None
+    enabled: bool = True
+
+    @property
+    def transport(self) -> str:
+        return "stdio" if self.command else "http"
+
+
+def _string_map(value: Any, where: str) -> Dict[str, str]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise McpConfigError(f"{where} must be an object of strings")
+    out: Dict[str, str] = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or not isinstance(item, str):
+            raise McpConfigError(f"{where} must map strings to strings")
+        out[key] = item
+    return out
+
+
+def _parse_server(name: str, raw: Any) -> ServerSpec:
+    if not name.strip():
+        raise McpConfigError("MCP server names must be non-empty")
+    if not isinstance(raw, Mapping):
+        raise McpConfigError(f"server {name!r}: expected an object")
+    enabled = raw.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise McpConfigError(f"server {name!r}: enabled must be true or false")
+    command, url = raw.get("command"), raw.get("url")
+    args = raw.get("args", [])
+    cwd = raw.get("cwd")
+    if cwd is not None and not isinstance(cwd, str):
+        raise McpConfigError(f"server {name!r}: cwd must be a string")
+
+    if command is not None and url is not None:
+        raise McpConfigError(
+            f"server {name!r}: use either command or url, not both")
+    if command is None and url is None:
+        raise McpConfigError(
+            f"server {name!r}: needs a command (stdio) or a url (HTTP)")
+
+    argv: Tuple[str, ...] = ()
+    if command is not None:
+        if not isinstance(args, (list, tuple)) or not all(
+                isinstance(item, str) for item in args):
+            raise McpConfigError(f"server {name!r}: args must be a list of strings")
+        if isinstance(command, str):
+            if not command.strip():
+                raise McpConfigError(f"server {name!r}: command is empty")
+            argv = (command, *args)
+        elif isinstance(command, (list, tuple)):
+            if args:
+                raise McpConfigError(
+                    f"server {name!r}: put the arguments in the command list "
+                    "or in args, not both")
+            if not command or not all(isinstance(item, str) for item in command):
+                raise McpConfigError(
+                    f"server {name!r}: command must be a non-empty list of strings")
+            argv = tuple(command)
+        else:
+            raise McpConfigError(
+                f"server {name!r}: command must be a string or a list of strings")
+    else:
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            raise McpConfigError(
+                f"server {name!r}: url must be an http:// or https:// URL")
+
+    return ServerSpec(
+        name=name,
+        command=argv,
+        url="" if command is not None else url,
+        env=_string_map(raw.get("env"), f"server {name!r}: env"),
+        headers=_string_map(raw.get("headers"), f"server {name!r}: headers"),
+        cwd=cwd,
+        enabled=enabled,
+    )
+
+
+def parse_config(data: Any) -> List[ServerSpec]:
+    """Validate a config mapping and return its servers, in file order."""
+    if not isinstance(data, Mapping):
+        raise McpConfigError("MCP config must be an object")
+    raw_servers = data.get(CONFIG_KEY)
+    if raw_servers is None:
+        raise McpConfigError(f"MCP config has no {CONFIG_KEY!r} object")
+    if not isinstance(raw_servers, Mapping):
+        raise McpConfigError(f"{CONFIG_KEY!r} must be an object of server entries")
+    specs: List[ServerSpec] = []
+    seen: Dict[str, str] = {}
+    for name, raw in raw_servers.items():
+        spec = _parse_server(name, raw)
+        safe = sanitize_name(name)
+        if not safe:
+            raise McpConfigError(f"server {name!r} has no usable tool-name prefix")
+        if safe in seen:
+            raise McpConfigError(
+                f"servers {seen[safe]!r} and {name!r} both sanitise to {safe!r}; "
+                "their tool names would collide")
+        seen[safe] = name
+        specs.append(spec)
+    return specs
+
+
+def load_config(path: str) -> List[ServerSpec]:
+    """Read and validate a JSON config file."""
+    with open(path, "r", encoding="utf-8") as handle:
+        return parse_config(json.load(handle))
+
+
+def build_client(spec: ServerSpec) -> McpClient:
+    """Build (but do not start talking to) one server's client."""
+    if spec.command:
+        return stdio_client(
+            spec.name, spec.command,
+            env=default_env(spec.env), cwd=spec.cwd,
+        )
+    return http_client(spec.name, spec.url,
+                       headers=spec.headers or None)
+
+
+@dataclass
+class McpSession:
+    """The clients and tools one launch produced."""
+
+    registry: ToolRegistry = field(default_factory=ToolRegistry)
+    clients: List[McpClient] = field(default_factory=list)
+    tools: Dict[str, List[str]] = field(default_factory=dict)
+    failures: Dict[str, str] = field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        return not self.failures
+
+    def close(self) -> None:
+        for client in self.clients:
+            client.close()
+        self.clients.clear()
+
+    def __enter__(self) -> "McpSession":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+
+def launch(servers: Sequence[ServerSpec],
+           registry: Optional[ToolRegistry] = None,
+           *, strict: bool = False) -> McpSession:
+    """Start every enabled server and register its tools.
+
+    ``strict=False`` is the harness policy: one unavailable server records a
+    failure and the rest still work. ``strict=True`` unregisters everything
+    this call added and raises :class:`McpLaunchError`.
+    """
+    session = McpSession(registry=registry if registry is not None else ToolRegistry())
+    added: List[str] = []
+    for spec in servers:
+        if not spec.enabled:
+            continue
+        before = set(session.registry.names())
+        client: Optional[McpClient] = None
+        try:
+            client = build_client(spec)
+            client.register_into(session.registry)
+            registered = sorted(set(session.registry.names()) - before)
+            session.tools[spec.name] = registered
+            added.extend(registered)
+            session.clients.append(client)
+        except Exception as exc:  # noqa: BLE001 — one server must not kill the rest
+            if client is not None:
+                client.close()
+            # Do not leave a half-registered server's tools behind.
+            for name in set(session.registry.names()) - before:
+                session.registry.unregister(name)
+            session.failures[spec.name] = f"{type(exc).__name__}: {exc}"
+            if strict:
+                for name in added:
+                    session.registry.unregister(name)
+                session.close()
+                raise McpLaunchError(session.failures) from exc
+    return session
+
+
+def load_and_launch(path: str, registry: Optional[ToolRegistry] = None,
+                    *, strict: bool = False) -> McpSession:
+    """``load_config`` + ``launch`` in one step."""
+    return launch(load_config(path), registry=registry, strict=strict)

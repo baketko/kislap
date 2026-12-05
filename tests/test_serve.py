@@ -21,6 +21,18 @@ class FakeModel:
         return "Ang sagot ay 42." if False else "The answer is 42."
 
 
+class _ToolModel:
+    """A model that answers in the native tool-call dialect."""
+
+    def __init__(self):
+        self.reply = ('Sure.\n<|tool_call|>\n'
+                      '{"tool": "list_files", "args": {"path": "."}}\n'
+                      '<|/tool_call|>')
+
+    def __call__(self, messages):
+        return self.reply
+
+
 class ServeCase(unittest.TestCase):
     token = None
     model = None
@@ -175,6 +187,88 @@ class TestAnthropic(ServeCase):
         self.assertIn("system", data["error"]["message"])
 
 
+class TestToolCallTranslation(ServeCase):
+    """The model's native tool-call dialect on both wire surfaces.
+
+    The dialect is ``<|tool_call|>{"tool": …}<|/tool_call|>``. Clients that
+    drive their own loop (Cline, OpenCode, Kilo, Codex) need the OpenAI
+    ``tool_calls`` array; Claude Code needs Anthropic ``tool_use`` blocks.
+    """
+
+    model = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.model = _ToolModel()
+        cls.server, cls.state = create_server(
+            cls.model, port=0, token=None, model_name="buntuan-test")
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.port = cls.server.server_address[1]
+
+    def setUp(self):
+        # The model is shared by the class, so each test starts from the
+        # canonical dialect answer.
+        self.model.reply = _ToolModel().reply
+
+    def test_openai_gets_a_tool_calls_array(self):
+        resp, data = self.request("POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "list the files"}],
+        })
+        self.assertEqual(resp.status, 200)
+        message = data["choices"][0]["message"]
+        self.assertEqual(data["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(len(message["tool_calls"]), 1)
+        call = message["tool_calls"][0]
+        self.assertEqual(call["type"], "function")
+        self.assertEqual(call["function"]["name"], "list_files")
+        self.assertEqual(json.loads(call["function"]["arguments"]),
+                         {"path": "."})
+        # The dialect block is not left in the visible text.
+        self.assertNotIn("<|tool_call|>", message["content"] or "")
+
+    def test_anthropic_gets_a_tool_use_block(self):
+        resp, data = self.request("POST", "/v1/messages", {
+            "messages": [{"role": "user", "content": "list the files"}],
+        })
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(data["stop_reason"], "tool_use")
+        blocks = [b for b in data["content"] if b["type"] == "tool_use"]
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0]["name"], "list_files")
+        self.assertEqual(blocks[0]["input"], {"path": "."})
+
+    def test_a_malformed_block_is_passed_through_as_text(self):
+        self.model.reply = '<|tool_call|>\nnot json at all\n<|/tool_call|>'
+        resp, data = self.request("POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "list the files"}],
+        })
+        self.assertEqual(resp.status, 200)
+        message = data["choices"][0]["message"]
+        self.assertNotIn("tool_calls", message)
+        self.assertIn("not json at all", message["content"] or "")
+
+    def test_anthropic_streaming_uses_the_anthropic_event_sequence(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        body = json.dumps({"stream": True,
+                           "messages": [{"role": "user", "content": "hi"}]}).encode()
+        conn.request("POST", "/v1/messages", body=body,
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8")
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertIn("text/event-stream", resp.headers["Content-Type"])
+        self.assertIn("event: message_start", raw)
+        self.assertIn("event: content_block_start", raw)
+        self.assertIn("event: content_block_delta", raw)
+        self.assertIn("event: content_block_stop", raw)
+        self.assertIn("event: message_delta", raw)
+        self.assertIn("event: message_stop", raw)
+        # Anthropic's stream ends at message_stop — there is no [DONE].
+        self.assertNotIn("[DONE]", raw)
+
+
 class TestAuth(ServeCase):
     token = "s" * 32
 
@@ -322,6 +416,14 @@ class TestCommandLine(unittest.TestCase):
     def test_without_a_backend_it_explains_and_exits_nonzero(self):
         from kislap.serve.server import main
         self.assertEqual(main([]), 2)
+
+    def test_a_checkpoint_without_a_tokenizer_is_refused(self):
+        from kislap.serve.server import main
+        self.assertEqual(main(["--checkpoint", "latest.pt"]), 2)
+
+    def test_demo_and_checkpoint_are_alternatives(self):
+        from kislap.serve.server import main
+        self.assertEqual(main(["--demo", "--checkpoint", "latest.pt"]), 2)
 
     def test_create_server_rejects_a_non_callable(self):
         with self.assertRaises(TypeError):

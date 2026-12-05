@@ -16,9 +16,14 @@ What it does not pretend
 * Streaming is accepted (clients request it), but the model call is not
   incremental yet: the response is sent as **one** delta followed by the
   terminator. The shape is correct, the latency win is not claimed.
-* Tool definitions are accepted and ignored. The harness has its own tool
-  loop; mapping a client's JSON Schema tools onto it is the next step, and
-  silently inventing tool calls would be worse than answering without them.
+* A client's **tool definitions** are still ignored — the harness has its own
+  tool registry. What *is* translated is the model's own tool-call dialect
+  (``<|tool_call|>``) into the wire shapes: an OpenAI ``tool_calls`` array or
+  Anthropic ``tool_use`` content blocks. So a client that drives its own tool
+  loop (Cline, OpenCode, Kilo, Codex) gets calls it can execute, and a
+  malformed block is passed through as text instead of being silently
+  dropped. What the *weights* can produce is a separate question: the pilot
+  is not trained to emit calls yet.
 
 Both surfaces return the same ``chat`` output, so a model that works in one
 client works in all of them.
@@ -35,6 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from kislap.core.modes import CHARS_PER_TOKEN
+from kislap.core.tools import ToolCall, extract_tool_blocks, parse_calls
 from kislap.serve.backend import BackendError
 
 MAX_BODY = 8 * 1024 * 1024
@@ -121,9 +127,59 @@ def _completion_id() -> str:
     return "chatcmpl-" + uuid.uuid4().hex[:24]
 
 
+def split_tool_calls(text: str) -> Tuple[str, List[ToolCall], List[str]]:
+    """Split a model answer into (visible text, tool calls, parse errors).
+
+    The model's native dialect is ``<|tool_call|>{"tool": …}<|/tool_call|>``.
+    A block that does not parse is **not** dropped: the whole answer is
+    returned as visible text and the errors are reported, because a silent
+    drop would look to the client like the model chose not to call anything.
+    """
+    raw = text or ""
+    _lines, rest = extract_tool_blocks(raw)
+    visible = "\n".join(chunk.strip() for chunk in rest).strip()
+    calls, errors = parse_calls(raw)
+    if errors:
+        return raw.strip(), [], errors
+    return visible, calls, errors
+
+
+def _openai_tool_calls(calls: Sequence[ToolCall]) -> List[Dict[str, Any]]:
+    """The OpenAI ``tool_calls`` array for parsed calls."""
+    return [
+        {
+            "id": "call_" + uuid.uuid4().hex[:24],
+            "type": "function",
+            "function": {
+                "name": call.tool,
+                "arguments": json.dumps(call.args, ensure_ascii=False),
+            },
+        }
+        for call in calls
+    ]
+
+
+def _anthropic_tool_uses(calls: Sequence[ToolCall]) -> List[Dict[str, Any]]:
+    """The Anthropic ``tool_use`` content blocks for parsed calls."""
+    return [
+        {
+            "type": "tool_use",
+            "id": "toolu_" + uuid.uuid4().hex[:24],
+            "name": call.tool,
+            "input": dict(call.args),
+        }
+        for call in calls
+    ]
+
+
 def openai_response(text: str, model: str, prompt_tokens: int,
-                    finish_reason: str = "stop") -> Dict[str, Any]:
+                    finish_reason: str = "stop",
+                    tool_calls: Optional[Sequence[Dict[str, Any]]] = None) -> Dict[str, Any]:
     completion = estimate_tokens(text)
+    message: Dict[str, Any] = {"role": "assistant", "content": text or None}
+    if tool_calls:
+        message["tool_calls"] = list(tool_calls)
+        finish_reason = "tool_calls"
     return {
         "id": _completion_id(),
         "object": "chat.completion",
@@ -131,7 +187,7 @@ def openai_response(text: str, model: str, prompt_tokens: int,
         "model": model,
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": text},
+            "message": message,
             "finish_reason": finish_reason,
         }],
         "usage": {
@@ -143,13 +199,20 @@ def openai_response(text: str, model: str, prompt_tokens: int,
 
 
 def anthropic_response(text: str, model: str, prompt_tokens: int,
-                       stop_reason: str = "end_turn") -> Dict[str, Any]:
+                       stop_reason: str = "end_turn",
+                       tool_uses: Optional[Sequence[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    content: List[Dict[str, Any]] = []
+    if text:
+        content.append({"type": "text", "text": text})
+    if tool_uses:
+        content.extend(tool_uses)
+        stop_reason = "tool_use"
     return {
         "id": "msg_" + uuid.uuid4().hex[:24],
         "type": "message",
         "role": "assistant",
         "model": model,
-        "content": [{"type": "text", "text": text}],
+        "content": content,
         "stop_reason": stop_reason,
         "stop_sequence": None,
         "usage": {
@@ -344,6 +407,10 @@ def create_server(
             model = str(body.get("model") or state["model"])
             text = self._chat(messages)
             prompt_tokens = sum(estimate_tokens(m["content"]) for m in messages)
+            visible, calls, errors = split_tool_calls(text)
+            if errors:
+                print(f"tool-call parse error: {errors[0][:160]}", flush=True)
+            tool_calls = _openai_tool_calls(calls)
             if body.get("stream"):
                 completion = _completion_id()
                 created = int(time.time())
@@ -351,26 +418,101 @@ def create_server(
                     "id": completion, "object": "chat.completion.chunk",
                     "created": created, "model": model,
                     "choices": [{"index": 0, "delta": {"role": "assistant",
-                                                      "content": text},
+                                                      "content": visible},
                                  "finish_reason": None}],
                 }
+                last_delta: Dict[str, Any] = {}
+                if tool_calls:
+                    last_delta["tool_calls"] = tool_calls
                 last = {
                     "id": completion, "object": "chat.completion.chunk",
                     "created": created, "model": model,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "choices": [{"index": 0, "delta": last_delta,
+                                 "finish_reason": "tool_calls" if tool_calls else "stop"}],
                 }
                 self._sse([f"data: {json.dumps(first)}\n\n",
                            f"data: {json.dumps(last)}\n\n",
                            "data: [DONE]\n\n"])
                 return
-            self._send(openai_response(text, model, prompt_tokens))
+            self._send(openai_response(visible, model, prompt_tokens,
+                                       tool_calls=tool_calls))
 
         def _anthropic(self, body: Dict[str, Any]) -> None:
             messages = anthropic_messages(body)
             model = str(body.get("model") or state["model"])
             text = self._chat(messages)
             prompt_tokens = sum(estimate_tokens(m["content"]) for m in messages)
-            self._send(anthropic_response(text, model, prompt_tokens))
+            visible, calls, errors = split_tool_calls(text)
+            if errors:
+                print(f"tool-call parse error: {errors[0][:160]}", flush=True)
+            tool_uses = _anthropic_tool_uses(calls)
+            if body.get("stream"):
+                self._anthropic_stream(model, visible, tool_uses, prompt_tokens)
+                return
+            self._send(anthropic_response(visible, model, prompt_tokens,
+                                          tool_uses=tool_uses))
+
+        def _anthropic_stream(self, model: str, text: str,
+                              tool_uses: Sequence[Dict[str, Any]],
+                              prompt_tokens: int) -> None:
+            """The Anthropic streaming event sequence.
+
+            ``message_start`` → (``content_block_start`` → ``content_block_delta``
+            → ``content_block_stop``) per block → ``message_delta`` →
+            ``message_stop``. There is **no** ``[DONE]`` sentinel on this
+            surface: the stream ends at ``message_stop``.
+            """
+            message_id = "msg_" + uuid.uuid4().hex[:24]
+            events: List[str] = []
+            events.append(("message_start", {
+                "type": "message_start",
+                "message": {
+                    "id": message_id, "type": "message", "role": "assistant",
+                    "model": model, "content": [], "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": prompt_tokens, "output_tokens": 0},
+                },
+            }))
+            index = 0
+            if text:
+                events.append(("content_block_start", {
+                    "type": "content_block_start", "index": index,
+                    "content_block": {"type": "text", "text": ""},
+                }))
+                events.append(("content_block_delta", {
+                    "type": "content_block_delta", "index": index,
+                    "delta": {"type": "text_delta", "text": text},
+                }))
+                events.append(("content_block_stop", {
+                    "type": "content_block_stop", "index": index,
+                }))
+                index += 1
+            for use in tool_uses:
+                events.append(("content_block_start", {
+                    "type": "content_block_start", "index": index,
+                    "content_block": {"type": "tool_use", "id": use["id"],
+                                      "name": use["name"], "input": {}},
+                }))
+                events.append(("content_block_delta", {
+                    "type": "content_block_delta", "index": index,
+                    "delta": {"type": "input_json_delta",
+                              "partial_json": json.dumps(use["input"],
+                                                         ensure_ascii=False)},
+                }))
+                events.append(("content_block_stop", {
+                    "type": "content_block_stop", "index": index,
+                }))
+                index += 1
+            events.append(("message_delta", {
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use" if tool_uses else "end_turn",
+                          "stop_sequence": None},
+                "usage": {"output_tokens": estimate_tokens(text)},
+            }))
+            events.append(("message_stop", {"type": "message_stop"}))
+            chunks = [f"event: {name}\ndata: {json.dumps(payload)}\n\n"
+                      for name, payload in events]
+            self._sse(chunks)
 
     server = ThreadingHTTPServer((host, port), Handler)
     return server, state
@@ -451,20 +593,46 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="serve the echo model (no weights; wiring test only)")
     parser.add_argument("--backend", default="",
                         help="'module:attribute' returning a chat callable or a Session")
+    parser.add_argument("--checkpoint", default="",
+                        help="serve a trained checkpoint (.pt) directly")
+    parser.add_argument("--tokenizer", default="",
+                        help="tokenizer.json matching the checkpoint's vocabulary")
+    parser.add_argument("--device", default="cpu",
+                        help="torch device for the checkpoint (cpu, cuda, …)")
+    parser.add_argument("--max-new-tokens", type=int, default=0,
+                        help="per-turn generation budget (0 = the model default)")
     parser.add_argument("--trace", default="",
                         help="append one JSON line per Session run to this file")
     args = parser.parse_args(argv)
 
-    if args.demo and args.backend:
-        print("--demo and --backend are alternatives; pick one.")
+    if args.demo and (args.backend or args.checkpoint):
+        print("--demo and --backend/--checkpoint are alternatives; pick one.")
         return 2
-    if not args.demo and not args.backend:
+    if not args.demo and not args.backend and not args.checkpoint:
         print("No model backend is loaded. Pass --demo to exercise the API shape,")
-        print("or --backend module:attribute for a real chat callable or Session.")
+        print("--checkpoint to serve trained weights, or --backend module:attribute.")
+        return 2
+    if args.checkpoint and not args.tokenizer:
+        print("--checkpoint needs --tokenizer: the vocabulary must match the weights.")
         return 2
 
     if args.demo:
         chat = echo_chat
+    elif args.checkpoint:
+        try:
+            from kislap.train.kv_cache import chat_model_from_checkpoint
+        except ImportError as e:
+            print(f"cannot load the checkpoint backend: {e}")
+            return 2
+        kwargs: Dict[str, Any] = {}
+        if args.max_new_tokens:
+            kwargs["max_new_tokens"] = args.max_new_tokens
+        try:
+            chat = chat_model_from_checkpoint(
+                args.checkpoint, args.tokenizer, args.device, **kwargs)
+        except Exception as e:  # noqa: BLE001 — a bad checkpoint is a config error
+            print(f"cannot load the checkpoint: {type(e).__name__}: {e}")
+            return 2
     else:
         try:
             chat = load_backend(args.backend)
