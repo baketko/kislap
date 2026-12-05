@@ -10,14 +10,14 @@ This file is the checklist view of the same plan.
 |---|---|---|---|
 | M0 | Foundation | Repo, config blueprint, stdlib reference model, smoke BPE, T0 sandbox, NIM client, Console vault/server, tests | **done** |
 | M1 | Kaggle loop + data audit | Push → run → fetch proven; corpus sizes audited; tokenizer bake-off published | **done** |
-| M2 | Pilot pipeline | PyTorch model parity, pretrain loop, auto-bundler, pilot data/train kernels, first GPU run | **done** (24/24 selftest on T4, first real run published) |
+| M2 | Pilot pipeline | PyTorch model parity, pretrain loop, auto-bundler, pilot data/train kernels, first GPU run | **done** (25/25 selftest on T4, first real run published) |
 | M3 | Tokenizer decision + pilot data | Loss bake-off picks the tokenizer; ~1B-token uint16 shards on Kaggle | **active** — tokenizer settled (bpe32k, ADR 0006/0007); 200M-token corpus built, the 1B-token build is open |
-| M4 | Pilot ablations | 53M pilot: architecture/mix/LR ablations; winners frozen into Nano | **active** — row 1 of 7 done (`pilot_base` val 3.7165) |
+| M4 | Pilot ablations | 53M pilot: architecture/mix/LR ablations; winners frozen into Nano | **active** — 5 rows recorded (`pilot_base` 3.7165 leads; `pilot_v2` 3.7034/1.4910 bpb awaits seed-1338) |
 | M5 | Nano pretrain | 275M model, staged context 4k→8k→32k→64k, ~20B tokens on free T4 tiers | planned |
 | M6 | Post-training | SFT on Filipino/English + reasoning traces (distilled from licensed teachers), tool-call format | planned |
 | M7 | Kislap Core | Agent harness: tools, MCP, RAG, memory, sandbox tiers, subagents, self-correction | in progress (core built + P7 gate green; subagents/self-correction not composed) |
 | M8 | Forge + Bench + Console | Builder workflows, eval suite (incl. Verified Mode), credentials console polish | **bench run** (first real score published; Forge + Console v2 still planned) |
-| M9 | Kislap Serve | One server, two API surfaces (OpenAI + Anthropic Messages), six-harness compatibility | code landed + security-hardened; **no torch backend yet** and six-harness compatibility untested |
+| M9 | Kislap Serve | One server, two API surfaces (OpenAI + Anthropic Messages), six-harness compatibility | code landed + security-hardened; torch KV backend proven (J1); **six-harness compatibility untested** |
 | M10 | Multimodal | Frozen vision tower + projector, cached embeddings, captioning/VQA gate | planned |
 | M11 | Kislap 1 Mini | ~600M applying everything Nano learned; beats Nano on the frozen bench | planned |
 

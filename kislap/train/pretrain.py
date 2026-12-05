@@ -404,6 +404,11 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
             "step": step,
             "tokens": tokens_seen,
             "config": asdict(cfg),
+            # The architecture's max_seq_len is NOT the context the model
+            # was trained on. The probe needs the latter to label its
+            # baseline honestly (the 53M pilots trained at seq 1024 while
+            # their config allows 8192/32768).
+            "train_seq_len": args.seq_len,
             # Which source produced these weights (audit P11). Empty when the
             # script was run directly rather than as a bundle.
             "bundle_sha": os.environ.get("KISLAP_BUNDLE_SHA", ""),

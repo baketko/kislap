@@ -132,6 +132,7 @@ class TorchIncrementalKislap:
         self._length = 0
         self._cos = None
         self._sin = None
+        self._rope_key = None
 
     @property
     def length(self) -> int:
@@ -157,7 +158,9 @@ class TorchIncrementalKislap:
 
     def _rope_rows(self, start: int, count: int, device):
         end = start + count
-        if self._cos is None or end > len(self._cos):
+        key = (self.cfg.rope_theta,
+               getattr(self.cfg, "rope_pos_scale", 1.0))
+        if self._cos is None or self._rope_key != key or end > len(self._cos):
             want = min(self.max_seq_len,
                        max(end, (0 if self._cos is None else len(self._cos)) + 256))
             self._cos, self._sin = rope_tables_torch(
@@ -168,6 +171,7 @@ class TorchIncrementalKislap:
                 # the unscaled ones — a different model than scored).
                 pos_scale=getattr(self.cfg, "rope_pos_scale", 1.0),
             )
+            self._rope_key = key
         return self._cos[start:end], self._sin[start:end]
 
     # -- the decode step ---------------------------------------------------

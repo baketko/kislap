@@ -441,8 +441,60 @@ if torch is not None:
             elif isinstance(module, nn.Embedding):
                 nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
+        # Only these config fields may change after construction: they are
+        # runtime policy, not weight geometry. Everything else is bound to
+        # the parameter shapes or the layer pattern and would silently mean
+        # "a different model".
+        _RUNTIME_FIELDS = frozenset({
+            "max_seq_len", "rope_theta", "rope_pos_scale",
+            "attn_backend", "use_gqa_sdpa", "local_window",
+            "logit_softcap", "embed_scale",
+        })
+
+        def reconfigure(self, cfg: KislapConfig) -> None:
+            """Apply a runtime-policy config without rebuilding the weights.
+
+            ``Attention`` freezes ``attn_backend``/``use_gqa``/``window`` at
+            construction (Phase D kept the config out of the hot path). A
+            caller that only swaps ``model.cfg`` therefore changes what
+            ``_masks`` believes but not what the layers execute — at >=16k
+            that meant local layers receiving ``attn_mask=None`` and running
+            full non-causal attention. This method is the one seam that
+            pushes the policy into every layer and invalidates the tables.
+
+            Weight-bound fields (shape, vocab, layer pattern) are refused: a
+            policy change must not silently become an architecture change.
+            """
+            from dataclasses import fields
+
+            for field in fields(cfg):
+                if field.name in self._RUNTIME_FIELDS:
+                    continue
+                if getattr(cfg, field.name) != getattr(self.cfg, field.name):
+                    raise ValueError(
+                        f"reconfigure cannot change {field.name!r}: it is "
+                        "bound to the model's weights"
+                    )
+            self.cfg = cfg
+            for block in self.blocks:
+                block.attn.attn_backend = cfg.attn_backend
+                block.attn.use_gqa = (
+                    bool(cfg.use_gqa_sdpa)
+                    and cfg.n_heads != cfg.n_kv_heads
+                )
+                block.attn.window = cfg.local_window
+                # A new backend may accept native GQA even if the previous
+                # one rejected it; the per-module fallback must be re-tried.
+                block.attn._gqa_unavailable = False
+            self._rope_cache.clear()
+            self._mask_cache.clear()
+
         def _rope(self, seq_len: int, device):
-            key = (seq_len, device)
+            # theta and pos_scale are part of the key: a staged-theta run or
+            # a position-interpolation probe that mutates the config must not
+            # reuse tables from the previous geometry.
+            key = (seq_len, device, self.cfg.rope_theta,
+                   getattr(self.cfg, "rope_pos_scale", 1.0))
             if key not in self._rope_cache:
                 if len(self._rope_cache) >= 16:
                     # Bound the cache: varied sequence lengths (staged context
@@ -483,7 +535,8 @@ if torch is not None:
                 cached = needed
             return cached
 
-        def forward(self, idx, targets: Optional[object] = None, return_logits: bool = False):
+        def forward(self, idx, targets: Optional[object] = None,
+                    return_logits: bool = False, logits_at=None):
             cfg = self.cfg
             B, T = idx.shape
             if T > cfg.max_seq_len:
@@ -506,7 +559,17 @@ if torch is not None:
             x = self.norm(x)
             out_weight = self.embed.weight if self.tie_embeddings else self.lm_head.weight
             want_logits = return_logits or targets is None
-            logits = F.linear(x, out_weight) if want_logits else None
+            if not want_logits:
+                logits = None
+            elif logits_at is None:
+                logits = F.linear(x, out_weight)
+            else:
+                # Retrieval probes need a handful of positions, not a
+                # (T, vocab) tensor: at 256k x 32k that tensor is 33 GB.
+                # The hidden states are already computed; only the head is
+                # restricted to the requested positions.
+                positions = [int(p) for p in logits_at]
+                logits = F.linear(x[:, positions, :], out_weight)
             if logits is not None and cfg.logit_softcap:
                 logits = softcap_logits(logits, cfg.logit_softcap)
             loss = None

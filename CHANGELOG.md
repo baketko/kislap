@@ -5,6 +5,23 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
 
 ## [Unreleased]
 ### Fixed
+- **Track 10: four long-context correctness bugs and a 500× math error.**
+  (1) The probe replaced `model.cfg` but `Attention` had frozen
+  `attn_backend`/`use_gqa`/`window` at construction, so ≥16k local layers
+  ran full non-causal attention; `KislapTorch.reconfigure()` is now the one
+  policy seam and the probe asserts it landed. (2) Retrieval distractors
+  were scored under the true target prefix and the target sat inside the
+  scored window; `retrieval_case()` plants the key and appends its first
+  half as the query, with per-candidate prefixes. (3) The probe labelled
+  `cfg.max_seq_len` as the training length — the pilots trained at seq
+  **1024**; checkpoints now save `train_seq_len`. (4) RoPE caches keyed
+  only on length/device reused stale θ/pos_scale tables in both the model
+  and the KV decoder. `docs/research/context-1m.md` was also rewritten:
+  1M attention is `2.05e16` FLOPs (~22 min prefill at 25% MFU), not
+  `1.0e19` (~7 days).
+- **Selftest skipped checks counted as passed.** The CPU report now
+  separates executed/skipped/failed instead of reading "30/30" when D5
+  never ran.
 - **Token accounting (every run since 2026-12-02).** The DDP refactor
   shadowed the per-micro token count with the micro-batch *index*, so
   `train` events reported 56 tokens/step instead of 65,536 and `tok_per_s`
@@ -28,6 +45,17 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
   now exits 8 after the log is fetched.
 
 ### Added
+- **Track 10 — deep audit** (`docs/audit/10-deep-audit-2026-12-05.md`):
+  independent standards + spec reviews, the honest 13-requirement ledger
+  (5 implemented · 8 partial · 0 absent), and the open blockers (no
+  training beyond seq 1024, no CPU selftest artifact, HF card gaps).
+- **Selftest J2–J7**: `reconfigure` equivalence, RoPE identity, KV
+  `pos_scale` parity, RoPE cache keys, selective `logits_at`, and the
+  checkpoint→decoder factory round-trip.
+- **Long-context probe**: contiguous val text, planted-key retrieval with
+  an appended query, own-prefix scoring + self-check, 1024 baseline, true
+  train length, held-out perplexity, and a memory gate that skips
+  known-OOM cells instead of burning GPU quota.
 - **Track 8 — full-project audit** (`docs/audit/08-project-audit-2026-12-04.md`):
   plan-vs-reality for the 13 locked requirements and every phase (7
   implemented · 5 partial · 1 planned, 0 absent), the honest capability

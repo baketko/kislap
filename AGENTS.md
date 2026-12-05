@@ -17,8 +17,9 @@ intrinsically-GPU checks and executes all the logic. Workflow for any
 kernel/check change:
 
 ```bash
-make selftest-cpu   # free; the D4/DDP check bugs of 2026-12-04 would
-                    # have been caught here for 0 GPU minutes
+make selftest-cpu   # free; catches logic/shape/dtype bugs for 0 GPU minutes.
+                    # DDP and the 32k step are separate GPU-only checks (D5);
+                    # the CPU run reports them as skipped, not passed.
 make selftest       # only after the CPU run is green
 ```
 

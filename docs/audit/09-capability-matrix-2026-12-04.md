@@ -1,5 +1,11 @@
 # Track 9 — Capability matrix (the owner's list, capability by capability)
 
+> **Superseded on 2026-12-05 by
+> [`10-deep-audit-2026-12-05.md`](10-deep-audit-2026-12-05.md)** where the
+> two disagree (requirement counts, selftest counts, probe validity). Kept
+> as the capability-by-capability map; §1 of Track 10 is the authoritative
+> 13-requirement ledger.
+
 Date: 2026-12-04 · Scope: *"architecture, tokenizer, features and
 capabilities, coding, agentic coding and workflows, multimodal
 understanding, terminal use, sub agents, memory, RAGs, sandbox and more"*

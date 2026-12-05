@@ -41,6 +41,7 @@ from kislap.train.model_torch import (
     apply_rope,
     build_attention_mask,
     chunked_lm_loss,
+    rope_tables_torch,
     softcap_logits,
 )
 
@@ -925,6 +926,151 @@ def t_torch_kv_parity():
     }
 
 
+def t_reconfigure_policy():
+    """A runtime-policy change must reach every constructed Attention module.
+
+    Swapping ``model.cfg`` alone left ``attn_backend``/``use_gqa`` frozen at
+    construction; at >=16k that silently ran the SDPA path with
+    ``attn_mask=None`` (non-causal local layers) while the probe believed it
+    was on the chunked backend. This check proves the seam is real: the
+    reconfigured model is numerically identical to a freshly built one.
+    """
+    from dataclasses import replace
+
+    cfg = KislapConfig.micro()
+    model = KislapTorch(replace(cfg, attn_backend="sdpa",
+                                use_gqa_sdpa=True)).eval()
+    new = replace(cfg, attn_backend="chunked", use_gqa_sdpa=False,
+                  max_seq_len=256, rope_pos_scale=0.5)
+    model.reconfigure(new)
+    backends = sorted({b.attn.attn_backend for b in model.blocks})
+    assert backends == ["chunked"], f"backend not applied: {backends}"
+    assert not any(b.attn.use_gqa for b in model.blocks), "GQA still on"
+
+    fresh = KislapTorch(new).eval()
+    fresh.load_state_dict(model.state_dict())
+    g = torch.Generator().manual_seed(11)
+    ids = torch.randint(0, cfg.vocab_size, (1, 64), generator=g)
+    with torch.no_grad():
+        a, _ = model(ids, return_logits=True)
+        b, _ = fresh(ids, return_logits=True)
+    err = float((a - b).abs().max())
+    assert err < 1e-6, f"reconfigure changed the model: max_err={err}"
+
+    try:
+        model.reconfigure(replace(new, n_layers=cfg.n_layers + 1))
+    except ValueError:
+        refused = True
+    else:
+        refused = False
+    assert refused, "reconfigure accepted a weight-shape change"
+    return {"backends": backends, "gqa": False, "max_err": err,
+            "shape_change": "refused"}
+
+
+def t_rope_identity():
+    """pos_scale=1.0 must be bit-identical, and !=1.0 must change the table."""
+    a, b = rope_tables_torch(64, 8, 1e6, "cpu")
+    c, d = rope_tables_torch(64, 8, 1e6, "cpu", pos_scale=1.0)
+    assert torch.equal(a, c) and torch.equal(b, d), "1.0 is not identity"
+    e, f = rope_tables_torch(64, 8, 1e6, "cpu", pos_scale=0.5)
+    assert not torch.equal(a, e), "pos_scale=0.5 did not change the table"
+    return {"identity_exact": True, "scale_changes": True}
+
+
+def t_kv_pos_scale_parity():
+    """The cached decoder must apply PI too (the d007d3a fix, behaviourally)."""
+    from dataclasses import replace
+
+    from kislap.train import kv_cache
+
+    cfg = replace(KislapConfig.micro(), rope_pos_scale=0.5)
+    model = KislapTorch(cfg).eval()
+    dec = kv_cache.TorchIncrementalKislap(model)
+    g = torch.Generator().manual_seed(13)
+    ids = torch.randint(0, cfg.vocab_size, (1, 17), generator=g)[0].tolist()
+    with torch.no_grad():
+        full, _ = model(torch.tensor([ids]), return_logits=True)
+    rows = dec.prefill(ids)
+    err = max(
+        abs(rows[p][v] - float(full[0, p, v]))
+        for p in range(len(ids))
+        for v in (0, cfg.vocab_size // 2, cfg.vocab_size - 1)
+    )
+    assert err < 1e-4, f"KV pos_scale parity broken: {err}"
+    return {"pos_scale": 0.5, "max_err": err}
+
+
+def t_rope_cache_key():
+    """theta and pos_scale are part of the cache key: no stale tables."""
+    from dataclasses import replace
+
+    cfg = KislapConfig.micro()
+    model = KislapTorch(cfg).eval()
+    a, _ = model._rope(16, torch.device("cpu"))
+    model.cfg = replace(cfg, rope_theta=1e4)
+    b, _ = model._rope(16, torch.device("cpu"))
+    assert not torch.equal(a, b), "theta change reused stale RoPE tables"
+    model.cfg = replace(cfg, rope_pos_scale=0.5)
+    c, _ = model._rope(16, torch.device("cpu"))
+    assert not torch.equal(a, c), "pos_scale change reused stale RoPE tables"
+    return {"theta_rebuilds": True, "scale_rebuilds": True}
+
+
+def t_logits_at():
+    """Selective head positions must equal the full logits at those rows."""
+    cfg = KislapConfig.micro()
+    model = KislapTorch(cfg).eval()
+    g = torch.Generator().manual_seed(17)
+    ids = torch.randint(0, cfg.vocab_size, (1, 23), generator=g)
+    positions = [0, 7, 22]
+    with torch.no_grad():
+        full, _ = model(ids, return_logits=True)
+        part, _ = model(ids, return_logits=True, logits_at=positions)
+    err = float((part[0] - full[0, positions]).abs().max())
+    assert err < 1e-5, f"logits_at mismatch: {err}"
+    return {"max_err": err, "positions": positions}
+
+
+def t_checkpoint_factory_roundtrip():
+    """A training checkpoint must load back with its config and train_seq_len.
+
+    This is the non-tokenizer half of ``chat_model_from_checkpoint``: the
+    loader rebuilds the exact architecture from the saved config and keeps
+    the honest training length (the probe labels its baseline with it).
+    """
+    import os
+    import tempfile
+    from dataclasses import asdict
+
+    from kislap.train.kv_cache import TorchIncrementalKislap, load_checkpoint
+
+    cfg = KislapConfig.micro()
+    model = KislapTorch(cfg).eval()
+    state = {
+        "model": model.state_dict(),
+        "config": asdict(cfg),
+        "train_seq_len": 1024,
+        "step": 7,
+    }
+    with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as fh:
+        path = fh.name
+    try:
+        torch.save(state, path)
+        loaded, got_cfg, got_state = load_checkpoint(path, "cpu")
+    finally:
+        os.unlink(path)
+    assert got_state.get("train_seq_len") == 1024, "train_seq_len lost"
+    assert got_cfg.dim == cfg.dim and got_cfg.vocab_size == cfg.vocab_size
+    dec = TorchIncrementalKislap(loaded)
+    g = torch.Generator().manual_seed(19)
+    ids = torch.randint(0, cfg.vocab_size, (1, 5), generator=g)[0].tolist()
+    rows = dec.prefill(ids)
+    assert len(rows) == len(ids) and len(rows[0]) == cfg.vocab_size
+    return {"train_seq_len": got_state["train_seq_len"],
+            "vocab": got_cfg.vocab_size, "prefill_rows": len(rows)}
+
+
 CHECKS = [
     ("A1_param_count", t_param_count),
     ("A2_forward_backward", t_forward_backward),
@@ -951,6 +1097,12 @@ CHECKS = [
     ("H1_tokenizer", t_tokenizer),
     ("I1_checkpoint_roundtrip", t_checkpoint_roundtrip),
     ("J1_torch_kv_parity", t_torch_kv_parity),
+    ("J2_reconfigure_policy", t_reconfigure_policy),
+    ("J3_rope_identity", t_rope_identity),
+    ("J4_kv_pos_scale_parity", t_kv_pos_scale_parity),
+    ("J5_rope_cache_key", t_rope_cache_key),
+    ("J6_logits_at", t_logits_at),
+    ("J7_checkpoint_factory_roundtrip", t_checkpoint_factory_roundtrip),
 ]
 
 
@@ -970,20 +1122,34 @@ def main() -> int:
         check(name, fn)
 
     failed = [r for r in RESULTS if not r["ok"]]
+    # A check that returns "skipped: ..." did not execute. Counting it as a
+    # pass would make the CPU report read "30/30" when D5 never ran; the
+    # honest report separates executed from skipped.
+    skipped = [r for r in RESULTS if r["ok"]
+               and isinstance(r.get("detail"), str)
+               and r["detail"].startswith("skipped")]
+    executed = len(RESULTS) - len(skipped)
     report = {
         "torch": torch.__version__,
         "total": len(RESULTS),
-        "passed": len(RESULTS) - len(failed),
+        "executed": executed,
+        "passed": executed - len(failed),
+        "skipped": len(skipped),
         "failed": len(failed),
         "checks": RESULTS,
     }
     with open(os.path.join(WORK, "selftest.json"), "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
-    lines = ["# Kislap self-test", "", f"torch {torch.__version__} | {report['passed']}/{report['total']} passed", "",
+    skipped_names = {r["check"] for r in skipped}
+    summary = (f"torch {torch.__version__} | {report['passed']}/{executed} "
+               f"executed passed, {len(skipped)} skipped")
+    lines = ["# Kislap self-test", "", summary, "",
              "| check | ok | detail |", "|---|---|---|"]
     for r in RESULTS:
         detail = r.get("detail") if r["ok"] else r.get("error")
-        lines.append(f"| {r['check']} | {'yes' if r['ok'] else 'NO'} | {detail} |")
+        status = ("skip" if r["check"] in skipped_names
+                  else ("yes" if r["ok"] else "NO"))
+        lines.append(f"| {r['check']} | {status} | {detail} |")
     with open(os.path.join(WORK, "selftest.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     print("\n".join(lines), flush=True)
