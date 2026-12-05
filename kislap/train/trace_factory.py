@@ -165,6 +165,16 @@ def session_to_trajectory(result: Any, *, example_id: str, example_class: str,
         "task": task,
         "system": system,
         "teacher": teacher,
+        # Why the run ended, verbatim from the loop. A ``model_error`` stop
+        # means the teacher *crashed* (a dead endpoint, a bad credential, a
+        # refused model) — not that it was lazy. The validator reads this to
+        # reject a crashed run with a different message than a lazy one,
+        # because "the teacher answered blind" is a false diagnosis for a
+        # network failure and would send an operator hunting a behaviour
+        # problem that is really an availability problem.
+        "stop_reason": result.loop.stop_reason,
+        "model_error": (result.loop.last_error or None),
+        "tool_rounds": result.loop.tool_rounds,
         "loop": result.loop.to_json(),
         "turns": turns,
         "answer": result.answer,

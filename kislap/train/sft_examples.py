@@ -85,6 +85,21 @@ def validate(t: Dict[str, Any]) -> List[str]:
     issues: List[str] = []
     where = f"[{t.get('id', '?')}]"
 
+    # A run whose model crashed is diagnosed as a crash, FIRST — before any
+    # behavioural complaint. Otherwise the empty thinking block and the zero
+    # tool rounds get blamed on the teacher ("answered blind", "a label, not
+    # the behavior"), which is a false diagnosis for a dead endpoint and
+    # sends an operator hunting a behaviour problem that is an availability
+    # problem (audit track 13).
+    stop_reason = str(t.get("stop_reason") or (t.get("loop") or {}).get("stop_reason") or "")
+    if stop_reason == "model_error":
+        detail = str(t.get("model_error") or "the model call raised")
+        issues.append(
+            f"{where} the teacher CRASHED (stop_reason=model_error): "
+            f"{detail[:200]} — fix availability before reading any "
+            "behavioural complaint below")
+        return issues
+
     ok, reason = teacher_allowed(str(t.get("teacher", "")))
     if not ok:
         issues.append(f"{where} teacher: {reason}")

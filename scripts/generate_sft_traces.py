@@ -89,8 +89,13 @@ def main() -> int:
         if not args.model:
             print("--live needs --model (license-gated before any call)")
             return 2
+        # The vault key is ``nvidia_nim_key`` (the name the console's
+        # /api/import_nim writes, and the one ``kislap.nim`` documents).
+        # Reading ``nim`` here found nothing and silently fell through to the
+        # opencode credential store — which works today only because that
+        # store happens to hold the same key.
         vault = Vault()
-        key = vault.get("nim") or ""
+        key = vault.get("nvidia_nim_key") or vault.get("nim") or ""
         if not key:
             from kislap.nim import key_from_opencode_db
 

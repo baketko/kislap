@@ -150,6 +150,50 @@ class TestBatchRefusal(unittest.TestCase):
             self.assertIn("teacher", first)
 
 
+class TestCrashDiagnosis(unittest.TestCase):
+    """A crashed teacher must not be reported as a lazy one.
+
+    Audit track 13: a NIM endpoint returning HTTP 404 made the harness
+    record ``stop_reason=model_error`` with 0 tool rounds, and the validator
+    then rejected the trajectory with "think must think, not answer blind"
+    and "class needs ≥2 tool rounds, has 0" — a false diagnosis that points
+    an operator at behaviour when the fault is availability.
+    """
+
+    def _crashed(self):
+        t = good_trajectory()
+        t["stop_reason"] = "model_error"
+        t["model_error"] = "model call failed: NimError: HTTP 404: Function not found"
+        t["loop"] = {"thinking": "", "malformed_calls": 0, "tool_rounds": 0,
+                     "stop_reason": "model_error", "answer": ""}
+        t["checks"] = []
+        return t
+
+    def test_a_crash_is_diagnosed_as_a_crash(self):
+        issues = validate(self._crashed())
+        self.assertTrue(issues)
+        self.assertIn("CRASHED", issues[0])
+        self.assertIn("HTTP 404", issues[0])
+
+    def test_a_crash_stops_at_the_first_reason(self):
+        # The behavioural complaints are suppressed, not merely reordered:
+        # reporting them alongside a crash re-introduces the false diagnosis.
+        issues = validate(self._crashed())
+        self.assertEqual(len(issues), 1)
+
+    def test_a_lazy_run_is_still_diagnosed_as_lazy(self):
+        # The same empty-thinking, zero-round trajectory WITHOUT the crash is
+        # still a behaviour refusal — the fix must not swallow real slop.
+        t = self._crashed()
+        t["stop_reason"] = "answer"
+        t["loop"]["stop_reason"] = "answer"
+        t["model_error"] = None
+        issues = validate(t)
+        self.assertTrue(issues)
+        self.assertFalse(any("CRASHED" in i for i in issues))
+        self.assertTrue(any("answer blind" in i for i in issues))
+
+
 class TestTeacherGate(unittest.TestCase):
     def test_llama_is_refused_by_name(self):
         ok, reason = require_teacher.__globals__["teacher_allowed"](
