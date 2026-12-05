@@ -34,6 +34,7 @@ import hmac
 import json
 import secrets
 import sys
+import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,9 +43,27 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from kislap.core.modes import CHARS_PER_TOKEN
 from kislap.core.tools import ToolCall, extract_tool_blocks, parse_calls
 from kislap.serve.backend import BackendError
+from kislap.serve.client_tools import (
+    parse_anthropic_tools,
+    parse_openai_tools,
+    render_prompt,
+    rewrite_tool_results,
+    skipped_tools,
+    tool_names,
+)
 
 MAX_BODY = 8 * 1024 * 1024
 DEFAULT_MODEL = "buntuan-1-nano"
+
+#: Per-client rate limit (OWASP A04). A local model is a shared, finite
+#: resource: any app on the phone can reach 127.0.0.1, so one runaway client
+#: must not be able to starve the others or pin the CPU. The limit is a token
+#: bucket per client address, refilled continuously; it is deliberately
+#: generous (a harness bursts a few requests, then idles while the model
+#: thinks) and only trips on a genuine flood.
+RATE_LIMIT = 120            # requests
+RATE_WINDOW = 60.0          # seconds
+RATE_BURST = 30             # head-start before the first request
 
 Message = Dict[str, Any]
 ChatFn = Callable[[List[Message]], str]
@@ -57,6 +76,36 @@ class ServeError(Exception):
         super().__init__(message)
         self.status = status
         self.kind = kind
+
+
+class RateLimiter:
+    """A token bucket per client, so one flood cannot starve the model.
+
+    ``RATE_LIMIT`` requests per ``RATE_WINDOW`` seconds, with a burst
+    allowance. Refill is lazy (computed on each request), so there is no
+    timer thread and no drift. It is a cost/DoS guard, not an auth boundary:
+    the token still decides who may call at all.
+    """
+
+    def __init__(self, limit: int = RATE_LIMIT, window: float = RATE_WINDOW,
+                 burst: int = RATE_BURST) -> None:
+        self.limit = float(limit)
+        self.window = float(window)
+        self.burst = float(burst)
+        self._buckets: Dict[str, Tuple[float, float]] = {}
+        self._lock = threading.Lock()
+
+    def allow(self, key: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            tokens, last = self._buckets.get(key, (self.burst, now))
+            # Refill continuously, capped at the burst ceiling.
+            tokens = min(self.burst, tokens + (now - last) * (self.limit / self.window))
+            if tokens < 1.0:
+                self._buckets[key] = (tokens, now)
+                return False
+            self._buckets[key] = (tokens - 1.0, now)
+            return True
 
 
 # ---------------------------------------------------------------------------
@@ -82,7 +131,11 @@ def _text_of(content: Any) -> str:
 
 
 def openai_messages(body: Dict[str, Any]) -> List[Message]:
-    """Validate an OpenAI ``messages`` array and normalise it."""
+    """Validate an OpenAI ``messages`` array and normalise it.
+
+    ``tool`` messages keep their ``tool_call_id`` so a client's tool results
+    can be labelled with the tool they belong to.
+    """
     raw = body.get("messages")
     if not isinstance(raw, list) or not raw:
         raise ServeError("messages must be a non-empty array")
@@ -93,7 +146,10 @@ def openai_messages(body: Dict[str, Any]) -> List[Message]:
         role = item.get("role")
         if role not in ("system", "user", "assistant", "tool"):
             raise ServeError(f"unknown role {role!r}")
-        out.append({"role": role, "content": _text_of(item.get("content"))})
+        message: Message = {"role": role, "content": _text_of(item.get("content"))}
+        if role == "tool" and isinstance(item.get("tool_call_id"), str):
+            message["tool_call_id"] = item["tool_call_id"]
+        out.append(message)
     if not any(m["role"] == "user" for m in out):
         raise ServeError("at least one user message is required")
     return out
@@ -121,6 +177,34 @@ def anthropic_messages(body: Dict[str, Any]) -> List[Message]:
 def estimate_tokens(text: str) -> int:
     """The same chars/token estimate the harness uses, so numbers agree."""
     return max(0, len(text or "")) // CHARS_PER_TOKEN
+
+
+def _with_client_tools(messages: List[Message],
+                       client_tools: Sequence[Any],
+                       names: Optional[Dict[str, str]] = None) -> List[Message]:
+    """Add the client's tools to the prompt and native blocks for results.
+
+    The tool list is appended to the system message (the harness's own tool
+    list, when it has one, is already there); when the client sent no system
+    message, one is created for it. Tool results the client sent back are
+    rewritten into the native ``<|tool_result|>`` block. Both are no-ops when
+    the client declared no tools, so a plain chat request is byte-for-byte
+    what it was before.
+    """
+    if not client_tools:
+        return messages
+    block = render_prompt(client_tools)
+    out: List[Message] = []
+    for index, message in enumerate(messages):
+        if message.get("role") == "system" and index == 0 and block:
+            out.append({"role": "system",
+                        "content": message["content"] + "\n\n" + block})
+        else:
+            out.append(dict(message))
+    if block and not (out and out[0].get("role") == "system"):
+        # No system message to extend: the tool list needs one of its own.
+        out.insert(0, {"role": "system", "content": block})
+    return rewrite_tool_results(out, names or {})
 
 
 def _completion_id() -> str:
@@ -251,6 +335,7 @@ def create_server(
         "token": token,
         "model": model_name,
         "requests": 0,
+        "limiter": RateLimiter(),
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -398,6 +483,10 @@ def create_server(
                                                "permission_error"), 403)
             if not self._authorized():
                 return self._send(openai_error("unauthorized", "authentication_error"), 401)
+            # Rate limit AFTER auth, so an unauthenticated flood costs 401s
+            # and never consumes a model slot.
+            if not state["limiter"].allow(self.client_address[0]):
+                return self._send(openai_error("rate limit exceeded", "rate_limit_error"), 429)
             if self.path not in ("/v1/chat/completions", "/v1/messages"):
                 return self._send(openai_error("not found", "not_found_error"), 404)
             try:
@@ -410,8 +499,18 @@ def create_server(
                 return self._send(shape(str(e), e.kind), e.status)
 
         def _openai(self, body: Dict[str, Any]) -> None:
-            messages = openai_messages(body)
             model = str(body.get("model") or state["model"])
+            client_tools = parse_openai_tools(body)
+            for tool in skipped_tools(client_tools):
+                # A required nested/object property the flat dialect cannot
+                # carry. Log it: silently offering a tool the model cannot
+                # call correctly is worse than not offering it.
+                print(f"client tool {tool.name!r} skipped: required "
+                      f"{', '.join(tool.unsupported)} cannot be expressed",
+                      flush=True)
+            messages = openai_messages(body)
+            messages = _with_client_tools(messages, client_tools,
+                                          tool_names(body))
             text = self._chat(messages)
             prompt_tokens = sum(estimate_tokens(m["content"]) for m in messages)
             visible, calls, errors = split_tool_calls(text)
@@ -447,6 +546,13 @@ def create_server(
         def _anthropic(self, body: Dict[str, Any]) -> None:
             messages = anthropic_messages(body)
             model = str(body.get("model") or state["model"])
+            client_tools = parse_anthropic_tools(body)
+            for tool in skipped_tools(client_tools):
+                print(f"client tool {tool.name!r} skipped: required "
+                      f"{', '.join(tool.unsupported)} cannot be expressed",
+                      flush=True)
+            messages = _with_client_tools(messages, client_tools,
+                                          tool_names(body))
             text = self._chat(messages)
             prompt_tokens = sum(estimate_tokens(m["content"]) for m in messages)
             visible, calls, errors = split_tool_calls(text)

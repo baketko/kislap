@@ -19,6 +19,8 @@ import hmac
 import json
 import os
 import secrets
+import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,6 +32,35 @@ from kislap.console.vault import Vault
 MAX_BODY = 64 * 1024
 KAGGLE_TEST_URL = "https://www.kaggle.com/api/v1/datasets/list?page=1&pageSize=1"
 HF_WHOAMI_URL = "https://huggingface.co/api/whoami-v2"
+
+#: Per-client rate limit (OWASP A04). The console is small, but a flood of
+#: credential tests (each an outbound HTTP call) would otherwise be free.
+CONSOLE_RATE_LIMIT = 60
+CONSOLE_RATE_WINDOW = 60.0
+CONSOLE_RATE_BURST = 20
+
+
+class _RateLimiter:
+    """A token bucket per client (the same shape the serve layer uses)."""
+
+    def __init__(self, limit: int, window: float, burst: int) -> None:
+        self.limit = float(limit)
+        self.window = float(window)
+        self.burst = float(burst)
+        self._buckets: Dict[str, Tuple[float, float]] = {}
+        self._lock = threading.Lock()
+
+    def allow(self, key: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            tokens, last = self._buckets.get(key, (self.burst, now))
+            tokens = min(self.burst,
+                         tokens + (now - last) * (self.limit / self.window))
+            if tokens < 1.0:
+                self._buckets[key] = (tokens, now)
+                return False
+            self._buckets[key] = (tokens - 1.0, now)
+            return True
 
 INDEX_HTML = """<!doctype html>
 <html lang="en">
@@ -266,6 +297,8 @@ def create_server(
         "vault": vault,
         "opencode_db": opencode_db or nim.OPENCODE_DB,
         "token": token,
+        "limiter": _RateLimiter(CONSOLE_RATE_LIMIT, CONSOLE_RATE_WINDOW,
+                                CONSOLE_RATE_BURST),
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -373,6 +406,9 @@ def create_server(
                 return self._send({"ok": False, "error": "cross-origin denied"}, 403)
             if not self._authorized():
                 return self._send({"ok": False, "error": "unauthorized"}, 401)
+            if not state["limiter"].allow(self.client_address[0]):
+                return self._send({"ok": False, "error": "rate limit exceeded"},
+                                  429)
             # Requiring JSON makes state-changing calls non-simple CORS
             # requests, so a cross-site <form>/fetch cannot forge them.
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()

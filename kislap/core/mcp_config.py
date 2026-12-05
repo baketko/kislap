@@ -40,9 +40,12 @@ and raises :class:`McpLaunchError`.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
+import socket
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
 from .mcp import (
     McpClient,
@@ -54,6 +57,44 @@ from .mcp import (
 from .tools import ToolRegistry
 
 CONFIG_KEY = "mcpServers"
+
+#: Hostnames that are always loopback, whatever the resolver says.
+_LOOPBACK_NAMES = {"localhost", "ip6-localhost", "ip6-loopback"}
+
+
+def _is_private_host(host: str) -> bool:
+    """True when ``host`` resolves to a private/loopback/link-local address.
+
+    OWASP A10 (SSRF): an HTTP MCP server is a URL the *config file* names, and
+    the config is attacker-controlled if a model or a downloaded file can
+    write it. A URL pointing at ``127.0.0.1``, ``169.254.169.254`` (the cloud
+    metadata endpoint) or an RFC1918 range turns the harness into a proxy into
+    the host's own network. The check resolves the name (so a DNS name that
+    resolves private is caught too) and fails **closed** when resolution
+    fails — an unresolvable server is not started.
+
+    A literal loopback URL is still allowed, because the project's own tests
+    and local MCP servers use one; ``allow_loopback`` is the explicit opt-in
+    for that, and it is off by default for config files.
+    """
+    name = (host or "").strip().strip("[]").lower()
+    if not name:
+        return True
+    if name in _LOOPBACK_NAMES:
+        return True
+    try:
+        addresses = {info[4][0] for info in socket.getaddrinfo(name, None)}
+    except (socket.gaierror, UnicodeError, OSError):
+        return True  # fail closed
+    for address in addresses:
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            return True
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_unspecified):
+            return True
+    return False
 
 
 class McpConfigError(ValueError):
@@ -146,6 +187,15 @@ def _parse_server(name: str, raw: Any) -> ServerSpec:
         if not isinstance(url, str) or not url.startswith(("http://", "https://")):
             raise McpConfigError(
                 f"server {name!r}: url must be an http:// or https:// URL")
+        # A loopback URL is allowed only when the config opts in (local MCP
+        # servers); anything private/reserved is refused by default.
+        parts = urlsplit(url)
+        if _is_private_host(parts.hostname or ""):
+            if not raw.get("allow_private", False):
+                raise McpConfigError(
+                    f"server {name!r}: url {url!r} resolves to a private or "
+                    "loopback address; set \"allow_private\": true to allow it "
+                    "(only for a server you trust on this host)")
 
     return ServerSpec(
         name=name,

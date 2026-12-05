@@ -85,6 +85,12 @@ T4); `pilot_deep`, `pilot_wide`, `pilot_hd128` and `pilot_v2` all fail or
 miss the ADR 0004 bar. The runner and the decision rule are stated in
 [`docs/audit/11-deep-audit-2026-12-05.md`](docs/audit/11-deep-audit-2026-12-05.md).
 
+**First long-context probe (2026-12-05, 42 cells on one T4).** Retrieval is at
+chance at every length 1k–16k (1/42, chance 1/16), held-out perplexity stays
+9.5–14.7 — no collapse — and position interpolation *degrades* perplexity.
+So: perplexity past 1024 yes, retrieval no, zero-shot PI hurts. The artifact
+is `artifacts/kaggle-kislap-longctx-probe/output/longctx-probe.log`.
+
 **The model itself is not an assistant yet.** No Nano weights exist; the
 harness (`kislap/core/`), the serving layer (`kislap/serve/`) and the bench
 (`kislap/train/kernels/bench/`) are built and tested, and a trained checkpoint

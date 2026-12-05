@@ -441,6 +441,149 @@ class TestCommandLine(unittest.TestCase):
         from kislap.serve.server import main
         self.assertEqual(main(["--demo", "--tools", "database:./x"]), 2)
 
+
+class TestClientTools(unittest.TestCase):
+    """The six-harness tool loop: client schemas in, client calls out.
+
+    The client owns the tool loop; the server must (a) tell the model the
+    tools exist in the harness's flat dialect, (b) label results the client
+    sent back with the tool they belong to, and (c) answer in the wire shape
+    the client expects.
+    """
+
+    def _server(self, model):
+        server, _ = create_server(model, port=0, model_name="buntuan-test")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        return server.server_address[1]
+
+    def _post(self, port, path, body):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("POST", path, body=json.dumps(body),
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        data = json.loads(resp.read())
+        conn.close()
+        return resp, data
+
+    def test_openai_tool_schemas_reach_the_prompt(self):
+        model = FakeModel()
+        port = self._server(model)
+        self._post(port, "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "list the files"}],
+            "tools": [{"type": "function", "function": {
+                "name": "list_files",
+                "description": "List files in a directory",
+                "parameters": {"type": "object",
+                               "properties": {"path": {"type": "string"}},
+                               "required": ["path"]},
+            }}],
+        })
+        system = model.seen[-1][0]["content"]
+        self.assertIn("list_files", system)
+        self.assertIn("path:string", system)
+        self.assertIn("<|tool_call|>", system)
+
+    def test_anthropic_tool_schemas_reach_the_prompt(self):
+        model = FakeModel()
+        port = self._server(model)
+        self._post(port, "/v1/messages", {
+            "messages": [{"role": "user", "content": "list the files"}],
+            "tools": [{"name": "list_files",
+                       "description": "List files in a directory",
+                       "input_schema": {"type": "object",
+                                        "properties": {"path": {"type": "string"}},
+                                        "required": ["path"]}}],
+        })
+        system = model.seen[-1][0]["content"]
+        self.assertIn("list_files", system)
+        self.assertIn("path:string", system)
+
+    def test_a_nested_required_property_makes_a_tool_uncallable(self):
+        model = FakeModel()
+        port = self._server(model)
+        self._post(port, "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "go"}],
+            "tools": [{"type": "function", "function": {
+                "name": "search",
+                "parameters": {"type": "object",
+                               "properties": {"query": {"type": "object"}},
+                               "required": ["query"]},
+            }}],
+        })
+        system = model.seen[-1][0]["content"]
+        self.assertNotIn("- search", system)
+
+    def test_a_client_tool_result_becomes_a_native_block(self):
+        model = FakeModel()
+        port = self._server(model)
+        self._post(port, "/v1/chat/completions", {
+            "messages": [
+                {"role": "user", "content": "list the files"},
+                {"role": "assistant", "content": "",
+                 "tool_calls": [{"id": "call_1", "type": "function",
+                                 "function": {"name": "list_files",
+                                              "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "call_1",
+                 "content": "a.txt\nb.txt"},
+            ],
+            "tools": [{"type": "function", "function": {
+                "name": "list_files",
+                "parameters": {"type": "object", "properties": {}},
+            }}],
+        })
+        tool_message = next(m for m in model.seen[-1] if m["role"] == "tool")
+        self.assertIn("<|tool_result|>", tool_message["content"])
+        self.assertIn('"tool": "list_files"', tool_message["content"])
+        self.assertIn("a.txt", tool_message["content"])
+
+    def test_no_tools_leaves_the_prompt_untouched(self):
+        model = FakeModel()
+        port = self._server(model)
+        self._post(port, "/v1/chat/completions", {
+            "messages": [{"role": "system", "content": "be brief"},
+                         {"role": "user", "content": "hi"}],
+        })
+        self.assertEqual(model.seen[-1][0]["content"], "be brief")
+
+
+class TestRateLimit(unittest.TestCase):
+    """A04: one flood must not starve the model."""
+
+    def test_the_bucket_starts_full_and_drains(self):
+        from kislap.serve.server import RateLimiter
+        limiter = RateLimiter(limit=3, window=60.0, burst=3)
+        self.assertTrue(limiter.allow("1.2.3.4"))
+        self.assertTrue(limiter.allow("1.2.3.4"))
+        self.assertTrue(limiter.allow("1.2.3.4"))
+        self.assertFalse(limiter.allow("1.2.3.4"))
+        # A different client has its own bucket.
+        self.assertTrue(limiter.allow("5.6.7.8"))
+
+    def test_a_flood_gets_429(self):
+        from kislap.serve.server import RateLimiter, create_server
+        server, state = create_server(echo_chat, port=0)
+        state["limiter"] = RateLimiter(limit=2, window=60.0, burst=2)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        port = server.server_address[1]
+        statuses = []
+        for _ in range(5):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            body = json.dumps({"messages": [{"role": "user", "content": "x"}]})
+            conn.request("POST", "/v1/chat/completions", body=body,
+                         headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            statuses.append(resp.status)
+            resp.read()
+            conn.close()
+        self.assertIn(429, statuses)
+        self.assertEqual(statuses[-1], 429)
+
     def test_create_server_rejects_a_non_callable(self):
         with self.assertRaises(TypeError):
             create_server("not a model", port=0)

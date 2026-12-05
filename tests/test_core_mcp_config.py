@@ -131,6 +131,31 @@ class TestParsing(unittest.TestCase):
         with self.assertRaises(McpConfigError):
             parse_config({"mcpServers": {"x": {"url": "file:///etc/passwd"}}})
 
+    def test_a_private_url_is_refused_by_default(self):
+        # OWASP A10: a config-file URL that resolves into the host's own
+        # network is an SSRF pivot. 127.0.0.1 and 169.254.169.254 are the
+        # classic targets.
+        for url in ("http://127.0.0.1:8080/mcp",
+                    "http://169.254.169.254/latest/meta-data",
+                    "http://10.0.0.5/mcp",
+                    "http://[::1]:9000/mcp"):
+            with self.assertRaises(McpConfigError):
+                parse_config({"mcpServers": {"x": {"url": url}}})
+
+    def test_a_private_url_can_be_opted_into(self):
+        specs = parse_config({"mcpServers": {
+            "local": {"url": "http://127.0.0.1:9000/mcp",
+                      "allow_private": True},
+        }})
+        self.assertEqual(specs[0].url, "http://127.0.0.1:9000/mcp")
+
+    def test_an_unresolvable_host_fails_closed(self):
+        # A name that does not resolve is treated as private: an MCP server
+        # that cannot be vetted is not started.
+        with self.assertRaises(McpConfigError):
+            parse_config({"mcpServers": {
+                "x": {"url": "http://no-such-host.invalid/mcp"}}})
+
     def test_a_non_string_env_value_is_an_error(self):
         with self.assertRaises(McpConfigError):
             parse_config({"mcpServers": {"x": {"command": ["a"], "env": {"N": 5}}}})

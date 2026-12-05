@@ -12,7 +12,7 @@ the evidence behind "all green" — not a claim of perfection.
 > it supersedes `10`, `09` and `08` where they disagree, re-derives the
 > requirement ledger independently (**5 implemented · 8 partial · 0 absent**),
 > adds a full OWASP Top 10 sweep, an honest capability statement for the
-> model itself, and the external-verification log. Gate on this tree: **859
+> model itself, and the external-verification log. Gate on this tree: **870
 > stdlib tests green**, CPU selftest **30/30 executed + 1 skipped (D5, no
 > CUDA)**, T4 selftest **31/31 executed** including D5 at 32k and J2–J7.
 >

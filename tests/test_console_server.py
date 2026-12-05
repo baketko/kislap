@@ -207,6 +207,46 @@ class TestConsoleServer(unittest.TestCase):
         self.assertEqual(status, 403)
         self.assertIsNone(self.state["vault"].get("rebind"))
 
+    # ---- rate limiting (OWASP A04) ----------------------------------------
+
+    def test_a_flood_of_posts_is_rate_limited(self):
+        # A token-authenticated flood of /api/test would otherwise make free
+        # outbound calls; 429 is the answer once the bucket drains. A fresh
+        # server (and therefore a fresh bucket) is used, so the flood is
+        # measured rather than contaminated by every other test's requests.
+        from kislap.console.server import _RateLimiter
+        tmp = make_tmp()
+        try:
+            vault = Vault(os.path.join(tmp, "vault.json"))
+            server, state = create_server(
+                vault=vault, port=0, opencode_db=os.path.join(tmp, "none.db")
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            port = server.server_address[1]
+            state["limiter"] = _RateLimiter(2, 60.0, 2)
+            statuses = []
+            for _ in range(5):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                body = json.dumps({"name": "flood", "value": "x"}).encode()
+                conn.request(
+                    "POST", "/api/credential", body=body,
+                    headers={"Content-Type": "application/json",
+                             "X-Kislap-Token": state["token"],
+                             "Host": f"127.0.0.1:{port}"},
+                )
+                resp = conn.getresponse()
+                statuses.append(resp.status)
+                resp.read()
+                conn.close()
+            self.assertEqual(statuses[:2], [200, 200])
+            self.assertEqual(statuses[2:], [429, 429, 429])
+            self.assertEqual(vault.get("flood"), "x")
+        finally:
+            server.shutdown()
+            server.server_close()
+            clean_tmp(tmp)
+
 
 if __name__ == "__main__":
     unittest.main()

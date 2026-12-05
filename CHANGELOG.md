@@ -68,8 +68,37 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
   (DeepWiki + PyTorch 2.15 AMP docs + Anthropic streaming docs; Context7
   was unreachable), the six-harness compatibility matrix, and the
   "hyper-advanced" cost-ranked roadmap. It also records what the project
-  still cannot do: **no assistant, no long-context measurement (the probe
-  timed out in the GPU queue), no multimodal path at all.**
+  still cannot do: **no assistant, no multimodal path at all.**
+- **First long-context probe artifact** (Kaggle T4, 42 cells, 339 s):
+  `artifacts/kaggle-kislap-longctx-probe/output/longctx-probe.log`.
+  Retrieval is at chance at every length 1k–16k (1/42, chance 1/16), held-out
+  perplexity stays 9.5–14.7 (no collapse), and position interpolation
+  *degrades* perplexity. The first honest answer to "does it work past 1024":
+  perplexity yes, retrieval no, zero-shot PI hurts.
+- **Track 11 — external SOTA comparison**
+  (`docs/research/sota-comparison-2026-12-05.md`): bpe32k placed against the
+  vocabulary-scaling literature (it is a *small-model* choice, and the BPB
+  metric is a weak downstream predictor — the decision rests on the
+  pre-registered bar, not on the measurement); the probe's retrieval
+  failure and PI degradation cross-checked against 2026 NIAH/RULER and
+  YaRN guidance; the multimodal cost row (vision encoder + projector,
+  frozen-encoder training) added to the ranked roadmap.
+### Fixed
+- **A04 (insecure design): neither HTTP server had a rate limit.** Both now
+  carry a per-client token bucket (`kislap/serve/server.py:RateLimiter`,
+  `kislap/console/server.py:_RateLimiter`), applied *after* authentication so
+  an unauthenticated flood costs 401s and never a model slot.
+- **A10 (SSRF): an MCP HTTP config URL could point at the host's own
+  network.** `kislap/core/mcp_config.py:_is_private_host` now refuses any
+  config URL resolving to a private, loopback, link-local or reserved
+  address (the `169.254.169.254` metadata pivot included), failing closed on
+  an unresolvable host; an explicit `"allow_private": true` is the opt-in.
+- **The six harnesses' tool schemas were ignored.** A client's
+  JSON-Schema `tools` array is now mapped into the harness's flat dialect and
+  added to the prompt, and the client's tool results are rewritten into
+  native `<|tool_result|>` blocks (`kislap/serve/client_tools.py`,
+  `serve/server.py:_with_client_tools`). A tool whose schema needs a required
+  *nested* property is skipped and logged rather than offered uncallable.
 - **Track 10 — deep audit** (`docs/audit/10-deep-audit-2026-12-05.md`):
   independent standards + spec reviews, the honest 13-requirement ledger
   (5 implemented · 8 partial · 0 absent), and the open blockers (no
