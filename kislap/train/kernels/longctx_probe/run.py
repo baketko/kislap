@@ -220,12 +220,12 @@ def _logprobs_at(model, ids, positions, device):
 
 
 def rank_of_true(true_score, distractor_scores):
-    """1 + the number of distractors STRICTLY better than the truth.
+    """1 + the number of distractors at least as good as the truth.
 
     Ties are not wins: a model that cannot separate the true continuation
     from an equally likely distractor has not retrieved it.
     """
-    return 1 + sum(1 for s in distractor_scores if s > true_score)
+    return 1 + sum(1 for s in distractor_scores if s >= true_score)
 
 
 def score_first_token(model, ctx, candidates, device):

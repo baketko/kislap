@@ -164,6 +164,11 @@ are not negotiable without an explicit new instruction from the user.
 
 ### 2.0 Update — 2026-12-04 (the authoritative state)
 
+> **2026-12-05:** [`audit/10-deep-audit-2026-12-05.md`](audit/10-deep-audit-2026-12-05.md)
+> is the current requirement ledger and supersedes the counts below where
+> they disagree (5 implemented · 8 partial · 0 absent; the long-context
+> probe was invalid until Track 10 and the 1M math was corrected).
+
 The table in §2.1 is the **2026-11-29 snapshot** and is kept for history.
 This block is the current one; the full audit behind it is
 [`audit/08-project-audit-2026-12-04.md`](audit/08-project-audit-2026-12-04.md).

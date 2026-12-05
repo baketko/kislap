@@ -119,9 +119,9 @@ class TestLongCtxProbeStatic(unittest.TestCase):
 
     def test_rank_ties_are_not_wins(self):
         probe = _load_probe()
-        self.assertEqual(probe.rank_of_true(0.0, [-1.0, 0.0, 1.0]), 2)
+        self.assertEqual(probe.rank_of_true(0.0, [-1.0, 0.0, 1.0]), 3)
         self.assertEqual(probe.rank_of_true(2.0, [1.0, 0.0]), 1)
-        self.assertEqual(probe.rank_of_true(0.0, [0.0, 0.0]), 1)
+        self.assertEqual(probe.rank_of_true(0.0, [0.0, 0.0]), 3)
 
 
 class TestKernels(unittest.TestCase):
