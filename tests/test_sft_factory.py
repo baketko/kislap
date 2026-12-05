@@ -194,6 +194,41 @@ class TestCrashDiagnosis(unittest.TestCase):
         self.assertTrue(any("answer blind" in i for i in issues))
 
 
+class TestScriptedOfflineNeverShips(unittest.TestCase):
+    """The offline stand-in must not be able to enter the SFT set.
+
+    ``teachers.py`` keeps ``scripted-offline`` on the *license* allowlist so a
+    factory run can pass the license check without credentials — its comment
+    says "the set builder filters it out". Until track 13 there was no such
+    filter: the only thing stopping a scripted trajectory was that its
+    tasks happened not to record a passing check. A scripted trajectory
+    *with* a real check sailed through. This pins the gate that closes it.
+    """
+
+    def test_a_scripted_trajectory_with_a_passing_check_is_refused(self):
+        t = good_trajectory()
+        t["teacher"] = "scripted-offline"
+        # The trajectory is otherwise perfect: real check, real rounds, real
+        # thinking — the only thing wrong with it is its provenance.
+        issues = validate(t)
+        self.assertTrue(issues)
+        self.assertIn("scripted-offline", issues[0])
+        self.assertIn("must never enter", issues[0])
+
+    def test_the_gate_is_provenance_not_quality(self):
+        # A real teacher with the same everything else still passes, so the
+        # refusal is about who produced the trajectory and not about its shape.
+        t = good_trajectory()
+        t["teacher"] = "google/gemma-3-27b-it"
+        self.assertEqual(validate(t), [])
+
+    def test_an_unlicensed_teacher_is_still_refused(self):
+        t = good_trajectory(teacher="meta-llama/llama-3-8b")
+        issues = validate(t)
+        self.assertTrue(issues)
+        self.assertIn("llama-3-8b", issues[0])
+
+
 class TestTeacherGate(unittest.TestCase):
     def test_llama_is_refused_by_name(self):
         ok, reason = require_teacher.__globals__["teacher_allowed"](
@@ -246,12 +281,20 @@ class TestTraceFactory(unittest.TestCase):
         # The sandbox REALLY ran: the verifier holds the named check.
         self.assertTrue(any(c["name"].startswith("unittest") and c["ok"]
                             for c in t["checks"]), t["checks"])
-        self.assertEqual(validate(t), [])
-        ok, wire = roundtrip_ok(t)
+        # The pipeline is proven end to end — the wire round-trips and the
+        # trajectory is well formed — BUT the scripted stand-in may not enter
+        # the SFT set, however good it looks (audit track 13: this test used
+        # to assert validate(t) == [] and write the record, which was the
+        # slop vector). Relabel it as a real teacher to exercise the set
+        # path; the gate itself is pinned by TestScriptedOfflineNeverShips.
+        shippable = dict(t, teacher="google/gemma-3-27b-it")
+        self.assertEqual(validate(shippable), [])
+        self.assertTrue(validate(t), "the scripted label must still be refused")
+        ok, wire = roundtrip_ok(shippable)
         self.assertTrue(ok, wire)
         with tempfile.TemporaryDirectory() as d:
             path = f"{d}/out.jsonl"
-            summary = write_examples(path, [t])
+            summary = write_examples(path, [shippable])
             self.assertEqual(summary["written"], 1)
             with open(path, encoding="utf-8") as fh:
                 record = json.loads(fh.readline())

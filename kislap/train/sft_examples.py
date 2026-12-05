@@ -100,7 +100,21 @@ def validate(t: Dict[str, Any]) -> List[str]:
             "behavioural complaint below")
         return issues
 
-    ok, reason = teacher_allowed(str(t.get("teacher", "")))
+    teacher = str(t.get("teacher", ""))
+    # The offline stand-in proves the harness-to-SFT plumbing and is NOT a
+    # teacher. ``teachers.py`` keeps it on the *license* allowlist so a
+    # factory run can pass the license check without credentials; this is the
+    # matching *set* gate that stops it from ever being training data. The
+    # two must both exist: without this one, the allowlist entry is a hole,
+    # and a shipped SFT set containing scripted trajectories is exactly the
+    # "basic AI slop" the owner barred (audit track 13).
+    if teacher == "scripted-offline":
+        issues.append(
+            f"{where} teacher 'scripted-offline' is an offline pipeline proof, "
+            "not a teacher — it must never enter a shipped SFT set")
+        return issues
+
+    ok, reason = teacher_allowed(teacher)
     if not ok:
         issues.append(f"{where} teacher: {reason}")
 

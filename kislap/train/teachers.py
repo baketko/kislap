@@ -32,9 +32,12 @@ ALLOWED_FAMILIES: Dict[str, Tuple[str, str]] = {
     "sea-lion": ("Apache-2.0 class", "SEA-language teacher, open license"),
     # The offline stand-in for FACTORY PIPELINE TESTS only — it proves the
     # harness-to-SFT plumbing without network or credentials. It is NOT a
-    # teacher: any trajectory labeled with it must never enter a shipped
-    # SFT set (the set builder filters it out; a shipped set that contains
-    # it is a bug this comment exists to catch).
+    # teacher. It is allowed through the *license* check so a factory run
+    # needs no credentials; the matching *set* gate is in
+    # ``sft_examples.validate`` (it refuses the label outright), and both
+    # halves are required — this allowlist entry without that gate is a hole
+    # through which scripted trajectories reach training data (audit track
+    # 13, where exactly that was true).
     "scripted-offline": ("none (offline pipeline proof)",
                          "factory plumbing test only — never ship"),
 }
