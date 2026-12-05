@@ -289,6 +289,18 @@ class TestAuth(ServeCase):
         resp, _ = self.request("GET", "/v1/models")
         self.assertEqual(resp.status, 200)
 
+    def test_the_anthropic_x_api_key_header_is_accepted(self):
+        # The Anthropic SDK (Claude Code) authenticates with x-api-key, not
+        # an Authorization: Bearer header.
+        resp, _ = self.request("GET", "/v1/models",
+                               headers={"x-api-key": "s" * 32})
+        self.assertEqual(resp.status, 200)
+
+    def test_a_wrong_x_api_key_is_401(self):
+        resp, _ = self.request("GET", "/v1/models",
+                               headers={"Authorization": "", "x-api-key": "x" * 32})
+        self.assertEqual(resp.status, 401)
+
 
 class TestModelFailure(unittest.TestCase):
     def test_a_model_crash_is_a_500_json_error(self):

@@ -303,11 +303,18 @@ def create_server(
                 # authenticated. The Host/Origin checks above still apply to
                 # a tokenless library server.
                 return True
+            # Two header shapes, because two client families exist: the
+            # OpenAI-compatible clients send ``Authorization: Bearer …`` and
+            # the Anthropic SDK (Claude Code) sends ``x-api-key: …``.
             header = self.headers.get("Authorization") or ""
-            if not header.startswith("Bearer "):
+            if header.startswith("Bearer "):
+                provided = header[len("Bearer "):]
+            else:
+                provided = self.headers.get("x-api-key") or ""
+            if not provided:
                 return False
-            provided = header[len("Bearer "):].encode("utf-8")
-            return hmac.compare_digest(provided, state["token"].encode("utf-8"))
+            return hmac.compare_digest(provided.encode("utf-8"),
+                                       state["token"].encode("utf-8"))
 
         def _send(self, obj: Any, status: int = 200,
                   content_type: str = "application/json") -> None:

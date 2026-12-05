@@ -5,6 +5,22 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
 
 ## [Unreleased]
 ### Fixed
+- **Track 11: the serve layer could not serve weights or speak a client's
+  tools.** (1) There was no way to load a checkpoint from the CLI —
+  `--checkpoint`/`--tokenizer`/`--device` now do it directly through
+  `chat_model_from_checkpoint` (`kislap/serve/server.py:603-640`). (2) The
+  model's native `<|tool_call|>` dialect was invisible to clients: it is now
+  translated into an OpenAI `tool_calls` array and Anthropic `tool_use`
+  blocks, and a malformed block is passed through as text instead of being
+  dropped (`serve/server.py:130-176`, `412-520`). (3) Anthropic streaming
+  now emits the documented event sequence (`message_start` →
+  `content_block_*` → `message_delta` → `message_stop`, no `[DONE]`).
+  (4) Claude Code's `x-api-key` header is accepted next to
+  `Authorization: Bearer` (`serve/server.py:297-320`).
+- **Track 11: requirement 8 had no MCP *launcher*.** `kislap/core/mcp_config.py`
+  reads a config, starts stdio/HTTP servers, and registers their tools into a
+  registry — with a scrubbed child environment, strict-mode rollback and a
+  real subprocess in the tests (`tests/test_core_mcp_config.py`).
 - **Track 10: four long-context correctness bugs and a 500× math error.**
   (1) The probe replaced `model.cfg` but `Attention` had frozen
   `attn_backend`/`use_gqa`/`window` at construction, so ≥16k local layers
@@ -45,6 +61,15 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
   now exits 8 after the log is fetched.
 
 ### Added
+- **Track 11 — deep audit** (`docs/audit/11-deep-audit-2026-12-05.md`):
+  an independently re-derived 13-requirement ledger (5 implemented ·
+  8 partial · 0 absent), a full OWASP Top 10 sweep, an honest capability
+  statement for the model itself (§8), the external-verification log
+  (DeepWiki + PyTorch 2.15 AMP docs + Anthropic streaming docs; Context7
+  was unreachable), the six-harness compatibility matrix, and the
+  "hyper-advanced" cost-ranked roadmap. It also records what the project
+  still cannot do: **no assistant, no long-context measurement (the probe
+  timed out in the GPU queue), no multimodal path at all.**
 - **Track 10 — deep audit** (`docs/audit/10-deep-audit-2026-12-05.md`):
   independent standards + spec reviews, the honest 13-requirement ledger
   (5 implemented · 8 partial · 0 absent), and the open blockers (no

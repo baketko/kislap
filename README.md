@@ -79,15 +79,20 @@ and the checkpoint→decoder round-trip. The tokenizer is settled on evidence:
 A 200M-token interleaved, 13-gram-decontaminated corpus is built and
 published. Open: the **1B-token** corpus.
 
-**M4 — ablation ladder. Active.** Row 1 of 7: `pilot_base` (53M, 1000 steps,
-65.5M tokens) — val loss 6.0184 → **3.7165**, 7,884 tok/s on one T4. The
-runner and the decision rule are stated in `docs/audit/08-project-audit-2026-12-04.md`.
+**M4 — ablation ladder. Active.** 5 rows recorded: `pilot_base` leads (53M,
+1000 steps, 65.5M tokens — val loss 6.0184 → **3.7165**, 7,884 tok/s on one
+T4); `pilot_deep`, `pilot_wide`, `pilot_hd128` and `pilot_v2` all fail or
+miss the ADR 0004 bar. The runner and the decision rule are stated in
+[`docs/audit/11-deep-audit-2026-12-05.md`](docs/audit/11-deep-audit-2026-12-05.md).
 
-**The model itself is not trained yet.** No Nano weights exist; the harness
-(`kislap/core/`), the serving layer (`kislap/serve/`) and the bench
-(`kislap/train/kernels/bench/`) are built and tested, but a torch inference
-path and a bench score are still open. The honest capability ledger is
-[`docs/audit/08-project-audit-2026-12-04.md`](docs/audit/08-project-audit-2026-12-04.md) §4.
+**The model itself is not an assistant yet.** No Nano weights exist; the
+harness (`kislap/core/`), the serving layer (`kislap/serve/`) and the bench
+(`kislap/train/kernels/bench/`) are built and tested, and a trained checkpoint
+can now be served directly (`python -m kislap.serve --checkpoint … --tokenizer …`),
+but the published pilot is a 1000-step loss-curve artifact at seq 1024: no
+conversation, no instruction following, no tool use, no long context, no
+multimodal. The honest capability ledger is
+[`docs/audit/11-deep-audit-2026-12-05.md`](docs/audit/11-deep-audit-2026-12-05.md) §8.
 
 See [`ROADMAP.md`](ROADMAP.md) for milestones and [`docs/AUDIT.md`](docs/AUDIT.md)
 for the correctness audit and open risks.

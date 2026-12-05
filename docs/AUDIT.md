@@ -8,13 +8,20 @@ This file records what was verified, what was broken, and what remains open. It 
 the evidence behind "all green" — not a claim of perfection.
 
 > **2026-12-05 update (current).** The authoritative round is
-> **[`audit/10-deep-audit-2026-12-05.md`](audit/10-deep-audit-2026-12-05.md)**:
+> **[`audit/11-deep-audit-2026-12-05.md`](audit/11-deep-audit-2026-12-05.md)**:
+> it supersedes `10`, `09` and `08` where they disagree, re-derives the
+> requirement ledger independently (**5 implemented · 8 partial · 0 absent**),
+> adds a full OWASP Top 10 sweep, an honest capability statement for the
+> model itself, and the external-verification log. Gate on this tree: **845
+> stdlib tests green**, CPU selftest **30/30 executed + 1 skipped (D5, no
+> CUDA)**, T4 selftest **31/31 executed** including D5 at 32k and J2–J7.
+>
+> **2026-12-05 (earlier round).**
+> [`audit/10-deep-audit-2026-12-05.md`](audit/10-deep-audit-2026-12-05.md):
 > it supersedes `08` and `09` where they disagree, corrects the long-context
 > probe (its retrieval metric was measuring a teacher-forced leak) and the 1M
 > attention math (a 500–1000× error), and carries the requirement ledger:
-> **5 implemented · 8 partial · 0 absent**. Gate on this tree: **822 stdlib
-> tests green**, CPU selftest **30/30 executed + 1 skipped (D5, no CUDA)**,
-> T4 selftest **31/31 executed** including D5 at 32k and J2–J7.
+> **5 implemented · 8 partial · 0 absent**.
 >
 > **2026-12-04.** [`audit/08-project-audit-2026-12-04.md`](audit/08-project-audit-2026-12-04.md):
 > 14 findings, 5 fixed in the same round — a token-accounting bug, a missing
