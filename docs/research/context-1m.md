@@ -13,6 +13,21 @@ the quadratic price is paid only by the 1-in-4 global layers. Extending
 context is therefore *not* an architecture rewrite — it is a budget and
 memory question.
 
+**Reach, however, is `n_local × window`, not `window`** (measured on the
+stdlib oracle, 2026-12-05; see `audit/12` §1). Information moves through the
+**residual stream**, so each local layer extends the effective receptive
+field by its window: a 2-layer × window-8 config carried a token-0
+perturbation to position 14, against a composition bound of 16. For Nano
+that is 15 × 2048 = **30,720 tokens of local-layer reach** (46.9% of a 64k
+window), and the 5 global layers carry the rest.
+
+So the caveat is the inverse of the usual one: the local layers are **not**
+the long-context mechanism, they are the *cheap* mechanism. Long-range
+information travels through the 5 global layers; the 15 local layers give a
+wide, cheap, near-field receptive field. At 64k the global layers cover the
+whole context, so the honest contract is: *global layers = reach, local
+layers = cost*.
+
 ## 2. The real costs at 1M (computed, reproducible)
 
 | Length | Attention FLOPs¹ | + weight FLOPs² | Forward on T4 | Global KV³ | Phone? |

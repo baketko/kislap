@@ -193,6 +193,33 @@ class TestWsdLr(unittest.TestCase):
         base = 0.01
         self.assertAlmostEqual(wsd_lr(500, 100, 10, 0.2, base), base * 0.05, places=10)
 
+    def test_the_last_step_reaches_the_floor_exactly(self):
+        # Audit track 12 §2: the schedule used to divide by
+        # (total_steps - decay_start), so t < 1 at the last step and the LR
+        # floor was never reached — 4.75% high at 1000 steps, 9.5% at 500.
+        base = 1e-3
+        for total in (200, 500, 1000, 5000, 20000):
+            lr = wsd_lr(total - 1, total, 100, 0.3, base)
+            self.assertEqual(lr, base * 0.05,
+                             f"final LR at {total} steps is not the floor")
+            # And the plateau's own last step is still the base rate: the
+            # decay must not start one step early.
+            decay_start = int(total * 0.7)
+            self.assertEqual(wsd_lr(decay_start - 1, total, 100, 0.3, base), base)
+
+    def test_the_decay_is_monotone_and_bounded(self):
+        base = 1e-3
+        total, warmup = 1000, 100
+        lrs = [wsd_lr(s, total, warmup, 0.3, base) for s in range(total)]
+        # Warmup legitimately starts below the floor (it ramps from zero);
+        # from the plateau on, the schedule must stay inside
+        # [final_frac*base, base] and end exactly on the floor.
+        self.assertTrue(all(lrs[i] >= lrs[i + 1] - 1e-18
+                            for i in range(warmup, total - 1)))
+        self.assertEqual(min(lrs[warmup:]), base * 0.05)
+        self.assertEqual(max(lrs[warmup:]), base)
+        self.assertEqual(lrs[-1], base * 0.05)
+
     def test_module_imports_without_torch(self):
         module = importlib.import_module("kislap.train.pretrain")
         self.assertTrue(hasattr(module, "ShardLoader"))

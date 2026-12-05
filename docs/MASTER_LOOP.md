@@ -178,7 +178,7 @@ as the previous round.
 
 | Area | State on 2026-12-05 |
 |---|---|
-| Repo | 60+ commits, **870** local stdlib tests green (`bash scripts/check.sh`), Apache-2.0, git remote `baketko/kislap` (private, subtree-synced) |
+| Repo | 60+ commits, **872** local stdlib tests green (`bash scripts/check.sh`), Apache-2.0, git remote `baketko/kislap` (private, subtree-synced) |
 | Blueprint | Nano `20×1024`, 16/4 heads, hd 64, SwiGLU 3072, **vocab 32k**, `273,985,024` params, 64k ctx. Pilot `10×512`, ffn 1952, `52,932,352` params |
 | Tokenizer | **bpe32k** (ADR 0006 parameter-parity + ADR 0007 shuffled re-confirmation) |
 | GPU gate | `selftest` **31/31** on Tesla T4 (torch 2.11.0+cu130, 2026-12-05) — artifact `artifacts/kaggle-kislap-selftest/output/selftest.md`; CPU tier 30/30 + 1 skip |

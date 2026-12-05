@@ -75,6 +75,18 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
   perplexity stays 9.5–14.7 (no collapse), and position interpolation
   *degrades* perplexity. The first honest answer to "does it work past 1024":
   perplexity yes, retrieval no, zero-shot PI hurts.
+- **Track 12 — model deep dive**
+  (`docs/audit/12-model-deep-dive-2026-12-05.md`): the architecture, the
+  numerics and the weights audited by **executed probes** rather than by
+  reading. Confirms the oracle's exactness (RoPE is a rotation to 2.2e-16;
+  relative-position invariance to 1.1e-16; full forward deterministic), shows
+  the real receptive field is `n_local × window` (15 × 2048 = 30,720 for Nano,
+  not 2,048 — `context-1m.md` understates it), and measures the two honest
+  costs: the tokenizer charges Filipino **26% more tokens** than English
+  (29 of 35 core Filipino function words are single tokens) and the published
+  pilot is **6.2% of its Chinchilla-optimal token budget** (65.5M of 1.06B —
+  16.2× under-trained, and the val curve is still falling at slope −0.194).
+  The WSD schedule's unreachable floor was found here and fixed.
 - **Track 11 — external SOTA comparison**
   (`docs/research/sota-comparison-2026-12-05.md`): bpe32k placed against the
   vocabulary-scaling literature (it is a *small-model* choice, and the BPB
@@ -84,6 +96,12 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
   YaRN guidance; the multimodal cost row (vision encoder + projector,
   frozen-encoder training) added to the ranked roadmap.
 ### Fixed
+- **The WSD learning-rate schedule never reached its floor.** The decay phase
+  divided by `total_steps - decay_start`, so the final step had `t < 1` and
+  the LR sat above `final_frac × base_lr` — 4.75% high at 1000 steps, 9.5% at
+  500. Fixed to evaluate the inclusive span; regression-tested at 200/500/
+  1000/5000/20000 steps, plus monotonicity and the plateau-boundary steps
+  (`kislap/train/pretrain.py:wsd_lr`, `tests/test_pretrain.py`).
 - **A04 (insecure design): neither HTTP server had a rate limit.** Both now
   carry a per-client token bucket (`kislap/serve/server.py:RateLimiter`,
   `kislap/console/server.py:_RateLimiter`), applied *after* authentication so

@@ -46,13 +46,21 @@ def wsd_lr(
     base_lr: float,
     final_frac: float = 0.05,
 ) -> float:
-    """Warmup–Stable–Decay schedule (linear warmup, linear decay)."""
+    """Warmup–Stable–Decay schedule (linear warmup, linear decay).
+
+    The decay is evaluated over ``[decay_start, total_steps]`` **inclusive**,
+    so the last step (``total_steps - 1``) reaches exactly
+    ``final_frac × base_lr``. The previous form divided by
+    ``total_steps - decay_start``, which left the final step at ``t < 1`` and
+    the endpoint unreachable: at 1000 steps the floor was 4.75% high, at 500
+    steps 9.5% (audit track 12, §2).
+    """
     if step < warmup_steps:
         return base_lr * (step + 1) / max(1, warmup_steps)
     decay_start = int(total_steps * (1.0 - decay_ratio))
     if step < decay_start:
         return base_lr
-    t = (step - decay_start) / max(1, total_steps - decay_start)
+    t = (step + 1 - decay_start) / max(1, total_steps - decay_start)
     t = min(1.0, max(0.0, t))
     return base_lr * (1.0 - t) + base_lr * final_frac * t
 
