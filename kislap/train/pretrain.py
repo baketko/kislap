@@ -368,7 +368,31 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
     start_step = 0
     tokens_seen = 0
     ckpt_path = out_dir / "latest.pt"
-    if args.resume and ckpt_path.exists():
+    init_from = getattr(args, "init_from", "") or ""
+    if init_from:
+        # SFT (and any staged run) starts from pretrained WEIGHTS with a
+        # FRESH optimizer, a zero step counter and a zero token count.
+        # Resume is a different operation: it restores the optimizer, the
+        # scaler and the step, so a resumed SFT would continue the
+        # pretraining step count and burn the schedule against a step
+        # budget that was never meant for it. The config is compared, not
+        # trusted: a checkpoint from a different architecture is a silent
+        # way to fine-tune the wrong model.
+        state = torch.load(init_from, map_location=device, weights_only=True)
+        diff = config_mismatches(state.get("config") or {}, asdict(cfg))
+        if diff:
+            print(json.dumps({"event": "init_refused", "path": init_from,
+                              "fields": diff}), flush=True)
+            print(f"refusing to initialize from {init_from}: the architecture "
+                  "differs (" + ", ".join(diff) + ")", flush=True)
+            return 2
+        params_host.load_state_dict(state["model"])
+        if rank == 0:
+            print(json.dumps({"event": "initialized_from", "path": init_from,
+                              "from_step": int(state.get("step", 0)),
+                              "from_tokens": int(state.get("tokens", 0))}),
+                  flush=True)
+    elif args.resume and ckpt_path.exists():
         # weights_only=True: the checkpoint holds tensors, primitives and
         # plain-int RNG state (the numpy PCG64 bit-generator state is ints,
         # not arrays), so the safe unpickler covers everything and a hostile
@@ -676,6 +700,10 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--seed", type=int, default=1337)
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--no-resume", dest="resume", action="store_false")
+    parser.add_argument("--init-from", default="",
+                        help="start from this checkpoint's WEIGHTS only (fresh "
+                             "optimizer, step and token count) — the SFT entry "
+                             "point; the architecture is compared, not trusted")
     parser.add_argument("--force-restart", action="store_true",
                         help="train from scratch even if an existing checkpoint has a "
                              "different config (it will be overwritten)")
