@@ -14,7 +14,10 @@ that knows the order:
 2. **Compact** — if the history is over budget, it is compacted and the
    durable state is carried forward; a restart restores the same state.
 3. **Act** — :class:`~kislap.core.loop.AgentLoop` runs with tools and the
-   selected mode.
+   selected mode. When subagents are configured, the model can hand a
+   focused task to one through the ``delegate`` tool; the subagent gets a
+   fresh context, its own tool set and a token budget, and returns its
+   answer and artifacts.
 4. **Check** — Verified Mode checks every claim against evidence, and the
    language policy checks every sentence. A failure names the exact claim
    or sentence.
@@ -42,6 +45,11 @@ from .memory import MemoryEntry, MemoryStore
 from .modes import THINK, Mode
 from .rag import Chunk, RagIndex
 from .selfcorrect import CorrectionAttempt, build_correction_prompt
+from .subagents import (
+    Orchestrator,
+    SubagentSpec,
+    register_delegate_tool,
+)
 from .tools import ToolRegistry
 from .verify import Verifier, VerifiedReport
 
@@ -154,6 +162,8 @@ class Session:
         rag: Optional[RagIndex] = None,
         compactor: Optional[Compactor] = None,
         verifier: Optional[Verifier] = None,
+        subagents: Sequence[SubagentSpec] = (),
+        orchestrator: Optional[Orchestrator] = None,
     ) -> None:
         self.model = model
         self.tools = tools if tools is not None else ToolRegistry()
@@ -162,6 +172,19 @@ class Session:
         self.rag = rag
         self.compactor = compactor
         self.verifier = verifier
+        self.orchestrator = orchestrator
+        specs: Dict[str, SubagentSpec] = {}
+        for spec in subagents:
+            if spec.name in specs:
+                raise ValueError(f"duplicate subagent name: {spec.name!r}")
+            specs[spec.name] = spec
+        if specs:
+            # Delegation is added to a *copy*: the caller's registry is shared
+            # and must not grow a tool just because it was passed to a session.
+            self.tools = self.tools.clone()
+            self.orchestrator = orchestrator or Orchestrator(model=model)
+            register_delegate_tool(self.tools, self.orchestrator, specs)
+        self.subagents = specs
         if self.config.verified and self.verifier is None:
             raise ValueError(
                 "Verified Mode needs a Verifier: without one there is no "

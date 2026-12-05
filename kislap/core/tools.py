@@ -214,6 +214,18 @@ class ToolRegistry:
         self._specs.pop(name, None)
         self._handlers.pop(name, None)
 
+    def clone(self) -> "ToolRegistry":
+        """A registry with the same specs and handlers, safe to extend.
+
+        Handlers are shared (they are normally closures over immutable
+        state); the spec and handler *maps* are copied, so registering a
+        tool on the clone never changes the original.
+        """
+        other = ToolRegistry()
+        other._specs = dict(self._specs)
+        other._handlers = dict(self._handlers)
+        return other
+
     @staticmethod
     def _missing_handler(name: str) -> Handler:
         def _handler(_args: Dict[str, Any]) -> str:

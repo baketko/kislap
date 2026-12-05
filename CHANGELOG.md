@@ -61,6 +61,11 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
   `license: apache-2.0`, both LFS sha256 values, the real seq-1024 training
   context, and `pilot-v2-64k` labelled legacy/unverified. Source copy:
   `docs/model-card-pilot-wide.md`.
+- **Subagents composed into `Session`**: `Session(subagents=[...])` clones
+  the tool registry (the caller's registry is untouched), registers the
+  `delegate` tool, and runs each subagent in a fresh context with its own
+  mode, tools, token budget and artifacts. Covered by
+  `tests/test_core_session.py::TestSubagents`.
 - **Track 8 — full-project audit** (`docs/audit/08-project-audit-2026-12-04.md`):
   plan-vs-reality for the 13 locked requirements and every phase (7
   implemented · 5 partial · 1 planned, 0 absent), the honest capability

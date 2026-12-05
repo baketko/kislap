@@ -137,6 +137,12 @@ torch decoder exists.
 
 ### F7 — MED — subagents and self-correction are implemented but not composed
 
+> **Resolved in part 2026-12-05.** `Session` now accepts `subagents=` and
+> registers the `delegate` tool on a *copy* of the tool registry; a
+> delegation runs in a fresh context with its own budget and artifacts
+> (tests: `tests/test_core_session.py::TestSubagents`). Still open: the MCP
+> config launcher and `selfcorrect`'s critique/escalation helpers.
+
 `kislap/core/subagents.py` (orchestrator, delegation tool, artifact store)
 and most of `kislap/core/selfcorrect.py` (critique, escalation, bounded
 retry) have **zero production callers** — only `build_correction_prompt` is

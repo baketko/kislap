@@ -170,19 +170,21 @@ are not negotiable without an explicit new instruction from the user.
 > probe was invalid until Track 10 and the 1M math was corrected).
 
 The table in §2.1 is the **2026-11-29 snapshot** and is kept for history.
-This block is the current one; the full audit behind it is
-[`audit/08-project-audit-2026-12-04.md`](audit/08-project-audit-2026-12-04.md).
+This block is the current one; the audit behind it is
+[`audit/10-deep-audit-2026-12-05.md`](audit/10-deep-audit-2026-12-05.md),
+with [`audit/08-project-audit-2026-12-04.md`](audit/08-project-audit-2026-12-04.md)
+as the previous round.
 
-| Area | State on 2026-12-04 |
+| Area | State on 2026-12-05 |
 |---|---|
-| Repo | 60+ commits, **769** local stdlib tests green (`bash scripts/check.sh`), Apache-2.0, git remote `baketko/kislap` (private, subtree-synced) |
+| Repo | 60+ commits, **822** local stdlib tests green (`bash scripts/check.sh`), Apache-2.0, git remote `baketko/kislap` (private, subtree-synced) |
 | Blueprint | Nano `20×1024`, 16/4 heads, hd 64, SwiGLU 3072, **vocab 32k**, `273,985,024` params, 64k ctx. Pilot `10×512`, ffn 1952, `52,932,352` params |
 | Tokenizer | **bpe32k** (ADR 0006 parameter-parity + ADR 0007 shuffled re-confirmation) |
-| GPU gate | `selftest` **24/24** on Tesla T4 (torch 2.11.0+cu130) — artifact `artifacts/kaggle-kislap-selftest/output/selftest.md` |
+| GPU gate | `selftest` **31/31** on Tesla T4 (torch 2.11.0+cu130, 2026-12-05) — artifact `artifacts/kaggle-kislap-selftest/output/selftest.md`; CPU tier 30/30 + 1 skip |
 | Phase D | **proven**: D4 chunked/flex/sdpa agree at **0.0** max-logit error; D5 32k step with an empty mask cache; `DDP_SMOKE_OK` on 2× T4; `--compile` wired; `--attn-backend chunked` reachable from the CLI with an sm75 guard |
 | Data | **200M tokens** (EN 50 / FIL 20 across 4 sources / code 25 / math 5), interleaved, 13-gram decontaminated, per-source counts published. The 1B-token build is still open |
-| Ladder (P3) | **row 1 of 7**: `pilot_base` val 6.0184 → **3.7165** @1000 steps, 7,884 tok/s; `pilot_deep` in flight. Tracker: `ablations/results.jsonl` |
-| Core (P7) | **built and gated**: tools, modes, memory, RAG, compaction, MCP, Verified Mode, language policy, workspace, sandbox tiers — P7 gate green (a real sandbox run, a real edit, a real re-run). Subagents and self-correction are library-only so far |
+| Ladder (P3) | **5 rows recorded**: `pilot_base` leads (val **3.7165** @1000 steps, 7,884 tok/s); `pilot_deep`, `pilot_wide`, `pilot_hd128` all fail ADR 0004; `pilot_v2` (3.7034) is at the bar but its seed-1338 confirmation is missing. Tracker: `ablations/results.jsonl` |
+| Core (P7) | **built and gated**: tools, modes, memory, RAG, compaction, MCP, Verified Mode, language policy, workspace, sandbox tiers — P7 gate green (a real sandbox run, a real edit, a real re-run). Subagents are composed into `Session` via the `delegate` tool (2026-12-05); the MCP server launcher and `selfcorrect`'s critique/escalation helpers remain library-only |
 | Serve (P6) | transport complete + hardened (OpenAI + Anthropic, per-launch token, Host/Origin); **no torch backend** — a checkpoint → `ChatModel` path is still open |
 | Bench (P8) | runner written and fixed (deterministic checkpoint pick, correct choice scoring), **never run**; the NLI slot stays `UNAVAILABLE` (no Filipino XNLI exists; BATAYAN `SEA-NLI` is manual-gated) |
 | Not started | Forge, multimodal, Nano pretrain, Mini, SFT/distillation, the torch inference path, the 1B corpus |
@@ -345,7 +347,7 @@ counts — and a tokenizer decision that survives a parameter-parity check.
 ### P2 — Training correctness ✅ (100%)
 
 - [x] Torch model + chunked CE (no T4 OOM), Muon, WSD schedule, resume guard
-- [x] **24/24 selftest on T4** (2026-12-04) — artifact published
+- [x] **31/31 selftest on T4** (2026-12-05; 24/24 at the 2026-12-04 gate) — artifact published
 - [x] **Numerics hardening** (ADR-free, `docs/audit/02-numerics.md`):
       one softcap path, bf16 guard, safe resume, RNG state, `weights_only`,
       parameter-count conventions
@@ -354,8 +356,9 @@ counts — and a tokenizer decision that survives a parameter-parity check.
 - [x] **Large-context + DDP** (`D4` 0.0 backend agreement, `D5` 32k step
       with no materialised mask, `DDP_SMOKE_OK` on 2× T4)
 
-**Gate:** met — 24/24 on Tesla T4, artifact in `artifacts/`, and every torch
-claim in the docs traceable to a named check.
+**Gate:** met — **31/31** on Tesla T4 (2026-12-05; 24/24 at the original
+gate), artifact in `artifacts/`, and every torch claim in the docs traceable
+to a named check.
 
 ### P3 — Pilot evidence 🔄 (15%)
 
@@ -434,9 +437,12 @@ Taglish output policy. The **P7 gate is green**: a scripted task reads real
 files, runs a real failing test inside the sandbox, fixes it through the
 tool, re-runs it, and has the explanation verified against that run.
 
-**Open:** subagents (`core/subagents.py`) and the self-correction loop are
-library-only — nothing composes them into `Session` yet — and no launcher
-loads an MCP server from a config file.
+**Open:** the MCP client still has no launcher that connects a server from a
+config file, and `selfcorrect`'s critique/escalation helpers are unused
+(`Session`'s repair rounds use only `build_correction_prompt`).
+**Resolved 2026-12-05:** subagents are composed — `Session(subagents=[...])`
+copies the tool registry, registers the `delegate` tool, and each subagent
+runs in a fresh context with its own budget and artifacts.
 
 **Gate:** a scripted task ("read these files, fix the failing test, explain
 the change") completes end-to-end through the harness with every step logged

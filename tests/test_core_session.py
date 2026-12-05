@@ -6,6 +6,7 @@ prompt, tools execute, Verified Mode checks claims, the language policy
 flags Taglish, a repair round runs, compaction carries state, and the
 exchange is remembered.
 """
+import json
 import os
 import shutil
 import tempfile
@@ -15,6 +16,7 @@ from kislap.core.compaction import Compactor
 from kislap.core.memory import MemoryStore
 from kislap.core.rag import RagIndex
 from kislap.core.session import Session, SessionConfig
+from kislap.core.subagents import SubagentSpec
 from kislap.core.tools import ToolRegistry, ToolSpec
 from kislap.core.verify import Verifier
 
@@ -251,6 +253,56 @@ class TestRemember(unittest.TestCase):
         self.assertFalse(session.config.remember)
         result = session.run("task")
         self.assertIsNone(result.memory_id)
+
+
+class TestSubagents(unittest.TestCase):
+    DELEGATE = ('<|tool_call|>\n{"tool": "delegate", "args": '
+                '{"agent": "researcher", "task": "find the number"}}\n'
+                '<|/tool_call|>')
+
+    def test_a_session_can_delegate_and_merge_the_result(self):
+        sub_model = ScriptedModel(["The number is 4."])
+        parent = ScriptedModel([self.DELEGATE, "Final: the number is 4."])
+        registry = echo_registry()
+        session = Session(parent, tools=registry, subagents=[
+            SubagentSpec(name="researcher", model=sub_model, token_budget=100),
+        ])
+        result = session.run("what is the number?")
+
+        self.assertEqual(result.answer, "Final: the number is 4.")
+        self.assertEqual(len(result.loop.tool_results), 1)
+        call = result.loop.tool_results[0]
+        self.assertEqual(call.tool, "delegate")
+        self.assertTrue(call.ok)
+        payload = json.loads(call.content)
+        self.assertEqual(payload["name"], "researcher")
+        self.assertEqual(payload["answer"], "The number is 4.")
+        # The parent's next turn saw the subagent's answer as a tool message.
+        self.assertTrue(any(m["role"] == "tool" and "The number is 4." in m["content"]
+                            for m in parent.seen[1]))
+        # Delegation is on the session's copy, not on the caller's registry.
+        self.assertIsNone(registry.get("delegate"))
+        self.assertIsNotNone(session.tools.get("delegate"))
+        # Isolation: the subagent never saw the parent transcript.
+        self.assertEqual(sub_model.seen[0][-1]["content"], "find the number")
+
+    def test_duplicate_subagent_names_are_refused(self):
+        spec = SubagentSpec(name="dup", model=ScriptedModel(["x"]))
+        with self.assertRaises(ValueError):
+            Session(ScriptedModel([]), subagents=[spec, spec])
+
+    def test_an_unknown_subagent_is_a_tool_error_not_a_crash(self):
+        call = ('<|tool_call|>\n{"tool": "delegate", "args": '
+                '{"agent": "nobody", "task": "x"}}\n<|/tool_call|>')
+        model = ScriptedModel([call, "done"])
+        session = Session(model, subagents=[
+            SubagentSpec(name="researcher", model=ScriptedModel(["y"])),
+        ])
+        result = session.run("task")
+        self.assertEqual(result.answer, "done")
+        failed = result.loop.tool_results[0]
+        self.assertFalse(failed.ok)
+        self.assertIn("unknown subagent", failed.error)
 
 
 if __name__ == "__main__":

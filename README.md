@@ -24,7 +24,7 @@ sharp enough to be useful — plus its own agent harness.
 | `kislap/train/kernels/` | The code that actually runs on Kaggle (data, training, selftest, bake-offs) |
 | `kislap/sandbox/` | Tiered execution sandbox (T0 rlimits now; proot/WASM later) |
 | `kislap/console/` | Kislap Console — local credential UI + vault (hardened against CSRF) |
-| `kislap/core/` | Agent harness — built and tested (tools, modes, memory, RAG, compaction, MCP, Verified Mode, language policy; subagents/self-correction are library-only so far) |
+| `kislap/core/` | Agent harness — built and tested (tools, modes, memory, RAG, compaction, MCP, Verified Mode, language policy; subagents composed through `Session`; MCP server launcher still open) |
 | `docs/` | [Intel](docs/research/), [decisions](docs/decisions/), [audit](docs/AUDIT.md) |
 
 Start with [`docs/README.md`](docs/README.md) — the documentation index.
@@ -66,12 +66,15 @@ corpus sizes audited; tokenizer bake-off run and published to
 
 **M2/M3 — pilot pipeline and tokenizer. Done (one open item).** The PyTorch
 model matches the blueprint exactly (**52,932,352** params at the shipping 32k
-vocabulary); the `kislap-selftest` kernel passes **24/24 on a Tesla T4**
-(torch 2.11.0+cu130) — RoPE/mask parity with the stdlib oracle (err 0.0),
+vocabulary); the `kislap-selftest` kernel passes **31/31 on a Tesla T4**
+(torch 2.11.0+cu130; 30/30 + 1 CPU-only skip on the free CPU tier) —
+RoPE/mask parity with the stdlib oracle (err 0.0),
 chunked cross-entropy equal to the naive path, gradient-checkpoint
 equivalence, fp16 + GradScaler + Muon verified, **DDP across 2× T4**
-(`DDP_SMOKE_OK`), and a **32k forward+backward+step with no materialised
-mask** (the `chunked` backend). The tokenizer is settled on evidence:
+(`DDP_SMOKE_OK`), a **32k forward+backward+step with no materialised
+mask** (the `chunked` backend), and **J2–J7**: `reconfigure` policy, RoPE
+identity, KV `pos_scale` parity, RoPE cache keys, selective `logits_at`,
+and the checkpoint→decoder round-trip. The tokenizer is settled on evidence:
 **bpe32k** (ADR 0006 parameter-parity + ADR 0007 shuffled re-confirmation).
 A 200M-token interleaved, 13-gram-decontaminated corpus is built and
 published. Open: the **1B-token** corpus.

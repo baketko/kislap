@@ -7,16 +7,20 @@ Hugging Face client via DeepWiki) and executed on real hardware (Kaggle T4).
 This file records what was verified, what was broken, and what remains open. It is
 the evidence behind "all green" — not a claim of perfection.
 
-> **2026-12-04 update (current).** The full-project audit for this round is
-> **[`audit/08-project-audit-2026-12-04.md`](audit/08-project-audit-2026-12-04.md)**:
-> 14 findings, 5 of them fixed in the same round — a token-accounting bug that
-> survived since the DDP refactor (every run since 2026-12-02 reported 56
-> tokens/step), a missing route to the long-context backend (`--attn-backend`
-> + an sm75 OOM guard), two bench scoring bugs and non-deterministic
-> checkpoint selection, and a Kaggle runner that exited 0 after a failed
-> kernel. The plan-vs-reality matrix for the 13 locked requirements and every
-> phase, and the honest capability ledger for the model itself, are in that
-> file. The gate on this tree: **769 stdlib tests + 24/24 hardware checks**.
+> **2026-12-05 update (current).** The authoritative round is
+> **[`audit/10-deep-audit-2026-12-05.md`](audit/10-deep-audit-2026-12-05.md)**:
+> it supersedes `08` and `09` where they disagree, corrects the long-context
+> probe (its retrieval metric was measuring a teacher-forced leak) and the 1M
+> attention math (a 500–1000× error), and carries the requirement ledger:
+> **5 implemented · 8 partial · 0 absent**. Gate on this tree: **822 stdlib
+> tests green**, CPU selftest **30/30 executed + 1 skipped (D5, no CUDA)**,
+> T4 selftest **31/31 executed** including D5 at 32k and J2–J7.
+>
+> **2026-12-04.** [`audit/08-project-audit-2026-12-04.md`](audit/08-project-audit-2026-12-04.md):
+> 14 findings, 5 fixed in the same round — a token-accounting bug, a missing
+> route to the long-context backend, two bench scoring bugs,
+> non-deterministic checkpoint selection, and a runner that exited 0 after a
+> failed kernel. Its 24/24 hardware gate was the state before J2–J7 existed.
 
 > **2026-11-29 update.** A second, deeper audit ran in six tracks (spec, security,
 > numerics, protocols, kernel execution, design, bench). The per-track reports are
