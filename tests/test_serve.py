@@ -437,6 +437,10 @@ class TestCommandLine(unittest.TestCase):
         from kislap.serve.server import main
         self.assertEqual(main(["--demo", "--checkpoint", "latest.pt"]), 2)
 
+    def test_an_unknown_tool_set_exits_nonzero(self):
+        from kislap.serve.server import main
+        self.assertEqual(main(["--demo", "--tools", "database:./x"]), 2)
+
     def test_create_server_rejects_a_non_callable(self):
         with self.assertRaises(TypeError):
             create_server("not a model", port=0)

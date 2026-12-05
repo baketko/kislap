@@ -608,6 +608,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="torch device for the checkpoint (cpu, cuda, …)")
     parser.add_argument("--max-new-tokens", type=int, default=0,
                         help="per-turn generation budget (0 = the model default)")
+    parser.add_argument("--tools", default="",
+                        help="give the model tools: 'workspace:<dir>'")
+    parser.add_argument("--mcp-config", default="",
+                        help="MCP config file: the servers' tools are registered")
+    parser.add_argument("--memory", default="",
+                        help="durable memory file for the session")
+    parser.add_argument("--rag", default="",
+                        help="directory of documents to index for retrieval")
+    parser.add_argument("--mode", default="think",
+                        choices=("flash", "think", "boost"),
+                        help="reasoning mode for the session")
+    parser.add_argument("--max-tool-rounds", type=int, default=0,
+                        help="tool rounds per turn (0 = the mode's budget)")
     parser.add_argument("--trace", default="",
                         help="append one JSON line per Session run to this file")
     args = parser.parse_args(argv)
@@ -646,6 +659,31 @@ def main(argv: Optional[List[str]] = None) -> int:
         except ServeError as e:
             print(f"cannot load the backend: {e}")
             return 2
+
+    agent = None
+    if args.tools or args.mcp_config or args.memory or args.rag:
+        # The harness runs *server-side*: the model gets the tools, the
+        # memory, the index and the MCP servers, and the client sees the
+        # final answer.
+        try:
+            from kislap.serve.agent import AgentConfigError, build_agent
+            agent = build_agent(
+                chat,
+                tools_spec=args.tools,
+                mcp_config=args.mcp_config,
+                memory_path=args.memory,
+                rag_dir=args.rag,
+                mode=args.mode,
+                max_tool_rounds=args.max_tool_rounds or None,
+            )
+        except (AgentConfigError, ValueError) as e:
+            print(f"cannot wire the agent: {e}")
+            return 2
+        for warning in agent.warnings:
+            print(f"  warning: {warning}")
+        print(f"  tools: {', '.join(agent.tool_names) or '(none)'}")
+        from kislap.serve.backend import session_backend
+        chat = session_backend(agent.session)
 
     if args.trace:
         import json
@@ -699,6 +737,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         pass
     finally:
         server.server_close()
+        if agent is not None:
+            agent.close()
     return 0
 
 
