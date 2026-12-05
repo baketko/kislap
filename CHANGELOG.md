@@ -51,7 +51,8 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
   training beyond seq 1024, no CPU selftest artifact, HF card gaps).
 - **Selftest J2–J7**: `reconfigure` equivalence, RoPE identity, KV
   `pos_scale` parity, RoPE cache keys, selective `logits_at`, and the
-  checkpoint→decoder factory round-trip.
+  checkpoint→decoder factory round-trip. CPU: 30/30 executed + 1 skipped
+  (D5); T4: 31/31 executed.
 - **Long-context probe**: contiguous val text, planted-key retrieval with
   an appended query, own-prefix scoring + self-check, 1024 baseline, true
   train length, held-out perplexity, and a memory gate that skips

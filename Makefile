@@ -29,8 +29,8 @@ smoke:
 # CPU sessions are free and do not touch the 30h/week GPU quota. Every
 # selftest/kernel change is validated here FIRST: the suite self-skips the
 # checks that intrinsically need a GPU (D5 32k-fp16, F1 fp16) and runs all
-# the logic on CPU. The D4/DDP check bugs of 2026-12-04 would have been
-# caught here for zero GPU minutes.
+# the logic on CPU. Logic/shape/dtype bugs would be caught here for zero GPU
+# minutes; DDP and the 32k step are separate GPU-only checks.
 selftest-cpu:
 	$(PY) scripts/kaggle_run.py selftest \
 	  --bundle kislap/config.py,kislap/model/reference.py,kislap/train/model_torch.py,kislap/train/pretrain.py,kislap/train/kv_cache.py \

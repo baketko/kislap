@@ -10,7 +10,7 @@ This file is the checklist view of the same plan.
 |---|---|---|---|
 | M0 | Foundation | Repo, config blueprint, stdlib reference model, smoke BPE, T0 sandbox, NIM client, Console vault/server, tests | **done** |
 | M1 | Kaggle loop + data audit | Push → run → fetch proven; corpus sizes audited; tokenizer bake-off published | **done** |
-| M2 | Pilot pipeline | PyTorch model parity, pretrain loop, auto-bundler, pilot data/train kernels, first GPU run | **done** (25/25 selftest on T4, first real run published) |
+| M2 | Pilot pipeline | PyTorch model parity, pretrain loop, auto-bundler, pilot data/train kernels, first GPU run | **done** (31/31 selftest on T4, first real run published) |
 | M3 | Tokenizer decision + pilot data | Loss bake-off picks the tokenizer; ~1B-token uint16 shards on Kaggle | **active** — tokenizer settled (bpe32k, ADR 0006/0007); 200M-token corpus built, the 1B-token build is open |
 | M4 | Pilot ablations | 53M pilot: architecture/mix/LR ablations; winners frozen into Nano | **active** — 5 rows recorded (`pilot_base` 3.7165 leads; `pilot_v2` 3.7034/1.4910 bpb awaits seed-1338) |
 | M5 | Nano pretrain | 275M model, staged context 4k→8k→32k→64k, ~20B tokens on free T4 tiers | planned |
