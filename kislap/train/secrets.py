@@ -60,6 +60,8 @@ ALLOWED_ENV_KEYS = frozenset(
         "KISLAP_PRESET",
         "KISLAP_SEQ_LEN",
         "KISLAP_LR_MATRIX",
+        "KISLAP_SEED",
+        "KISLAP_ROPE_THETA",
         "KISLAP_ATTN_BACKEND",
         "KISLAP_NO_GQA_SDPA",
         "KISLAP_DATA_DIR",
