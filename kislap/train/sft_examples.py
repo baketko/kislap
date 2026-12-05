@@ -208,11 +208,16 @@ def render(t: Dict[str, Any]) -> str:
             parts.append(f"{ASST}{content}<|eos|>")
         elif turn.get("role") == "tool_result":
             payload = turn.get("payload", {})
-            # The runtime's ToolResult.to_block() wraps the payload in the
-            # markers itself, and the role token is prepended on top — the
-            # doubled marker is the wire reality, so training repeats it.
+            # The runtime's own ``chat_ids`` does NOT prepend the tool role
+            # token for a tool message — the block already carries
+            # ``<|tool_result|>…<|/tool_result|>`` (see its comment in
+            # kislap/infer/chat.py). Rendering the role token on top produced
+            # a **doubled** open fence, i.e. a train/serve drift: the model
+            # would have learned to expect a marker the harness never sends
+            # (audit track 13, caught while rendering the first live Nemotron
+            # trajectory). Render exactly what the wire carries.
             block = f"{TOOL_RESULT_OPEN}{json.dumps(payload, ensure_ascii=False)}{TOOL_RESULT_CLOSE}"
-            parts.append(f"{TOOL}{block}<|eos|>")
+            parts.append(f"{block}<|eos|>")
     parts.append(f"{ASST}{t.get('answer', '')}<|eos|>")
     return "".join(parts)
 

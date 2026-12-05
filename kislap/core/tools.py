@@ -28,12 +28,39 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 TOOL_CALL_OPEN = "<|tool_call|>"
 TOOL_CALL_CLOSE = "<|/tool_call|>"
 TOOL_RESULT_OPEN = "<|tool_result|>"
 TOOL_RESULT_CLOSE = "<|/tool_result|>"
+
+#: Closing fences, in **either** byte order. The repo was internally
+#: inconsistent — ``</|think|>`` (pipe-then-slash) for the thinking block but
+#: ``<|/tool_call|>`` (slash-then-pipe) for tools — so a model shown both in
+#: one prompt copies whichever pattern it saw *nearer* the fence it is
+#: writing. A live Nemotron teacher produced exactly ``</|tool_call|>`` and
+#: the harness rejected its perfectly good call as malformed (audit track
+#: 13). A fence scanner that accepts one spelling is a parser bug dressed as
+#: a model error.
+TOOL_CLOSE_FENCES = (TOOL_CALL_CLOSE, "</|tool_call|>")
+RESULT_CLOSE_FENCES = (TOOL_RESULT_CLOSE, "</|tool_result|>")
+
+
+def find_fence(text: str, fences: Sequence[str]) -> Tuple[int, int]:
+    """``(index, length)`` of the earliest closing fence, or ``(-1, 0)``.
+
+    Accepts every spelling in ``fences``, so a swapped-order close does not
+    turn a well-formed call into a malformed one.
+    """
+    best, best_len = -1, 0
+    for fence in fences:
+        at = text.find(fence)
+        if at < 0:
+            continue
+        if best < 0 or at < best or (at == best and len(fence) > best_len):
+            best, best_len = at, len(fence)
+    return best, best_len
 
 # Argument types a small model can be trusted with.
 ARG_TYPES = ("string", "integer", "number", "boolean")
@@ -319,6 +346,11 @@ def extract_tool_blocks(text: str) -> Tuple[List[str], List[str]]:
     generation): the lines before the end are still returned, because a
     partial call is better than a dropped one — the runtime will report the
     parse error.
+
+    A closing fence is accepted in **either** byte order
+    (``TOOL_CLOSE_FENCES``): a model that writes ``</|tool_call|>`` — which
+    it will, having seen ``</|think|>`` in the same prompt — is not punished
+    for it (audit track 13).
     """
     calls: List[str] = []
     rest: List[str] = []
@@ -331,13 +363,13 @@ def extract_tool_blocks(text: str) -> Tuple[List[str], List[str]]:
         if start:
             rest.append(remaining[:start])
         after = remaining[start + len(TOOL_CALL_OPEN):]
-        end = after.find(TOOL_CALL_CLOSE)
+        end, close_len = find_fence(after, TOOL_CLOSE_FENCES)
         if end < 0:
             calls.extend(line for line in after.splitlines() if line.strip())
             break
         block = after[:end]
         calls.extend(line for line in block.splitlines() if line.strip())
-        remaining = after[end + len(TOOL_CALL_CLOSE):]
+        remaining = after[end + close_len:]
     return calls, [chunk for chunk in rest if chunk.strip()]
 
 

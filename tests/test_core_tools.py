@@ -134,6 +134,37 @@ class TestExtractBlocks(unittest.TestCase):
         self.assertEqual(lines, [])
         self.assertEqual(rest, ["just text"])
 
+    def test_a_swapped_close_fence_is_accepted(self):
+        # Audit track 13: the repo was internally inconsistent — ``</|think|>``
+        # (pipe-slash) for thinking but ``<|/tool_call|>`` (slash-pipe) for
+        # tools — so a model shown both in ONE prompt copies whichever it saw
+        # nearer the fence it is writing. A live Nemotron teacher produced
+        # exactly this and its valid call was rejected as malformed.
+        swapped = "</|tool_call|>"
+        self.assertNotEqual(swapped, TOOL_CALL_CLOSE)
+        text = f"{TOOL_CALL_OPEN}\n{{\"tool\": \"list_dir\", \"args\": {{\"path\": \".\"}}}}\n{swapped}"
+        lines, rest = extract_tool_blocks(text)
+        self.assertEqual(lines, ['{"tool": "list_dir", "args": {"path": "."}}'])
+        self.assertEqual(rest, [])
+        calls, errors = parse_calls(text)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(errors, [])
+
+    def test_both_fence_orders_coexist(self):
+        body = '{"tool": "a"}'
+        text = (f"{TOOL_CALL_OPEN}\n{body}\n</|tool_call|>\n"
+                f"prose\n{TOOL_CALL_OPEN}\n{{\"tool\": \"b\"}}\n{TOOL_CALL_CLOSE}")
+        lines, _rest = extract_tool_blocks(text)
+        self.assertEqual(len(lines), 2)
+        self.assertIn("prose", "\n".join(_rest))
+
+    def test_an_unclosed_swapped_block_still_degrades(self):
+        # Truncation, not a spelling choice: everything after the open fence
+        # is offered as a call, exactly as before.
+        text = f"{TOOL_CALL_OPEN}\n{{\"tool\": \"a\"}}\n{{\"tool\": \"b\"}}"
+        lines, _ = extract_tool_blocks(text)
+        self.assertEqual(len(lines), 2)
+
 
 class TestParseCalls(unittest.TestCase):
     def test_splits_calls_and_errors(self):

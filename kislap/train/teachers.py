@@ -30,6 +30,16 @@ ALLOWED_FAMILIES: Dict[str, Tuple[str, str]] = {
     "qwen": ("Apache-2.0", "license grants synthetic-data rights"),
     "deepseek": ("MIT", "license grants synthetic-data rights"),
     "sea-lion": ("Apache-2.0 class", "SEA-language teacher, open license"),
+    # NVIDIA Nemotron Open Model License — Apache-style: commercial use,
+    # derivative works and redistribution permitted with attribution, NVIDIA
+    # claims no ownership of outputs, and the family is built for agentic
+    # trajectories (NVIDIA distils its own post-training data from teachers).
+    # Added by ADR 0008 after probing the NIM deployment: the Gemma ids are
+    # not callable on this account, Nemotron is. Its supported languages are
+    # English/Spanish/French/German/Italian/Japanese — NOT Filipino — so it
+    # produces English traces; Filipino output data remains an open item.
+    "nemotron": ("NVIDIA Nemotron Open Model License",
+                 "Apache-style; derivative works and commercial use permitted"),
     # The offline stand-in for FACTORY PIPELINE TESTS only — it proves the
     # harness-to-SFT plumbing without network or credentials. It is NOT a
     # teacher. It is allowed through the *license* check so a factory run

@@ -84,18 +84,115 @@ TASKS = {"fix_test": build_fix_test_workspace,
          "terminal": build_terminal_workspace}
 
 
-def nim_model(client: Any, model: str, *, max_tokens: int = 512) -> ModelFn:
+#: The dialect a tool-calling teacher must be told, in the harness's exact
+#: wire format. Nemotron-class models default to their *native* XML tool
+#: format (<tool_name>/<parameter>) and emit a call the harness cannot parse;
+#: one worked example in the prompt makes the same teacher emit valid JSON in
+#: a single shot (verified against the live NIM API, 2026-12-05; ADR 0008).
+#:
+#: Three rules are pinned here because each one was *measured*, not assumed:
+#:
+#: 1. **A ``<|think|>`` block on EVERY turn, including the final answer.**
+#:    The SFT validator reads the thinking out of the turn that carries no
+#:    tool call, so a teacher that reasons through the tools and then answers
+#:    bare produces a rejected trace ("must think, not answer blind").
+#: 2. **One call per line, each with a unique ``id``.** A teacher that emits
+#:    the same call twice without ids breaks the call/result pairing the
+#:    validator checks, and the harness cannot label which result is which.
+#: 3. **JSON inside the fence, never XML.** Nemotron's native tool format is
+#:    XML and the harness cannot parse it.
+DIALECT_INSTRUCTION = """You are an agent. Three rules, no exceptions.
+
+RULE 1 — EVERY message starts with a thinking block, and that includes the
+message where you give the FINAL answer (no tool call). A final answer with
+no <|think|> block is rejected:
+<|think|>
+One or two sentences on what you found.
+</|think|>
+
+RULE 2 — You call tools with one JSON object per line inside the fences. The
+"id" is any short unique label (t1, t2, t3 …) — call the SAME tool again with
+a NEW id, never the same one:
+<|tool_call|>
+{"tool": "TOOL_NAME", "args": {"ARG": "value"}, "id": "t1"}
+<|/tool_call|>
+
+RULE 3 — Act on real results. Read the actual tool output before deciding."""
+
+
+def _tool_call_id_of(content: str) -> str:
+    """The call id the harness embedded in a native ``<|tool_result|>`` block.
+
+    The result block is ``<|tool_result|>{"id": …, "tool": …, …}<|/tool_result|>``;
+    the API needs that same id as ``tool_call_id``. Returns ``""`` when the
+    content is not a native block (a plain text result) — an id of ``""`` is
+    still accepted by the API and only loses the pairing label.
+    """
+    text = (content or "").strip()
+    if not text.startswith(TOOL_RESULT_OPEN):
+        return ""
+    inner = text[len(TOOL_RESULT_OPEN):]
+    if inner.endswith(TOOL_RESULT_CLOSE):
+        inner = inner[: -len(TOOL_RESULT_CLOSE)]
+    try:
+        payload = json.loads(inner)
+    except json.JSONDecodeError:
+        return ""
+    return str(payload.get("id", "")) if isinstance(payload, dict) else ""
+
+
+def _for_wire(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    """Adapt harness messages for the OpenAI-compatible tool wire format.
+
+    Two changes, both required by the API and neither a loss of information:
+
+    * the dialect instruction is appended to the system message (or a system
+      message is created) so a tool-calling teacher speaks the harness's JSON
+      dialect instead of its own native XML;
+    * a ``role: "tool"`` message gains ``tool_call_id`` — the API refuses the
+      whole request (HTTP 400, "missing field tool_call_id") without it, and
+      the id is recovered from the native result block so the pairing the
+      harness recorded survives the round trip.
+    """
+    out: List[Dict[str, str]] = []
+    injected = False
+    for message in messages:
+        role = message.get("role")
+        if role == "system" and not injected:
+            content = str(message.get("content", ""))
+            if DIALECT_INSTRUCTION.strip() not in content:
+                content = content.rstrip() + "\n\n" + DIALECT_INSTRUCTION
+            out.append({"role": "system", "content": content})
+            injected = True
+            continue
+        if role == "tool":
+            adapted = dict(message)
+            adapted.setdefault("tool_call_id",
+                               _tool_call_id_of(str(message.get("content", ""))))
+            out.append(adapted)
+            continue
+        out.append(dict(message))
+    if not injected:
+        out.insert(0, {"role": "system", "content": DIALECT_INSTRUCTION})
+    return out
+
+
+def nim_model(client: Any, model: str, *, max_tokens: int = 1024) -> ModelFn:
     """A teacher over NIM as the harness's ``ModelFn``.
 
     The id is license-gated here, at the factory, so a refused teacher
     never reaches the network — the gate is the entry point, not a review.
+    The dialect instruction is added on every call: a teacher that speaks its
+    own tool format would otherwise emit calls the harness cannot parse, and
+    the resulting trajectory is rejected as a malformed call.
     """
     ok, reason = teacher_allowed(model)
     if not ok:
         raise ValueError(f"refused teacher: {reason}")
 
     def chat(messages):
-        return client.chat(model, messages, max_tokens=max_tokens)
+        return client.chat(model, _for_wire(list(messages)),
+                           max_tokens=max_tokens)
 
     return chat
 
