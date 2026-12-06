@@ -80,8 +80,91 @@ def build_terminal_workspace(root: str) -> Dict[str, Any]:
             "write": False, "run": True, "files": dict(TERMINAL_FILES)}
 
 
+# --- knowledge tasks (audit track 13: RAG and memory were library-only) ---
+# These three tasks exist because the RAG and memory modules had no tool
+# registration, so a model could never call them and the loop could never be
+# trained on them. Each one's outcome is a REAL check that ran, never a
+# claim: the rag task's citation resolves through the index, the memory
+# task's recall really returns the entry, and the math task's answer comes
+# from python running in the sandbox.
+
+RAG_FILES = {
+    "spec-tokenizer.md": (
+        "# Tokenizer\n\n"
+        "The shipping vocabulary is 32k byte-level BPE, chosen by the "
+        "parameter-parity val bits/byte bake-off (ADR 0006).\n"
+    ),
+    "spec-modes.md": (
+        "# Reasoning modes\n\n"
+        "think is the default with a 512-token budget; flash disables "
+        "thinking; boost allows 2048 tokens plus a critique.\n"
+    ),
+    "notes-unrelated.md": (
+        "# Scratch\n\n"
+        "A shopping list and a reminder to water the plant.\n"
+    ),
+}
+RAG_TASK = (
+    "Using the indexed documents, tell me what vocabulary size the shipping "
+    "tokenizer uses and cite the document. Search first — do not answer from "
+    "your own knowledge."
+)
+
+MEMORY_TASK = (
+    "Remember this fact for later: the pilot model was trained with "
+    "batch_size 8 and grad_accum 8 at seq_len 1024. Store it, then in the "
+    "SAME run recall it back and tell me the batch size you stored."
+)
+
+MATH_TASK = (
+    "Compute 20 tokens-per-parameter times a 53,000,000-parameter model. You "
+    "cannot write arithmetic on one command line — the workspace refuses "
+    "shell metacharacters (*, (, ) are literal text). So WRITE a small python "
+    "file that computes it, RUN it, and report the number it printed."
+)
+
+# The script the task expects the model to write. It is *not* given to the
+# model: the model has to author it, which is the capability being trained.
+MATH_SCRIPT = "params = 53000000\ntokens = 20 * params\nprint(tokens)\n"
+
+
+def build_rag_workspace(root: str) -> Dict[str, Any]:
+    """A retrieval task whose citation the index really produced."""
+    root_path = os.path.join(root, "docs")
+    os.makedirs(root_path, exist_ok=True)
+    for name, text in RAG_FILES.items():
+        with open(os.path.join(root_path, name), "w", encoding="utf-8") as fh:
+            fh.write(text)
+    return {"class": "rag", "task": RAG_TASK,
+            "write": False, "run": False,
+            "files": dict(RAG_FILES),
+            "root": root_path}
+
+
+def build_memory_workspace(root: str) -> Dict[str, Any]:
+    """A memory task: store one entry, then recall it in the same run."""
+    return {"class": "memory", "task": MEMORY_TASK,
+            "write": False, "run": False, "files": {},
+            "memory_path": os.path.join(root, "memory.jsonl")}
+
+
+def build_math_workspace(root: str) -> Dict[str, Any]:
+    """A math task that must be written, run and read — never remembered.
+
+    The workspace refuses shell metacharacters, so arithmetic has to go into
+    a file. That is not a limitation to route around: it is the workflow a
+    real agent uses, and it produces two checks (the write and the run)
+    instead of a remembered number.
+    """
+    return {"class": "agentic_task", "task": MATH_TASK,
+            "write": True, "run": True, "files": {}}
+
+
 TASKS = {"fix_test": build_fix_test_workspace,
-         "terminal": build_terminal_workspace}
+         "terminal": build_terminal_workspace,
+         "rag": build_rag_workspace,
+         "memory": build_memory_workspace,
+         "math": build_math_workspace}
 
 
 #: The dialect a tool-calling teacher must be told, in the harness's exact
@@ -283,15 +366,36 @@ def run_task(spec: Dict[str, Any], model_fn: ModelFn, *, teacher: str,
              example_id: str, root: str, mode: str = THINK.name,
              verifier: Optional[Verifier] = None) -> Dict[str, Any]:
     """One scripted task end-to-end → a validated-ready trajectory."""
+    task_root = spec.get("root", root)
     for name, content in spec["files"].items():
-        path = os.path.join(root, name)
-        os.makedirs(os.path.dirname(path) or root, exist_ok=True)
+        path = os.path.join(task_root, name)
+        os.makedirs(os.path.dirname(path) or task_root, exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(content)
 
     registry: ToolRegistry = ToolRegistry()
-    Workspace(root, verifier=verifier).register(
+    Workspace(task_root, verifier=verifier).register(
         registry, write=spec["write"], run=spec["run"])
+
+    # The knowledge tools are registered per task class, because a capability
+    # the model cannot call is a capability only the developer has (audit
+    # track 13: RAG and memory were library-only until this wiring).
+    if spec["class"] == "rag":
+        from kislap.core.knowledge_tools import register_rag_tools
+        from kislap.core.rag import RagIndex
+
+        index = RagIndex()
+        for name in sorted(os.listdir(task_root)):
+            if name.endswith(".md"):
+                with open(os.path.join(task_root, name), encoding="utf-8") as fh:
+                    index.add_document(name, fh.read())
+        register_rag_tools(registry, index, verifier)
+    elif spec["class"] == "memory":
+        from kislap.core.knowledge_tools import register_memory_tools
+        from kislap.core.memory import MemoryStore
+
+        register_memory_tools(registry, MemoryStore(spec["memory_path"]), verifier)
+
     config = SessionConfig(mode=mode_from_name(mode), remember=False)
     session = Session(model_fn, tools=registry, config=config,
                       verifier=verifier)
