@@ -43,15 +43,19 @@ selftest:
 	  --bundle kislap/config.py,kislap/model/reference.py,kislap/train/model_torch.py,kislap/train/pretrain.py,kislap/train/kv_cache.py \
 	  --timeout-min 90
 
-# Train the pilot on Kaggle. `make pilot CORPUS=Caasiyatnilab/kislap-corpus`
-# fetches the sliced corpus from the Hub when no dataset is attached; the
-# Hub modules are bundled either way, because a resumed session that has the
-# files already just skips the download.
+# Train the pilot on Kaggle. `make pilot CORPUS=Caasiyatnilab/kislap-corpus
+# CKPT=Caasiyatnilab/kislap-pilot MINUTES=660` fetches the sliced corpus from
+# the Hub when no dataset is attached and keeps the checkpoint there, so a run
+# that needs more than one session resumes instead of restarting. The Hub
+# modules are bundled either way, because a resumed session that has the files
+# already just skips the download.
 pilot:
 	$(PY) scripts/kaggle_run.py pilot_train --gpu \
-	  --bundle kislap/config.py,kislap/model/reference.py,kislap/train/model_torch.py,kislap/train/pretrain.py,kislap/train/kv_cache.py,kislap/train/hf_hub.py,kislap/train/hf_corpus.py \
+	  --bundle kislap/config.py,kislap/model/reference.py,kislap/train/model_torch.py,kislap/train/pretrain.py,kislap/train/kv_cache.py,kislap/train/hf_hub.py,kislap/train/hf_corpus.py,kislap/train/ckpt_hub.py \
 	  $(if $(CORPUS),--env KISLAP_CORPUS_REPO=$(CORPUS),) \
+	  $(if $(CKPT),--env KISLAP_CKPT_REPO=$(CKPT),) \
 	  $(if $(STEPS),--env KISLAP_STEPS=$(STEPS),) \
+	  $(if $(MINUTES),--env KISLAP_MAX_MINUTES=$(MINUTES),) \
 	  --timeout-min 540
 
 tokenizers:

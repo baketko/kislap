@@ -30,6 +30,9 @@ on:
       repo:
         description: "HF dataset repo to upload the slices to"
         default: "Caasiyatnilab/kislap-corpus"
+      only:
+        description: "rebuild only these slice indices, e.g. 0 or 0,3 (blank = all)"
+        default: ""
 
 concurrency:
   group: tokenize
@@ -48,9 +51,14 @@ jobs:
       - uses: actions/checkout@v4
       - id: mix
         shell: bash
+        env:
+          # Blank = the whole mixture. A slice is atomic (one commit, one
+          # manifest), so re-running one that already exists is always waste;
+          # this input exists so a rebuild costs one job, not seven.
+          KISLAP_ONLY: ${{ inputs.only }}
         run: |
           python3 - >> "$GITHUB_OUTPUT" <<'PY'
-          import ast, json
+          import ast, json, os
           source = open("kislap/train/kernels/pilot_data/prepare.py", encoding="utf-8").read()
           tree = ast.parse(source)
           node = next(
@@ -59,8 +67,20 @@ jobs:
               and any(getattr(t, "id", "") == "MIX" for t in n.targets)
           )
           n = len(ast.literal_eval(node.value))
+          only = os.environ.get("KISLAP_ONLY", "").replace(",", " ").split()
+          jobs = list(range(n))
+          if only:
+              try:
+                  jobs = sorted({int(x) for x in only})
+              except ValueError:
+                  raise SystemExit(f"only={only!r} is not a list of integers")
+              bad = [j for j in jobs if not 0 <= j < n]
+              if bad:
+                  raise SystemExit(f"only={only!r}: {bad} outside 0..{n - 1}")
+          # count stays the FULL count: a slice's quota is its share of the
+          # global target, so filtering the matrix must not change job_count.
           print(f"count={n}")
-          print("matrix=" + json.dumps({"job": list(range(n))}).replace(" ", ""))
+          print("matrix=" + json.dumps({"job": jobs}).replace(" ", ""))
           PY
 
   tokenize:

@@ -30,6 +30,7 @@ PARENT = "1" * 40
 class _Handler(BaseHTTPRequestHandler):
     captured = []
     lfs_store = {}
+    blobs = {}
     lfs_threshold = 1024
     head = PARENT
     conflicts_left = 0
@@ -53,6 +54,22 @@ class _Handler(BaseHTTPRequestHandler):
         return f"http://127.0.0.1:{self.server.server_port}"
 
     def do_GET(self):
+        # The storage host has no Hub token; the redirect target must work
+        # without one, which is exactly what the client is being tested on.
+        if self.path.startswith("/blob/"):
+            type(self).captured.append(
+                {"path": self.path,
+                 "auth": self.headers.get("Authorization")})
+            name = self.path[len("/blob/"):]
+            data = type(self).blobs.get(name)
+            if data is None:
+                return self._json({"error": "not found"}, 404)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if not self._auth_ok():
             return self._json({"error": "unauthorized"}, 401)
         if self.path == "/api/whoami-v2":
@@ -61,6 +78,20 @@ class _Handler(BaseHTTPRequestHandler):
             if type(self).head is None:
                 return self._json({"error": "not found"}, 404)
             return self._json({"sha": type(self).head})
+        m = re.match(r"^/(models|datasets)/[^/]+/[^/]+/resolve/[^/]+/(.+)$",
+                     self.path)
+        if m:
+            name = m.group(2)
+            type(self).captured.append({"path": self.path,
+                                        "auth": self.headers.get("Authorization")})
+            self.send_response(302)
+            # A different host name for the same server: the CDN is never
+            # the Hub, and the client must notice that.
+            self.send_header("Location", "http://localhost:%d/blob/%s"
+                             % (self.server.server_port, name))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         return self._json({"error": "not found"}, 404)
 
     def do_PUT(self):
@@ -197,6 +228,7 @@ class TestHfHub(unittest.TestCase):
     def setUp(self):
         _Handler.captured = []
         _Handler.lfs_store = {}
+        _Handler.blobs = {}
         _Handler.lfs_threshold = 1024
         _Handler.head = PARENT
         _Handler.conflicts_left = 0
@@ -376,6 +408,49 @@ class TestHfHub(unittest.TestCase):
     def test_upload_paths_rejects_an_empty_list(self):
         with self.assertRaises(HfHubError):
             self.hub.upload_paths("caasiyatnilab/thing", [])
+
+    def test_download_path_streams_and_drops_the_token(self):
+        payload = b"q" * 5000
+        _Handler.blobs["run/latest.pt"] = payload
+        tmp = tempfile.mkdtemp()
+        try:
+            dest = os.path.join(tmp, "latest.pt")
+            out = self.hub.download_path(
+                "caasiyatnilab/thing", "run/latest.pt", dest,
+                repo_type="dataset", sha256=src_sha(payload))
+            with open(dest, "rb") as fh:
+                self.assertEqual(fh.read(), payload)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(out["bytes"], 5000)
+        self.assertEqual(out["sha256"], src_sha(payload))
+        # The CDN host must not receive the Hub token.
+        blob = [c for c in _Handler.captured if c["path"].startswith("/blob/")][0]
+        self.assertIsNone(blob["auth"])
+        # Dataset namespace, not the model one.
+        self.assertTrue(any(c["path"].startswith("/datasets/")
+                            for c in _Handler.captured))
+
+    def test_download_path_refuses_a_digest_mismatch_and_leaves_nothing(self):
+        _Handler.blobs["run/latest.pt"] = b"z" * 100
+        tmp = tempfile.mkdtemp()
+        try:
+            dest = os.path.join(tmp, "latest.pt")
+            with self.assertRaises(HfHubError):
+                self.hub.download_path("caasiyatnilab/thing", "run/latest.pt",
+                                       dest, sha256="0" * 64)
+            self.assertEqual(os.listdir(tmp), [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_download_path_missing_raises(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            with self.assertRaises(HfHubError):
+                self.hub.download_path("caasiyatnilab/thing", "nope.pt",
+                                       os.path.join(tmp, "nope.pt"))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_lfs_batch_uses_the_media_type(self):
         _Handler.lfs_threshold = 0

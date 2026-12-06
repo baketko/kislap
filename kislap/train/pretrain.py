@@ -628,6 +628,25 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
         if rank == 0 and (step % args.save_every == 0 or step == args.steps):
             save(step)
             print(json.dumps({"event": "ckpt", "step": step}), flush=True)
+        if args.max_minutes:
+            # A session budget, not a step budget. Rank 0 decides and every
+            # rank must agree: one rank breaking early would leave the others
+            # in a collective that never completes.
+            over = torch.tensor(
+                1.0 if (time.monotonic() - t0) >= args.max_minutes * 60.0 else 0.0,
+                device=device)
+            if ddp_on:
+                dist.all_reduce(over, op=dist.ReduceOp.MAX)
+            if over.item():
+                if rank == 0:
+                    print(json.dumps({
+                        "event": "budget_reached",
+                        "step": step,
+                        "elapsed_min": round((time.monotonic() - t0) / 60.0, 1),
+                        "steps_total": args.steps,
+                    }), flush=True)
+                    save(step)
+                break
 
     if rank == 0:
         print(json.dumps({"event": "done", "steps": step, "tokens": tokens_seen}),
@@ -684,6 +703,10 @@ def main(argv: Optional[list] = None) -> int:
                         help="bytes of fp32 logits per loss chunk (0 = 32 MB default); "
                              "bigger = fewer matmuls, more peak memory")
     parser.add_argument("--steps", type=int, default=5000)
+    parser.add_argument("--max-minutes", type=float, default=0.0,
+                        help="stop cleanly (saving) after this much wall-clock "
+                             "time; a per-session budget, not a step budget, so "
+                             "resuming with the same --steps finishes the plan")
     parser.add_argument("--warmup", type=int, default=100)
     parser.add_argument("--decay-ratio", type=float, default=0.3)
     parser.add_argument("--lr-matrix", type=float, default=0.01)

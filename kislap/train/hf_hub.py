@@ -39,6 +39,7 @@ import os
 import random
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass
@@ -57,6 +58,35 @@ LFS_MEDIA_TYPE = "application/vnd.git-lfs+json"
 
 class HfHubError(Exception):
     pass
+
+
+class _DropAuthOnHostChange(urllib.request.HTTPRedirectHandler):
+    """Follow a ``resolve/`` redirect without forwarding the bearer token.
+
+    ``resolve/<rev>/<path>`` answers 302 to a pre-signed storage URL on
+    another host. Forwarding ``Authorization`` there makes S3 reject the
+    request ("only one auth mechanism"), and a Hub token on a third-party
+    host is a leak even when the request succeeds.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            old_host = urllib.parse.urlsplit(req.full_url).netloc
+            if urllib.parse.urlsplit(newurl).netloc != old_host:
+                new.remove_header("Authorization")
+        return new
+
+
+_OPENER = urllib.request.build_opener(_DropAuthOnHostChange)
+
+
+def open_stream(url: str, headers: Optional[Dict[str, str]] = None,
+                timeout: float = 600.0):
+    """Open a URL, dropping the token if the redirect crosses hosts."""
+    req = urllib.request.Request(url, headers=dict(headers or {}))
+    return _OPENER.open(req, timeout=timeout)
+
 
 
 def multipart_body(
@@ -590,6 +620,60 @@ class HfHub:
             revision=revision,
             summary=commit_summary or f"kislap: add {len(sources)} files",
         )
+
+    def download_path(
+        self,
+        repo_id: str,
+        path_in_repo: str,
+        local_path: str,
+        *,
+        repo_type: str = "model",
+        revision: str = "main",
+        sha256: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Stream one file out of a repo, optionally pinned to its digest.
+
+        ``resolve/`` redirects to storage, so the token is dropped on a host
+        change (see :class:`_DropAuthOnHostChange`). The body lands in
+        ``<name>.part`` and is renamed only after the digest matches, so an
+        interrupted download can never be mistaken for a checkpoint.
+        """
+        url = (f"{self.endpoint.rstrip('/')}/{_plural(repo_type)}/"
+               f"{self._canonical(repo_id)}/resolve/{revision}/{path_in_repo}")
+        dest = Path(local_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_name(dest.name + ".part")
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            with open_stream(url, {"Authorization": f"Bearer {self.token}",
+                                   "User-Agent": "kislap/0.0.1"},
+                             timeout=self.transfer_timeout) as resp, \
+                    open(part, "wb") as out:
+                while True:
+                    block = resp.read(CHUNK_BYTES)
+                    if not block:
+                        break
+                    digest.update(block)
+                    size += len(block)
+                    out.write(block)
+        except urllib.error.HTTPError as e:
+            detail = e.read(300).decode("utf-8", "replace")
+            e.close()
+            if part.exists():
+                part.unlink()
+            raise HfHubError(f"HTTP {e.code} for {url}: {detail}") from e
+        except BaseException:
+            if part.exists():
+                part.unlink()
+            raise
+        got = digest.hexdigest()
+        if sha256 and got != sha256:
+            part.unlink()
+            raise HfHubError(
+                f"{repo_id}/{path_in_repo}: sha256 {got[:12]} != {sha256[:12]}")
+        os.replace(part, dest)
+        return {"path": str(dest), "bytes": size, "sha256": got}
 
     def upload_file(
         self,

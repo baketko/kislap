@@ -160,7 +160,45 @@ returned the seven directories and `fetch_slice("j0")` downloaded and verified
 `5e8267ac007f…`) — the path a Kaggle trainer will take.
 
 
-## 5. What this does not solve
+## 5. Sessions are 12 hours; the run is not
+
+Every number above assumes a GPU that stays up. Kaggle's does not: a session
+is a hard 12-hour box, and the 4 B-token pilot is ~69 GPU-hours on 2×T4
+(§1), so it is **necessarily** six or seven sessions. Until 2026-12-06 the
+pipeline had no answer to that: `pretrain.py` resumes from
+`/kaggle/working/run/latest.pt`, and `/kaggle/working` dies with the session.
+Every session would have started at step 0 and the run could never finish.
+
+`kislap/train/ckpt_hub.py` closes it, and it is deliberately the smallest
+thing that can:
+
+* **restore before training** — download `latest.pt` and its sidecar
+  `latest.json` into the run directory. The trainer already resumes when that
+  file exists, so nothing inside `pretrain.py` had to learn about the Hub.
+* **publish after training** — one commit with the checkpoint and then the
+  sidecar. The sidecar carries the step, the token count and the sha256; the
+  download refuses a file that does not match it.
+* **stop early on purpose** — `pretrain.py --max-minutes N` stops after the
+  wall-clock budget, saves, and exits 0, so the kernel uploads the
+  checkpoint *before* the platform kills it. `KISLAP_MAX_MINUTES=660` (11 h)
+  leaves an hour of headroom. The step budget (`--steps`) stays the total, so
+  the WSD schedule is identical across sessions and the plan finishes.
+* **fail loudly** — "no checkpoint" is a first session, not an error; a
+  download that breaks, a sidecar without a digest, or a digest mismatch is
+  fatal. Quietly starting from scratch after a failed restore would spend the
+  GPU budget twice, which is the one mistake a free tier cannot afford.
+
+The arithmetic: 8 × 8 × 1024 = 65,536 tokens/step, so 4 B tokens is 61,035
+steps; at the measured 16k tok/s (two T4s) a step is ~4 s, and 61,035 steps
+is ~69 h — the §1 estimate, now reachable in seven 11-hour sessions.
+
+Storage is the one cost this adds. The checkpoint is the 52.9M-parameter
+model (212 MB in fp32) plus optimizer state, so a version is a few hundred
+megabytes; one per session is single-digit gigabytes after two weeks, which a
+free private repo holds. It grows linearly with sessions, so it is a budget
+to watch, not a solved problem.
+
+## 6. What this does not solve
 
 * **The teacher is the real bottleneck for SFT, not the GPU.** A 53M model
   absorbs 2–5M tokens of SFT data; more is wasted capacity. Free Z.AI + Gemini

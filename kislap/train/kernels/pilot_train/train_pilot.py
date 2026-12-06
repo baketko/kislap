@@ -221,6 +221,32 @@ def bytes_per_token_from_val(val_dir, max_tokens=65536):
         return None
 
 
+def _hf_token():
+    """The Hub token for a private corpus: env first, then a Kaggle secret.
+
+    Kaggle's *secrets* are not environment variables — they are reachable only
+    through ``UserSecretsClient``, and only if the notebook was granted access
+    to them. A public corpus needs no token at all, which is why the fetch
+    works with ``None``.
+    """
+    token = os.environ.get("HF_TOKEN")
+    if token:
+        return token
+    try:
+        from kaggle_secrets import UserSecretsClient
+        return UserSecretsClient().get_secret("HF_TOKEN")
+    except Exception:  # noqa: BLE001 — not on Kaggle, or the secret is not attached
+        return None
+
+
+def _checkpoint_progress(path: str):
+    """``(step, tokens)`` from the checkpoint ``pretrain`` just wrote."""
+    import torch
+
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    return int(state.get("step", 0)), int(state.get("tokens", 0))
+
+
 def main() -> int:
     try:
         from kislap.train import pretrain
@@ -247,7 +273,7 @@ def main() -> int:
             corpus_dir = os.environ.get("KISLAP_CORPUS_DIR",
                                         "/kaggle/working/corpus")
             fetch_corpus(os.environ["KISLAP_CORPUS_REPO"], corpus_dir,
-                         token=os.environ.get("HF_TOKEN"))
+                         token=_hf_token())
             os.environ["KISLAP_DATA_DIR"] = corpus_dir
         except Exception as e:  # noqa: BLE001 — a bad corpus must stop the run
             print("corpus fetch error:", e, flush=True)
@@ -274,9 +300,36 @@ def main() -> int:
 
     # steps/preset/seq_len already parsed above — the second parse here used
     # to shadow them silently if the two drifted; now they are single-sourced.
+    out_dir = os.environ.get("KISLAP_OUT_DIR", "/kaggle/working/run")
+    ckpt_repo = os.environ.get("KISLAP_CKPT_REPO")
+    hub = None
+    if ckpt_repo:
+        # A 4B-token run is ~6 Kaggle sessions, so the checkpoint has to
+        # outlive the session that wrote it. restore() puts latest.pt where
+        # pretrain's own resume reads it; upload() below publishes the file
+        # this session produced.
+        from kislap.train.ckpt_hub import NoCheckpoint, restore
+        from kislap.train.hf_hub import HfHub
+        token = _hf_token()
+        if not token:
+            print("KISLAP_CKPT_REPO needs HF_TOKEN (env or Kaggle secret)",
+                  flush=True)
+            return 6
+        hub = HfHub(token=token)
+        try:
+            state = restore(hub, ckpt_repo, out_dir)
+            print("checkpoint:", "resumed at step", state["step"],
+                  "(local copy verified)" if state["skipped"] else "(downloaded)",
+                  flush=True)
+        except NoCheckpoint:
+            print("checkpoint: none yet — fresh start", flush=True)
+        except Exception as e:  # noqa: BLE001 — never train over a broken resume
+            print("checkpoint restore error:", e, flush=True)
+            return 6
+
     argv = [
         "--data-dir", data_dir,
-        "--out-dir", "/kaggle/working/run",
+        "--out-dir", out_dir,
         "--preset", preset,
         "--seq-len", seq_len,
         "--batch-size", "8",
@@ -336,8 +389,23 @@ def main() -> int:
         measured = bytes_per_token_from_val(val_dir)
         if measured:
             argv += ["--bytes-per-token", str(measured)]
+    # Session budget: Kaggle kills a 12 h session without notice. Stopping at
+    # 11 h (pretrain saves, then exits 0) is the difference between uploading
+    # a checkpoint and losing the session's work.
+    max_minutes = os.environ.get("KISLAP_MAX_MINUTES")
+    if max_minutes:
+        argv += ["--max-minutes", max_minutes]
     print("pretrain argv:", argv, flush=True)
-    return pretrain.main(argv)
+    code = pretrain.main(argv)
+    if code == 0 and ckpt_repo and hub is not None:
+        try:
+            from kislap.train.ckpt_hub import upload
+            step, tokens = _checkpoint_progress(os.path.join(out_dir, "latest.pt"))
+            upload(hub, ckpt_repo, out_dir, step=step, tokens=tokens)
+        except Exception as e:  # noqa: BLE001 — a lost checkpoint is a lost run
+            print("checkpoint upload error:", e, flush=True)
+            return 7
+    return code
 
 
 if __name__ == "__main__":

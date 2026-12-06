@@ -36,7 +36,7 @@ import urllib.request
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
-from .hf_hub import DEFAULT_ENDPOINT, sha256_file
+from .hf_hub import DEFAULT_ENDPOINT, open_stream, sha256_file
 
 _SLICE_RE = re.compile(r"^j(\d+)$")
 _CHUNK = 1 << 20
@@ -44,26 +44,6 @@ _CHUNK = 1 << 20
 
 class CorpusError(RuntimeError):
     """A slice is missing, incomplete, or does not match its manifest."""
-
-
-class _DropAuthOnHostChange(urllib.request.HTTPRedirectHandler):
-    """Follow the CDN redirect without the Hub token.
-
-    ``resolve/`` answers 302 to a signed storage URL. Forwarding the bearer
-    token there makes S3 reject the request ("only one auth mechanism"), and
-    leaking the token to a third host is its own problem.
-    """
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        new = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new is not None:
-            old_host = urllib.parse.urlsplit(req.full_url).netloc
-            if urllib.parse.urlsplit(newurl).netloc != old_host:
-                new.remove_header("Authorization")
-        return new
-
-
-_OPENER = urllib.request.build_opener(_DropAuthOnHostChange)
 
 
 def _headers(token: Optional[str]) -> Dict[str, str]:
@@ -74,9 +54,8 @@ def _headers(token: Optional[str]) -> Dict[str, str]:
 
 
 def _get_json(url: str, token: Optional[str], timeout: float) -> object:
-    req = urllib.request.Request(url, headers=_headers(token))
     try:
-        with _OPENER.open(req, timeout=timeout) as resp:
+        with open_stream(url, _headers(token), timeout=timeout) as resp:
             return json.loads(resp.read())
     except urllib.error.HTTPError as e:
         detail = e.read(300).decode("utf-8", "replace")
@@ -107,9 +86,9 @@ def _download(url: str, dest: Path, *, token: Optional[str],
     """Stream one file to ``dest`` (via ``.part`` so a partial never lands)."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
-    req = urllib.request.Request(url, headers=_headers(token))
     try:
-        with _OPENER.open(req, timeout=timeout) as resp, open(part, "wb") as out:
+        with open_stream(url, _headers(token), timeout=timeout) as resp, \
+                open(part, "wb") as out:
             while True:
                 block = resp.read(_CHUNK)
                 if not block:
