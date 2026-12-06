@@ -121,7 +121,21 @@ jobs:
           # Different per-job seed only affects the buffer shuffle order, not
           # which documents the slice owns.
           KISLAP_SEED: "1337"
-        run: python kislap/train/kernels/pilot_data/prepare.py
+        run: |
+          # The success contract is the kernel's own `done` event, not the
+          # process exit code: after streaming a 2 GB parquet file,
+          # datasets/pyarrow abort in their teardown (SIGABRT, exit 134) ~40 s
+          # *after* every shard is written. A 24-minute build that reached
+          # `done` is a finished slice; anything that did not reach it fails.
+          mkdir -p out
+          set +e
+          python kislap/train/kernels/pilot_data/prepare.py 2>&1 | tee out/prepare.log
+          status=${PIPESTATUS[0]}
+          if grep -q '"event": "done"' out/prepare.log; then
+            echo "kernel finished (teardown status ${status}); slice is complete"
+            exit 0
+          fi
+          exit "${status}"
 
       - name: upload slice
         env:
@@ -143,5 +157,6 @@ jobs:
           name: log-j${{ matrix.job }}
           path: |
             out/meta*.json
+            out/prepare.log
           if-no-files-found: warn
           retention-days: 7
