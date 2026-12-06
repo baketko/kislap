@@ -31,6 +31,8 @@ def _load():
 
 upload_shards = _load()
 
+from kislap.train import hf_slice  # noqa: E402 — needs ROOT on sys.path
+
 
 def _write(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -45,28 +47,23 @@ class TestManifestInputs(unittest.TestCase):
     def tearDown(self):
         clean_tmp(self.tmp)
 
-    def test_sha256_matches_hashlib(self):
-        path = os.path.join(self.tmp, "a.bin")
-        _write(path, b"kislap" * 1000)
-        self.assertEqual(upload_shards.sha256_file(path),
-                         hashlib.sha256(b"kislap" * 1000).hexdigest())
-
-    def test_sha256_is_independent_of_chunk_size(self):
-        # A wrong chunk boundary would still hash *something*, so the test
-        # pins the boundary behaviour rather than trusting it.
-        path = os.path.join(self.tmp, "b.bin")
-        data = bytes(range(256)) * 40
-        _write(path, data)
-        expected = hashlib.sha256(data).hexdigest()
-        for chunk in (1, 7, 4096, 1 << 20):
-            self.assertEqual(upload_shards.sha256_file(path, chunk=chunk), expected)
+    def test_manifest_records_a_verifiable_digest(self):
+        # The digest is the only thing that lets a resumed session tell a
+        # truncated shard from a good one, so it must be the real one.
+        data = b"kislap" * 1000
+        _write(os.path.join(self.tmp, "train_j0_00000.bin"), data)
+        manifest = hf_slice.build_manifest(Path(self.tmp))
+        entry = manifest["files"][0]
+        self.assertEqual(entry["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(entry["bytes"], len(data))
+        self.assertEqual(entry["tokens"], len(data) // 2)
 
     def test_collect_separates_the_holdout_from_train(self):
         _write(os.path.join(self.tmp, "train_j0_00000.bin"), b"\x01\x00" * 8)
         _write(os.path.join(self.tmp, "train_j0_00001.bin"), b"\x02\x00" * 4)
         _write(os.path.join(self.tmp, "val", "val_j0_00000.bin"), b"\x03\x00" * 2)
         _write(os.path.join(self.tmp, "meta.json"), b"{}")
-        train, val = upload_shards.collect(upload_shards.Path(self.tmp))
+        train, val = hf_slice.collect_payloads(Path(self.tmp))
         self.assertEqual([p.name for p in train],
                          ["train_j0_00000.bin", "train_j0_00001.bin"])
         self.assertEqual([p.name for p in val], ["val_j0_00000.bin"])
@@ -185,6 +182,19 @@ class TestUploadBatching(unittest.TestCase):
         self.assertEqual(manifest["val_tokens"], 2)
         self.assertEqual(manifest["prefix"], "slices/j1")
 
+
+
+class TestOneImplementation(unittest.TestCase):
+    """The Kaggle kernel publishes with the same code as this CLI.
+
+    The slice rules (one commit per slice, manifest last, val counted apart)
+    were learned expensively; a second copy would have to learn them again.
+    ``is`` is the cheapest possible pin that there is only one copy.
+    """
+
+    def test_the_cli_shares_the_publishers_with_the_kernel(self):
+        self.assertIs(upload_shards.upload_manifest, hf_slice.upload_manifest)
+        self.assertIs(upload_shards.build_manifest, hf_slice.build_manifest)
 
 
 if __name__ == "__main__":

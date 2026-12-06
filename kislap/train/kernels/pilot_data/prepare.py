@@ -136,6 +136,31 @@ def log(**kw):
     print(json.dumps(kw), flush=True)
 
 
+def resources() -> dict:
+    """RSS and free disk in MB — the two ways a runner dies without saying so.
+
+    A hosted runner does not log "out of memory": the agent is killed and the
+    step ends at ``The runner has received a shutdown signal``. Recording the
+    numbers on every progress line turns that silence into a curve, which is
+    the difference between a diagnosis and a guess. Never raises.
+    """
+    out = {}
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    out["rss_mb"] = int(line.split()[1]) // 1024
+                    break
+    except (OSError, IndexError, ValueError):
+        pass
+    try:
+        st = os.statvfs(WORKDIR)
+        out["disk_free_mb"] = st.f_bavail * st.f_frsize // (1024 * 1024)
+    except OSError:
+        pass
+    return out
+
+
 def _np_shingle_hashes(ids, n=NGRAM):
     """Vectorised polynomial hash — the bench kernel's implementation."""
     a = np.asarray(ids, dtype=np.uint64)
@@ -394,7 +419,8 @@ def main() -> int:
             # source must leave the schedule.
             interleaver.retire(i)
         log(event="progress", dataset=src["dataset"], tokens=src["got"],
-            quota=src["quota"], val=src["val_got"], contaminated=src["contaminated"])
+            quota=src["quota"], val=src["val_got"], contaminated=src["contaminated"],
+            **resources())
 
     flush_shard()
     val_dir = os.path.join(WORKDIR, "val")

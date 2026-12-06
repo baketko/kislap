@@ -1,7 +1,27 @@
 # Kislap smoke kernel — proves the Kaggle push → run → output loop works.
+#
+# It is also the *preflight* for the GPU path: a Kaggle session that cannot
+# reach the Hub fails 11 hours later inside `pilot_train`, so the one thing
+# worth reporting here is whether the HF_TOKEN secret is attached. The check
+# never prints the value — only whether it exists and how long it is.
 import os
 import platform
 import sys
+
+
+def hf_token_status() -> str:
+    """``present (len=N)`` or ``absent`` — never the token itself."""
+    token = os.environ.get("HF_TOKEN")
+    if not token:
+        try:
+            from kaggle_secrets import UserSecretsClient
+
+            token = UserSecretsClient().get_secret("HF_TOKEN")
+        except Exception as e:  # noqa: BLE001 — not on Kaggle, or not attached
+            return f"absent ({type(e).__name__})"
+    if not token:
+        return "absent"
+    return f"present (len={len(token)})"
 
 
 def main() -> None:
@@ -11,6 +31,7 @@ def main() -> None:
     print("cpus:", os.cpu_count())
     print("cwd:", os.getcwd())
     print("files:", sorted(os.listdir("."))[:20])
+    print("hf_token:", hf_token_status())
     print("torch:", end=" ")
     try:
         import torch
