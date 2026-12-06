@@ -214,11 +214,22 @@ def iter_texts(dataset, config, text_keys=("text", "content", "code")):
         raise RuntimeError(
             f"cannot stream {dataset} (config={config!r}): {type(e).__name__}: {e}"
         ) from e
-    try:
-        ds = ds.shuffle(seed=SEED, buffer_size=SHUFFLE_BUFFER)
-    except Exception as e:  # noqa: BLE001
-        log(event="shuffle_unavailable", dataset=dataset,
-            reason=f"{type(e).__name__}: {e}")
+    if SHUFFLE_BUFFER <= 0:
+        # The buffer shuffle is a *file* cache in disguise: to yield one row
+        # it pulls `buffer_size` rows ahead through the parquet reader, and an
+        # 8 GB decoded file stays resident. On a 16 GB runner that ends as
+        # "the runner has received a shutdown signal" with no OOM line, which
+        # cost five attempts to diagnose. Sources whose parquet files are
+        # ~2 GB run with KISLAP_SHUFFLE_BUFFER=0; the trainer's window
+        # shuffle still mixes the slice.
+        log(event="shuffle_disabled", dataset=dataset,
+            reason="KISLAP_SHUFFLE_BUFFER<=0")
+    else:
+        try:
+            ds = ds.shuffle(seed=SEED, buffer_size=SHUFFLE_BUFFER)
+        except Exception as e:  # noqa: BLE001
+            log(event="shuffle_unavailable", dataset=dataset,
+                reason=f"{type(e).__name__}: {e}")
     for row in ds:
         for k in text_keys:
             v = row.get(k)

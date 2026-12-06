@@ -33,6 +33,9 @@ on:
       only:
         description: "rebuild only these slice indices, e.g. 0 or 0,3 (blank = all)"
         default: ""
+      shuffle_buffer:
+        description: "streaming shuffle buffer in rows; 0 = off (English: 2 GB parquet files)"
+        default: "10000"
 
 concurrency:
   group: tokenize
@@ -114,6 +117,7 @@ jobs:
           KISLAP_SHARD_TOKENS: ${{ inputs.shard_tokens }}
           KISLAP_JOB_INDEX: ${{ matrix.job }}
           KISLAP_JOB_COUNT: ${{ needs.plan.outputs.count }}
+          KISLAP_SHUFFLE_BUFFER: ${{ inputs.shuffle_buffer }}
           # Different per-job seed only affects the buffer shuffle order, not
           # which documents the slice owns.
           KISLAP_SEED: "1337"
