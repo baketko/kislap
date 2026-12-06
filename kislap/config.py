@@ -103,7 +103,28 @@ class KislapConfig:
     use_qk_norm: bool = True
     nope_every: int = 4  # every Nth layer skips RoPE (SmolLM3-style)
     layer_pattern: Tuple[str, ...] = ("local", "local", "local", "global")
-    # Experiment flags — stay off until the pilot ablation ladder (M2) says otherwise:
+    # ---- reserved, not implemented ---------------------------------------
+    # Three architecture flags that the model card and the research note
+    # discuss, and that **no forward pass reads**:
+    #
+    #   use_cross_layer_kv  — share K/V across layers
+    #   use_ple             — per-layer embeddings (PLE)
+    #   use_attention_sinks — keep a few attended sink positions
+    #
+    # They exist as fields so the ablation JSON and the config surface do not
+    # have to change when the features land, and so a config that asks for
+    # one fails *loudly* at the cache layer instead of silently training
+    # something else: every KV cache constructor refuses all three
+    # (kislap/train/kv_cache.py, kislap/infer/cache.py).
+    # tests/test_kv_cache.py pins that the two decoders refuse the *same*
+    # three names, and tests/test_infer_engine.py pins the refusal itself.
+    #
+    # "Off" is therefore not a tuning choice; it is the only value the
+    # forward pass honours. docs/research/architecture-upgrade-2026-11.md §13
+    # is why they are deferred rather than half-built: each one changes the
+    # KV layout, so each one needs its own cache, its own numerical
+    # equivalence test and its own ablation against the pilot — a package,
+    # not a flag flip.
     use_cross_layer_kv: bool = False
     use_ple: bool = False
     use_attention_sinks: bool = False
