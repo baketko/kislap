@@ -106,6 +106,10 @@ jobs:
           # directory on sys.path, not the repo root.
           PYTHONPATH: ${{ github.workspace }}
           KISLAP_WORKDIR: ${{ github.workspace }}/out
+          # Streaming a 2B-token slice unauthenticated gets the "faster
+          # downloads" warning and a lower rate limit; the token is already
+          # here for the upload, so the read uses it too.
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
           KISLAP_TARGET_TOKENS: ${{ inputs.total_tokens }}
           KISLAP_SHARD_TOKENS: ${{ inputs.shard_tokens }}
           KISLAP_JOB_INDEX: ${{ matrix.job }}
