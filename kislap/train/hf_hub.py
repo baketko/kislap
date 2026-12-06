@@ -36,6 +36,7 @@ import hashlib
 import io
 import json
 import os
+import random
 import time
 import urllib.error
 import urllib.request
@@ -176,7 +177,10 @@ class HfHub:
     token: str
     endpoint: str = DEFAULT_ENDPOINT
     timeout: float = 120.0
-    max_retries: int = 3
+    # Seven parallel corpus jobs commit into one dataset repo, and the Hub
+    # serialises commits per repo: a 409 "another commit is in progress" is
+    # normal contention, not a failure. Three attempts (~3 s) lost that race.
+    max_retries: int = 6
     retry_base_delay: float = 1.0
     max_inline_bytes: int = 24 * 1024 * 1024
     # A 1 GB PUT needs more than the API timeout, and it is a single stream
@@ -231,14 +235,16 @@ class HfHub:
                 detail = e.read(500).decode("utf-8", "replace")
                 if e.code in allow_status:
                     return {"status": e.code, "detail": detail}
-                if e.code in (429, 500, 502, 503, 504):
+                if e.code in (409, 429, 500, 502, 503, 504):
                     last = HfHubError(f"HTTP {e.code} {detail}")
                 else:
                     raise HfHubError(f"HTTP {e.code} {detail}") from e
             except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
                 last = HfHubError(f"unreachable: {type(e).__name__}: {e}")
             if attempt + 1 < attempts:
-                time.sleep(delay)
+                # Jitter, because the jobs that lost the race are the jobs
+                # that wake up together; without it they collide again.
+                time.sleep(delay * (0.5 + random.random()))
                 delay = min(delay * 2.0, 10.0)
         raise last or HfHubError("request failed")
 

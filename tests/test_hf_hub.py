@@ -31,6 +31,7 @@ class _Handler(BaseHTTPRequestHandler):
     lfs_store = {}
     lfs_threshold = 1024
     head = PARENT
+    conflicts_left = 0
 
     def log_message(self, *args):
         return
@@ -124,6 +125,11 @@ class _Handler(BaseHTTPRequestHandler):
             ]
             return self._json({"objects": objects})
         if "/commit/" in self.path:
+            if type(self).conflicts_left > 0:
+                type(self).conflicts_left -= 1
+                return self._json(
+                    {"error": "Another commit operation is in progress for "
+                              "this repository. Please try again later."}, 409)
             return self._json({"success": True})
         return self._json({"error": "not found"}, 404)
 
@@ -185,6 +191,7 @@ class TestHfHub(unittest.TestCase):
         _Handler.lfs_store = {}
         _Handler.lfs_threshold = 1024
         _Handler.head = PARENT
+        _Handler.conflicts_left = 0
         self.hub = HfHub(token=TOKEN, endpoint=self.base, timeout=10)
 
     # ---- basics ---------------------------------------------------------
@@ -320,6 +327,24 @@ class TestHfHub(unittest.TestCase):
         batch = [c for c in _Handler.captured if c["path"].endswith("objects/batch")][-1]
         self.assertEqual(batch["path"].lower(),
                          "/datasets/caasiyatnilab/thing.git/info/lfs/objects/batch")
+
+    def test_commit_retries_repo_level_contention(self):
+        # The corpus matrix commits seven slices into one dataset repo; the
+        # Hub serialises commits per repo, so job 1/4/6 saw 409 "another
+        # commit operation is in progress" after their slices were built.
+        _Handler.conflicts_left = 2
+        hub = HfHub(token=TOKEN, endpoint=self.base, timeout=10,
+                    max_retries=4, retry_base_delay=0.01)
+        out = hub.upload_file("caasiyatnilab/thing", "a.txt", b"hi")
+        self.assertTrue(out.get("success"))
+        self.assertEqual(_Handler.conflicts_left, 0)
+
+    def test_contention_eventually_gives_up(self):
+        _Handler.conflicts_left = 99
+        hub = HfHub(token=TOKEN, endpoint=self.base, timeout=10,
+                    max_retries=2, retry_base_delay=0.01)
+        with self.assertRaises(HfHubError):
+            hub.upload_file("caasiyatnilab/thing", "a.txt", b"hi")
 
     # ---- parentCommit (P2) ---------------------------------------------
 
