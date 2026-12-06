@@ -227,6 +227,10 @@ def main() -> int:
     import random
 
     t0 = time.monotonic()
+    # A fresh GitHub runner has no /kaggle/working, and urlretrieve does not
+    # create its destination. Kaggle always has the directory; the workflow
+    # passes KISLAP_WORKDIR into a checkout that does not.
+    os.makedirs(WORKDIR, exist_ok=True)
     mix, target_tokens, val_tokens = slice_mix(
         MIX, JOB_INDEX, JOB_COUNT, TARGET_TOKENS, VAL_TOKENS
     )
