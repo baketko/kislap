@@ -149,12 +149,15 @@ class TestParsing(unittest.TestCase):
         }})
         self.assertEqual(specs[0].url, "http://127.0.0.1:9000/mcp")
 
-    def test_an_unresolvable_host_fails_closed(self):
-        # A name that does not resolve is treated as private: an MCP server
-        # that cannot be vetted is not started.
-        with self.assertRaises(McpConfigError):
+    def test_an_unresolvable_host_is_not_refused_at_parse_time(self):
+        # Resolution failing here (offline box, no DNS) is not evidence the
+        # host is private, and refusing would break every offline config for
+        # an unrelated reason. The connection fails later, with a clear error.
+        try:
             parse_config({"mcpServers": {
                 "x": {"url": "http://no-such-host.invalid/mcp"}}})
+        except McpConfigError as exc:
+            self.fail(f"an unresolvable host must parse: {exc}")
 
     def test_a_non_string_env_value_is_an_error(self):
         with self.assertRaises(McpConfigError):
