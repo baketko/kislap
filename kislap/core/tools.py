@@ -391,3 +391,55 @@ def tool_result_message(results: List[ToolResult]) -> str:
     if not results:
         return ""
     return "\n".join(r.to_block() for r in results)
+
+
+def extract_result_blocks(text: str) -> List[str]:
+    """Split a tool message into its result payloads (one block per call).
+
+    A tool message may carry **several** blocks: the harness answers every
+    call the model made in that message, and the blueprint wants parallel
+    read-only calls. The parser used to assume exactly one block and fell
+    back to ``{"raw": ...}`` for the rest, which silently dropped their
+    ids — so a perfectly good parallel-call trajectory failed the SFT
+    validator with "tool ids do not pair" (audit 14, found by running the
+    live GLM teacher rather than by reading the code).
+
+    A closing fence is accepted in either byte order
+    (``RESULT_CLOSE_FENCES``), like the call parser.
+    """
+    blocks: List[str] = []
+    remaining = text or ""
+    while True:
+        start = remaining.find(TOOL_RESULT_OPEN)
+        if start < 0:
+            break
+        after = remaining[start + len(TOOL_RESULT_OPEN):]
+        end, close_len = find_fence(after, RESULT_CLOSE_FENCES)
+        if end < 0:
+            # An unterminated block is still a result the model must see.
+            block = after.strip()
+            if block:
+                blocks.append(block)
+            break
+        block = after[:end].strip()
+        if block:
+            blocks.append(block)
+        remaining = after[end + close_len:]
+    return blocks
+
+
+def parse_result_blocks(text: str) -> List[Dict[str, Any]]:
+    """Every result payload in a tool message, as dicts.
+
+    A block that is not JSON is returned as ``{"raw": ...}`` — the shape
+    the trajectory builder has always used, so a malformed result is
+    visible in the trace instead of vanishing.
+    """
+    out: List[Dict[str, Any]] = []
+    for block in extract_result_blocks(text):
+        try:
+            payload = json.loads(block)
+        except json.JSONDecodeError:
+            payload = {"raw": block}
+        out.append(payload if isinstance(payload, dict) else {"raw": block})
+    return out

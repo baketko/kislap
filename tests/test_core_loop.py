@@ -171,6 +171,43 @@ class TestMalformedCalls(unittest.TestCase):
         self.assertEqual(len(tool_msgs), 1)
         self.assertIn("invalid JSON", tool_msgs[0]["content"])
 
+    def test_good_calls_in_a_malformed_message_still_run(self):
+        # A message can hold good calls *and* a junk line. The good calls
+        # parsed, so they run; the junk is reported. Discarding them would
+        # waste the model's work and leave the trajectory claiming calls
+        # that never happened (audit 14).
+        model = ScriptedModel([
+            "<|tool_call|>\n"
+            '{"tool": "read_file", "args": {"path": "a"}, "id": "t1"}\n'
+            "{broken json\n"
+            "<|/tool_call|>",
+            "Done.",
+        ])
+        result = AgentLoop(registry_with(lambda a: "body of a"),
+                           model).run("go")
+        self.assertEqual(result.malformed_calls, 1)
+        self.assertEqual(result.tool_rounds, 1)
+        # One error result (the junk line) and one real result (the call).
+        self.assertEqual(len(result.tool_results), 2)
+        self.assertFalse(result.tool_results[0].ok)
+        self.assertTrue(result.tool_results[1].ok)
+        self.assertEqual(result.tool_results[1].id, "t1")
+        self.assertIn("body of a", result.tool_results[1].content)
+
+    def test_the_error_and_the_result_reach_the_model_together(self):
+        model = ScriptedModel([
+            "<|tool_call|>\n"
+            '{"tool": "read_file", "args": {"path": "a"}, "id": "t1"}\n'
+            "{broken json\n"
+            "<|/tool_call|>",
+            "ok",
+        ])
+        AgentLoop(registry_with(lambda a: "x"), model).run("go")
+        tool_msgs = [m for m in model.seen[1] if m["role"] == "tool"]
+        self.assertEqual(len(tool_msgs), 1)
+        self.assertIn("invalid JSON", tool_msgs[0]["content"])
+        self.assertIn('"id": "t1"', tool_msgs[0]["content"])
+
 
 class TestBudgets(unittest.TestCase):
     def test_tool_round_budget_stops_a_tool_loop(self):

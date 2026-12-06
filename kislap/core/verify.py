@@ -208,8 +208,9 @@ class Verifier:
       flagged, because that is a claim about evidence that does not exist;
     * ``checks`` — named checks that ran, and passed. A universal claim
       ("always", "100%") needs one of them;
-    * ``artifacts`` — the names of artifacts the run produced. A claim
-      naming an artifact that does not exist is flagged.
+    * ``artifacts`` — the names of artifacts the run **touched** (read or
+      wrote). A claim naming an artifact that does not exist is flagged: the
+      run never saw that thing, so the claim is not checkable.
     """
 
     def __init__(self, citations: Optional[Dict[str, Dict[str, object]]] = None,
@@ -259,7 +260,7 @@ class Verifier:
         unknown_artifacts = [a for a in named_artifacts if a not in self.artifacts]
         if unknown_artifacts:
             return Claim(text=text, status=FLAGGED,
-                         reason=("names an artifact this run did not produce: "
+                         reason=("names an artifact this run did not touch: "
                                  + ", ".join(unknown_artifacts)),
                          citations=citations)
 
@@ -292,8 +293,19 @@ class Verifier:
         return Claim(text=text, status=VERIFIED, citations=citations)
 
     def check_answer(self, answer: str) -> VerifiedReport:
-        """The verdict for a whole answer."""
-        return VerifiedReport(claims=[self.check_claim(c) for c in split_claims(answer)])
+        """The verdict for a whole answer.
+
+        The thinking block is **not** part of the answer. The runtime keeps
+        the model's reasoning in the same message as its answer, and
+        checking that reasoning as if it were a public claim flagged every
+        trajectory ("<|think|>The citation resolves to a real document."
+        → "no evidence") — the model's private notes are not claims it
+        has to support (audit 14).
+        """
+        from .modes import split_thinking
+
+        _thinking, spoken = split_thinking(answer or "")
+        return VerifiedReport(claims=[self.check_claim(c) for c in split_claims(spoken)])
 
     # -- rendering ------------------------------------------------------
 

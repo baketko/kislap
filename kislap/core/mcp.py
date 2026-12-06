@@ -36,9 +36,11 @@ What this client implements, against the current specification:
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import os
 import queue
+import socket
 import subprocess
 import threading
 from dataclasses import dataclass, field
@@ -63,6 +65,87 @@ TOOL_PREFIX = "mcp__"
 # How long a tool description may be before it is truncated. The tool list
 # is part of the prompt, and the prompt is context budget.
 MAX_DESCRIPTION_CHARS = 200
+
+
+# ---------------------------------------------------------------------------
+# SSRF guard (OWASP A10) — the authoritative half
+# ---------------------------------------------------------------------------
+#
+# The *literal* half of the guard lives in ``mcp_config``: a URL that names
+# a private address outright is refused when the config is parsed, before
+# anything is opened. This half is the one that matters against a hostile
+# *name*: it runs at connect time, against the address the socket actually
+# reached, so DNS rebinding (a public name that answers 169.254.169.254 a
+# second later) is caught.
+#
+# Two checks, both at the socket:
+#
+#   1. before connecting — resolve the name ourselves and refuse if *any*
+#      answer is private, so a hostile server is never contacted at all;
+#   2. after connecting — read the peer address off the live socket and
+#      refuse if it is private, which closes the rebinding window between
+#      our own lookup and the connect.
+#
+# The request bytes are only written after check 2 passes.
+
+
+def is_private_address(address: str) -> bool:
+    """True when ``address`` is not a routable public address.
+
+    Loopback, RFC1918, link-local (the cloud metadata endpoint lives at
+    ``169.254.169.254``), carrier-grade NAT, reserved and unspecified
+    addresses are all refused.
+    """
+    try:
+        ip = ipaddress.ip_address((address or "").strip().strip("[]"))
+    except ValueError:
+        # An address this guard cannot parse is not one it can clear.
+        return True
+    return bool(ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_unspecified
+                or getattr(ip, "is_multicast", False))
+
+
+def assert_public_host(host: str) -> None:
+    """Refuse ``host`` when it resolves to a private address.
+
+    Fails **closed**: a name that does not resolve is refused too, because
+    "we could not prove it is public" is not "it is public", and a name that
+    does not resolve now can resolve to the metadata endpoint later.
+    """
+    name = (host or "").strip().strip("[]")
+    if not name:
+        raise McpError("refusing to connect to an MCP server with no host")
+    try:
+        infos = socket.getaddrinfo(name, None, type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError, OSError) as exc:
+        raise McpError(
+            f"refusing to connect to MCP host {name!r}: it could not be "
+            f"resolved ({type(exc).__name__}), so it cannot be shown to be a "
+            "public address"
+        ) from exc
+    addresses = sorted({str(info[4][0]) for info in infos})
+    if not addresses:
+        raise McpError(
+            f"refusing to connect to MCP host {name!r}: it resolved to no "
+            "address")
+    for address in addresses:
+        if is_private_address(address):
+            raise McpError(
+                f"refusing to connect to MCP host {name!r}: it resolves to "
+                f"{address}, a private or reserved address (SSRF guard; use "
+                "\"allow_private\": true for a server you trust on this host)"
+            )
+
+
+def assert_public_peer(address: str) -> None:
+    """Refuse a *connected* peer whose address is private."""
+    if is_private_address(address):
+        raise McpError(
+            f"refusing to send a request to the MCP peer {address}: it is a "
+            "private or reserved address (SSRF guard)"
+        )
+
 
 
 class McpError(RuntimeError):
@@ -313,7 +396,8 @@ class StreamableHttpTransport(Transport):
 
     def __init__(self, url: str, headers: Optional[Dict[str, str]] = None,
                  timeout: float = 30.0, legacy: bool = False,
-                 client_name: str = CLIENT_NAME, client_version: str = CLIENT_VERSION) -> None:
+                 client_name: str = CLIENT_NAME, client_version: str = CLIENT_VERSION,
+                 allow_private: bool = False) -> None:
         if not url:
             raise ValueError("an HTTP MCP server needs a url")
         self.url = url
@@ -322,6 +406,10 @@ class StreamableHttpTransport(Transport):
         self.legacy = legacy
         self.client_name = client_name
         self.client_version = client_version
+        # The SSRF guard is on by default. A local MCP server needs the
+        # explicit opt-in, because "the URL is on this machine" is exactly
+        # the case an attacker picks.
+        self.allow_private = bool(allow_private)
         self.session_id: Optional[str] = None
         self._next_id = 0
 
@@ -388,11 +476,23 @@ class StreamableHttpTransport(Transport):
         path = parts.path or "/"
         if parts.query:
             path = f"{path}?{parts.query}"
+        # The SSRF guard, before anything is opened: a name that resolves to
+        # a private address is refused without a connection being made.
+        if not self.allow_private:
+            assert_public_host(host)
         if parts.scheme == "https":
             conn = http.client.HTTPSConnection(host, port, timeout=timeout or self.timeout)
         else:
             conn = http.client.HTTPConnection(host, port, timeout=timeout or self.timeout)
         try:
+            # Connect first, then read the peer address off the live socket.
+            # The request bytes go out only after the peer has been cleared,
+            # so a rebound name cannot receive a request.
+            conn.connect()
+            if not self.allow_private:
+                sock = getattr(conn, "sock", None)
+                peer = sock.getpeername() if sock is not None else ("", 0)
+                assert_public_peer(str(peer[0]))
             conn.request("POST", path, body=body, headers=headers)
             resp = conn.getresponse()
             raw = resp.read().decode("utf-8", errors="replace")
@@ -695,9 +795,17 @@ def stdio_client(server_name: str, command: Sequence[str],
 
 def http_client(server_name: str, url: str,
                 headers: Optional[Dict[str, str]] = None,
-                timeout: float = 30.0) -> McpClient:
-    """Build a client for a remote MCP server (Streamable HTTP)."""
-    return McpClient(server_name, StreamableHttpTransport(url, headers=headers, timeout=timeout))
+                timeout: float = 30.0,
+                allow_private: bool = False) -> McpClient:
+    """Build a client for a remote MCP server (Streamable HTTP).
+
+    ``allow_private`` is the explicit opt-in for a server on this machine's
+    own network. It is off by default: the SSRF guard refuses a peer whose
+    address is private, and a loopback MCP server is exactly the case an
+    attacker would aim at.
+    """
+    return McpClient(server_name, StreamableHttpTransport(
+        url, headers=headers, timeout=timeout, allow_private=allow_private))
 
 
 def default_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:

@@ -161,6 +161,12 @@ class Workspace:
             raise WorkspaceError(f"no such file: {path}")
         if os.path.isdir(target):
             raise WorkspaceError(f"{path!r} is a directory; use list_dir")
+        if self.verifier is not None:
+            # The run **saw** this file. A later claim that names it is
+            # checkable against what the run actually read, not against the
+            # model's memory of what it thinks it did — the same rule the
+            # write path follows, applied to the read path (audit 14).
+            self.verifier.add_artifact(self.relative(target))
         size = os.path.getsize(target)
         if size > self.max_read_bytes:
             raise WorkspaceError(
@@ -496,6 +502,12 @@ class Workspace:
                 for number, line in enumerate(text.splitlines(), 1):
                     if query in line:
                         hits.append(f"{rel}:{number}: {line.strip()[:200]}")
+                        if self.verifier is not None:
+                            # The search **showed** this file's content: the
+                            # matching line is in the result the model read.
+                            # A claim naming the file is therefore backed by
+                            # the run, not by the model's memory (audit 14).
+                            self.verifier.add_artifact(rel)
                         if len(hits) >= max_hits:
                             hits.append(f"… stopped after {max_hits} hits")
                             return "\n".join(hits)
@@ -550,25 +562,63 @@ class Workspace:
         run = run_in_tier(argv, policy, cwd=self.root, timeout=timeout)
         if run.denied:
             raise WorkspaceError(f"refused by tier {tier}: {run.reason}")
+        check_name = _check_name(argv)
         if self.verifier is not None:
-            self.verifier.add_check(_check_name(argv), run.returncode == 0)
-        return _format_run(argv, run)
+            self.verifier.add_check(check_name, run.returncode == 0)
+        # The command's own evidence handle, in the verifier's syntax: the
+        # model can only cite a check name it was given, and it cannot guess
+        # "unittest test_mathutil" from "python3 -m unittest test_mathutil"
+        # (audit 14).
+        return f"{_format_run(argv, run)}\nevidence: [{check_name}]"
 
     # -- tools -----------------------------------------------------------
 
     def register(self, registry: ToolRegistry, *, write: bool = False,
                  run: bool = False) -> ToolRegistry:
-        """Add the workspace tools to ``registry``; writing and running are opt-in."""
+        """Add the workspace tools to ``registry``; writing and running are opt-in.
+
+        Every tool here returns **its evidence in the verifier's own syntax**
+        and records the same handle as a named check. Two things depend on it:
+
+        * the SFT quality bar refuses a trajectory whose outcome was never
+          measured -- "no *passed* check — an unmeasured outcome is a story,
+          not training data". A tool that ran and returned content *is* a
+          measurement; without this the terminal and repo-map tasks could
+          never produce training data;
+        * the teacher can only cite a handle it was *given*. A tool that
+          returns a fact but not the handle that proves it forces the model to
+          guess a citation format -- and the guess is wrong, so the answer is
+          flagged "cites unknown check" (audit 14, measured on the live GLM
+          teacher).
+
+        The evidence line is the last line of the output, in the form
+        ``evidence: [<check name>]``, so it is the easiest thing for the model
+        to copy into its answer.
+        """
+
+        def _evidence(check_name: str, passed: bool, text: str) -> str:
+            if self.verifier is not None:
+                self.verifier.add_check(check_name, passed)
+            return f"{text}\nevidence: [{check_name}]"
 
         def list_dir(args):
-            return self.list(args.get("path", "."))
+            text = self.list(args.get("path", "."))
+            entries = [line for line in text.splitlines()
+                       if line and not line.startswith("…")]
+            return _evidence(f"list_dir returned {len(entries)} entries",
+                             bool(entries), text)
 
         def search_files(args):
-            return self.search(args["query"], args.get("path", "."))
+            text = self.search(args["query"], args.get("path", "."))
+            hits = [line for line in text.splitlines()
+                    if line and not line.startswith("…") and not line.startswith("no matches")]
+            return _evidence(f"search_files returned {len(hits)} hit(s)",
+                             bool(hits), text)
 
         def write_file(args):
             count = self.write(args["path"], args["content"])
-            return f"wrote {count} bytes to {args['path']}"
+            return _evidence(f"write_file wrote {count} bytes to {args['path']}",
+                             True, f"wrote {count} bytes to {args['path']}")
 
         def apply_patch(args):
             raw = args.get("edits", "")
@@ -591,9 +641,14 @@ class Workspace:
                     "'edits' must be a JSON list of [search, replace] pairs")
             result = self.apply_patch(args["path"], edits)
             if not result.get("changed"):
-                return "nothing changed: the edits were already in the file"
-            return (f"patched {args['path']}: {result['applied']} edit(s) applied, "
+                return _evidence(
+                    f"apply_patch made no change to {args['path']}", False,
+                    "nothing changed: the edits were already in the file")
+            text = (f"patched {args['path']}: {result['applied']} edit(s) applied, "
                     f"{result['lines_before']} -> {result['lines_after']} lines")
+            return _evidence(
+                f"apply_patch applied {result['applied']} edit(s) to {args['path']}",
+                True, text)
 
         def run_command(args):
             return self.command(args["command"])
@@ -601,7 +656,10 @@ class Workspace:
         def read_file(args):
             offset = int(args.get("offset", 0) or 0)
             limit = int(args.get("limit", 0) or 0)
-            return self.read(args["path"], offset=offset, limit=limit)
+            text = self.read(args["path"], offset=offset, limit=limit)
+            lines = len([line for line in text.splitlines() if line.strip()])
+            return _evidence(f"read_file returned {lines} lines from {args['path']}",
+                             lines > 0, text)
 
         registry.register(
             ToolSpec("read_file", "read a UTF-8 text file (line offset/limit; "

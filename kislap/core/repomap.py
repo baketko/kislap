@@ -174,17 +174,24 @@ def build_repo_map(root: str,
     return result
 
 
-def register_repo_map_tools(registry, repo: RepoMap) -> None:
+def register_repo_map_tools(registry, repo: RepoMap, verifier=None) -> None:
     """Register the two tools that let a *model* use the map.
 
     ``code_map`` is the compact block (what to read); ``find_symbol`` answers
     one question exactly (where is it defined, who references it). Both are
     read-only, which is the point: a map is something to consult, not change.
+
+    The optional ``verifier`` records that the map was **actually
+    consulted**: a trajectory that claims to have used the repo map but
+    never called it has no evidence of that, and the SFT quality bar
+    refuses a claim it cannot check (audit 14).
     """
     from .tools import ToolSpec
 
     def code_map(args: Dict[str, object]) -> str:
         block = repo.prompt_block()
+        if verifier is not None:
+            verifier.add_check("repo-map consulted", bool(block))
         return block or "no code symbols found"
 
     def find_symbol(args: Dict[str, object]) -> str:
@@ -193,6 +200,9 @@ def register_repo_map_tools(registry, repo: RepoMap) -> None:
             return "a symbol name is required"
         definitions = repo.define(name)
         users = repo.references(name)
+        if verifier is not None:
+            verifier.add_check(f"repo-map resolved {name!r}",
+                               bool(definitions or users))
         if not definitions and not users:
             return f"no symbol named {name!r} in the code map"
         lines = [f"{name!r} defined in "

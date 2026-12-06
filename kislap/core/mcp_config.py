@@ -42,7 +42,6 @@ from __future__ import annotations
 
 import ipaddress
 import json
-import socket
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
@@ -62,45 +61,59 @@ CONFIG_KEY = "mcpServers"
 _LOOPBACK_NAMES = {"localhost", "ip6-localhost", "ip6-loopback"}
 
 
-def _is_private_host(host: str) -> bool:
-    """True when ``host`` resolves to a private/loopback/link-local address.
+def _private_host_reason(host: str) -> str:
+    """Why a URL whose host is ``host`` is refused, or ``""`` when it is fine.
 
     OWASP A10 (SSRF): an HTTP MCP server is a URL the *config file* names, and
     the config is attacker-controlled if a model or a downloaded file can
     write it. A URL pointing at ``127.0.0.1``, ``169.254.169.254`` (the cloud
     metadata endpoint) or an RFC1918 range turns the harness into a proxy into
-    the host's own network. The check resolves the name (so a DNS name that
-    resolves private is caught too) and fails **closed** when resolution
-    fails — an unresolvable server is not started.
+    the host's own network.
 
-    A literal loopback URL is still allowed, because the project's own tests
-    and local MCP servers use one; ``allow_loopback`` is the explicit opt-in
-    for that, and it is off by default for config files.
+    **This check is deliberately offline.** It only inspects the *literal*
+    host in the URL — no DNS lookup happens here. Two reasons:
+
+    1. *Determinism.* Parsing a config file must not depend on the network.
+       A resolver outage (or a phone whose DNS is unreachable) would refuse
+       every perfectly good remote server, and the refusal would be about the
+       network rather than about the URL.
+    2. *TOCTOU.* A name that resolves to a public address now can resolve to
+       ``169.254.169.254`` a second later. Any DNS answer obtained at parse
+       time is stale by the time the socket is opened, so a parse-time check
+       can be defeated by rebinding even when it passes.
+
+    The authoritative check therefore lives at the **socket**: the transport
+    inspects the peer address of the connection it actually opened
+    (:func:`kislap.core.mcp.assert_public_peer`) and refuses to send a
+    request to a private one. The literal check here is the cheap, early,
+    offline half that catches the obvious case before anything is opened.
+
+    The returned string is the operator-facing reason. It names the address,
+    never a credential.
+
+    A literal loopback URL is refused by default; ``"allow_private": true``
+    is the explicit opt-in, and it is off by default for config files.
     """
     name = (host or "").strip().strip("[]").lower()
     if not name:
-        return True
+        return "the URL has no host"
     if name in _LOOPBACK_NAMES:
-        return True
+        return f"{name!r} is a loopback name"
     try:
-        addresses = {info[4][0] for info in socket.getaddrinfo(name, None)}
-    except (socket.gaierror, UnicodeError, OSError):
-        # Resolution failed: this box cannot resolve names *right now* (offline,
-        # no DNS, or a transient failure). That is not evidence the host is
-        # private, and refusing the config here would break every offline
-        # config file for a reason that has nothing to do with SSRF. The
-        # connection will fail later with a clear error; that is the right
-        # place for it.
-        return False
-    for address in addresses:
-        try:
-            ip = ipaddress.ip_address(address)
-        except ValueError:
-            return True
-        if (ip.is_private or ip.is_loopback or ip.is_link_local
-                or ip.is_reserved or ip.is_unspecified):
-            return True
-    return False
+        ip = ipaddress.ip_address(name)
+    except ValueError:
+        # A DNS name: the socket check decides, not this one.
+        return ""
+    if (ip.is_private or ip.is_loopback or ip.is_link_local
+            or ip.is_reserved or ip.is_unspecified):
+        return f"{name!r} is a private/reserved address"
+    return ""
+
+
+def _is_private_host(host: str) -> bool:
+    """True when ``host`` must not be connected to. See
+    :func:`_private_host_reason` for the policy."""
+    return bool(_private_host_reason(host))
 
 
 class McpConfigError(ValueError):
@@ -128,6 +141,10 @@ class ServerSpec:
     headers: Dict[str, str] = field(default_factory=dict)
     cwd: Optional[str] = None
     enabled: bool = True
+    #: The operator's explicit opt-in for a server on this machine's own
+    #: network. It gates both halves of the SSRF guard: the literal check
+    #: here, and the connect-time peer check in the transport.
+    allow_private: bool = False
 
     @property
     def transport(self) -> str:
@@ -160,6 +177,11 @@ def _parse_server(name: str, raw: Any) -> ServerSpec:
     cwd = raw.get("cwd")
     if cwd is not None and not isinstance(cwd, str):
         raise McpConfigError(f"server {name!r}: cwd must be a string")
+
+    allow_private = raw.get("allow_private", False)
+    if not isinstance(allow_private, bool):
+        raise McpConfigError(
+            f"server {name!r}: allow_private must be true or false")
 
     if command is not None and url is not None:
         raise McpConfigError(
@@ -196,12 +218,12 @@ def _parse_server(name: str, raw: Any) -> ServerSpec:
         # A loopback URL is allowed only when the config opts in (local MCP
         # servers); anything private/reserved is refused by default.
         parts = urlsplit(url)
-        if _is_private_host(parts.hostname or ""):
-            if not raw.get("allow_private", False):
-                raise McpConfigError(
-                    f"server {name!r}: url {url!r} resolves to a private or "
-                    "loopback address; set \"allow_private\": true to allow it "
-                    "(only for a server you trust on this host)")
+        reason = _private_host_reason(parts.hostname or "")
+        if reason and not raw.get("allow_private", False):
+            raise McpConfigError(
+                f"server {name!r}: url {url!r} is refused — {reason}. Set "
+                "\"allow_private\": true to allow it (only for a server you "
+                "trust on this host)")
 
     return ServerSpec(
         name=name,
@@ -211,6 +233,7 @@ def _parse_server(name: str, raw: Any) -> ServerSpec:
         headers=_string_map(raw.get("headers"), f"server {name!r}: headers"),
         cwd=cwd,
         enabled=enabled,
+        allow_private=allow_private,
     )
 
 
@@ -253,7 +276,8 @@ def build_client(spec: ServerSpec) -> McpClient:
             env=default_env(spec.env), cwd=spec.cwd,
         )
     return http_client(spec.name, spec.url,
-                       headers=spec.headers or None)
+                       headers=spec.headers or None,
+                       allow_private=spec.allow_private)
 
 
 @dataclass

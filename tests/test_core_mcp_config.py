@@ -18,11 +18,13 @@ harness:
 """
 import json
 import os
+import socket
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
-from kislap.core.mcp import StreamableHttpTransport
+from kislap.core.mcp import McpError, StreamableHttpTransport
 from kislap.core.mcp_config import (
     McpConfigError,
     McpLaunchError,
@@ -142,22 +144,51 @@ class TestParsing(unittest.TestCase):
             with self.assertRaises(McpConfigError):
                 parse_config({"mcpServers": {"x": {"url": url}}})
 
+    def test_a_dns_name_parses_without_a_network_lookup(self):
+        # The parse-time guard is deliberately **offline**: it inspects the
+        # literal host in the URL and nothing else. A resolver outage (or a
+        # phone whose DNS is unreachable) must not decide whether a config
+        # file is valid, and a parse-time DNS answer is stale by the time
+        # the socket opens. The authoritative check lives at the socket
+        # (kislap.core.mcp.assert_public_host / assert_public_peer).
+        #
+        # The patch makes a lookup fail the test outright: parsing must not
+        # touch the network at all.
+        with mock.patch("socket.getaddrinfo",
+                        side_effect=AssertionError("parse must not resolve")):
+            specs = parse_config({"mcpServers": {
+                "x": {"url": "https://no-such-host.invalid/mcp"}}})
+        self.assertEqual(specs[0].url, "https://no-such-host.invalid/mcp")
+
+    def test_a_dns_name_that_resolves_private_is_refused_at_connect_time(self):
+        # The name parses, but the transport refuses the private peer. The
+        # resolver is patched so the test proves the *connect-time* check
+        # and not the box's DNS.
+        specs = parse_config({"mcpServers": {
+            "x": {"url": "http://rebind.example:9000/mcp"}}})
+        fake = [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                 ("169.254.169.254", 9000))]
+        with mock.patch("socket.getaddrinfo", return_value=fake):
+            client = build_client(specs[0])
+            try:
+                with self.assertRaises(McpError) as caught:
+                    client.transport.request("tools/list")
+                self.assertIn("private", str(caught.exception))
+            finally:
+                client.close()
+
     def test_a_private_url_can_be_opted_into(self):
         specs = parse_config({"mcpServers": {
             "local": {"url": "http://127.0.0.1:9000/mcp",
                       "allow_private": True},
         }})
         self.assertEqual(specs[0].url, "http://127.0.0.1:9000/mcp")
-
-    def test_an_unresolvable_host_is_not_refused_at_parse_time(self):
-        # Resolution failing here (offline box, no DNS) is not evidence the
-        # host is private, and refusing would break every offline config for
-        # an unrelated reason. The connection fails later, with a clear error.
+        self.assertTrue(specs[0].allow_private)
+        client = build_client(specs[0])
         try:
-            parse_config({"mcpServers": {
-                "x": {"url": "http://no-such-host.invalid/mcp"}}})
-        except McpConfigError as exc:
-            self.fail(f"an unresolvable host must parse: {exc}")
+            self.assertTrue(client.transport.allow_private)
+        finally:
+            client.close()
 
     def test_a_non_string_env_value_is_an_error(self):
         with self.assertRaises(McpConfigError):

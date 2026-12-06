@@ -31,10 +31,13 @@ from kislap.core.mcp import (
     McpTool,
     StreamableHttpTransport,
     StdioTransport,
+    assert_public_host,
+    assert_public_peer,
     default_env,
     flatten_content,
     flatten_schema,
     http_client,
+    is_private_address,
     mcp_tool_to_spec,
     sanitize_name,
     stdio_client,
@@ -189,6 +192,65 @@ class HttpServerTestCase(unittest.TestCase):
         cls.server.server_close()
 
 
+class TestSsrfGuard(unittest.TestCase):
+    """OWASP A10: the guard runs at the socket, not at the parser.
+
+    The parser's literal check cannot catch a *name* that answers with a
+    private address, and a parse-time DNS answer is stale by the time the
+    socket opens. So the authoritative check happens where the connection
+    actually is: the transport refuses a private peer before it writes a
+    request.
+    """
+
+    def test_private_addresses_are_recognised(self):
+        for address in ("127.0.0.1", "::1", "10.0.0.5", "192.168.1.1",
+                        "169.254.169.254", "0.0.0.0"):
+            self.assertTrue(is_private_address(address), address)
+        for address in ("8.8.8.8", "1.1.1.1", "93.184.216.34"):
+            self.assertFalse(is_private_address(address), address)
+
+    def test_an_unparsable_address_is_refused(self):
+        # "Not an address" is not evidence of a public address.
+        self.assertTrue(is_private_address("not-an-address"))
+
+    def test_a_private_peer_is_refused(self):
+        with self.assertRaises(McpError) as caught:
+            assert_public_peer("169.254.169.254")
+        self.assertIn("SSRF", str(caught.exception))
+
+    def test_a_public_peer_is_allowed(self):
+        assert_public_peer("93.184.216.34")
+
+    def test_a_name_that_resolves_private_is_refused(self):
+        with self.assertRaises(McpError) as caught:
+            assert_public_host("localhost")
+        self.assertIn("private", str(caught.exception))
+
+    def test_a_name_that_does_not_resolve_is_refused(self):
+        # Failing closed: "we could not prove it is public" is not "it is
+        # public", and a name that does not resolve now can resolve to the
+        # metadata endpoint later.
+        with self.assertRaises(McpError) as caught:
+            assert_public_host("no-such-host.invalid")
+        self.assertIn("could not be resolved", str(caught.exception))
+
+    def test_a_loopback_server_is_refused_without_the_opt_in(self):
+        # The real server is running on 127.0.0.1 in the other test case;
+        # here the guard must refuse it *before* any request is written.
+        server = HTTPServer(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/mcp"
+            client = McpClient("local", StreamableHttpTransport(url))
+            with self.assertRaises(McpError) as caught:
+                client.list_tools()
+            self.assertIn("private", str(caught.exception))
+            client.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
 class TestSchemaFlattening(unittest.TestCase):
     def test_primitives_are_kept(self):
         args = flatten_schema({
@@ -252,12 +314,12 @@ class TestModernHttpClient(HttpServerTestCase):
     mode = "json"
 
     def test_list_tools(self):
-        with http_client("weather", self.url) as client:
+        with http_client("weather", self.url, allow_private=True) as client:
             tools = client.list_tools()
         self.assertEqual([t.name for t in tools], ["get_weather", "search_docs"])
 
     def test_required_headers_are_sent(self):
-        with http_client("weather", self.url) as client:
+        with http_client("weather", self.url, allow_private=True) as client:
             client.list_tools()
         headers = _Handler.seen_headers
         self.assertEqual(headers.get("MCP-Protocol-Version"), PROTOCOL_VERSION)
@@ -278,7 +340,7 @@ class TestModernHttpClient(HttpServerTestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             url = f"http://127.0.0.1:{server.server_address[1]}/mcp"
-            with http_client("weather", url) as client:
+            with http_client("weather", url, allow_private=True) as client:
                 client.list_tools()
         finally:
             server.shutdown()
@@ -288,31 +350,31 @@ class TestModernHttpClient(HttpServerTestCase):
         self.assertEqual(meta["io.modelcontextprotocol/clientInfo"]["name"], "buntuan-core")
 
     def test_call_tool_returns_text(self):
-        with http_client("weather", self.url) as client:
+        with http_client("weather", self.url, allow_private=True) as client:
             out = client.call_tool("get_weather", {"location": "Manila"})
         self.assertIn("Manila", out)
 
     def test_tool_error_is_an_error(self):
-        with http_client("weather", self.url) as client:
+        with http_client("weather", self.url, allow_private=True) as client:
             with self.assertRaises(McpError) as ctx:
                 client.call_tool("boom", {})
         self.assertIn("tool exploded", str(ctx.exception))
 
     def test_unknown_method_is_an_rpc_error(self):
-        with http_client("weather", self.url) as client:
+        with http_client("weather", self.url, allow_private=True) as client:
             with self.assertRaises(McpRpcError) as ctx:
                 client.transport.request("resources/unknown")
         self.assertEqual(ctx.exception.code, -32601)
 
     def test_tool_specs_are_flat(self):
-        with http_client("weather", self.url) as client:
+        with http_client("weather", self.url, allow_private=True) as client:
             specs = client.tool_specs()
         self.assertEqual(specs[0].name, "mcp__weather__get_weather")
         self.assertNotIn("options", [a[0] for a in specs[0].args])
 
     def test_register_into_a_registry(self):
         registry = ToolRegistry()
-        with http_client("weather", self.url) as client:
+        with http_client("weather", self.url, allow_private=True) as client:
             client.register_into(registry)
         self.assertIn("mcp__weather__get_weather", registry.names())
         result = registry.dispatch(_call("mcp__weather__get_weather", {"location": "Cebu"}))
@@ -321,7 +383,7 @@ class TestModernHttpClient(HttpServerTestCase):
 
     def test_registered_tool_error_is_an_error_result(self):
         registry = ToolRegistry()
-        with http_client("weather", self.url) as client:
+        with http_client("weather", self.url, allow_private=True) as client:
             client.register_into(registry)
         result = registry.dispatch(_call("mcp__weather__get_weather", {"location": "x"}))
         self.assertTrue(result.ok)
@@ -331,12 +393,12 @@ class TestSseHttpClient(HttpServerTestCase):
     mode = "sse"
 
     def test_sse_reply_is_parsed(self):
-        with http_client("weather", self.url) as client:
+        with http_client("weather", self.url, allow_private=True) as client:
             tools = client.list_tools()
         self.assertEqual(len(tools), 2)
 
     def test_sse_tool_call(self):
-        with http_client("weather", self.url) as client:
+        with http_client("weather", self.url, allow_private=True) as client:
             out = client.call_tool("get_weather", {"location": "Davao"})
         self.assertIn("Davao", out)
 
@@ -345,7 +407,7 @@ class TestLegacyFallback(HttpServerTestCase):
     mode = "legacy"
 
     def test_modern_request_is_rejected_and_legacy_is_used(self):
-        transport = StreamableHttpTransport(self.url)
+        transport = StreamableHttpTransport(self.url, allow_private=True)
         client = McpClient("legacy", transport)
         with self.assertRaises(McpError):
             client.list_tools()
@@ -355,7 +417,7 @@ class TestLegacyFallback(HttpServerTestCase):
         self.assertEqual(len(tools), 2)
 
     def test_legacy_tool_call(self):
-        transport = StreamableHttpTransport(self.url)
+        transport = StreamableHttpTransport(self.url, allow_private=True)
         client = McpClient("legacy", transport)
         with self.assertRaises(McpError):
             client.list_tools()

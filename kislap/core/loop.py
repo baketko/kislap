@@ -230,9 +230,29 @@ class AgentLoop:
                 if result.malformed_calls > max_malformed:
                     result.stop_reason = "malformed_tool_call"
                     break
-                # Give the model the parse errors as a tool result so it can
-                # correct itself — the one retry the contract allows.
-                block = tool_result_message(err_results)
+                if calls:
+                    # A message can hold good calls *and* junk lines. The
+                    # good calls did parse, so they are dispatched: throwing
+                    # them away wastes work the model already did, and it
+                    # leaves the trajectory claiming calls that never ran
+                    # (the SFT validator's "tool ids do not pair", audit 14).
+                    # The junk is still reported, so the model is told what
+                    # was wrong.
+                    result.tool_rounds += 1
+                    call_results = [self.registry.dispatch(call) for call in calls]
+                    result.tool_results.extend(call_results)
+                    for call, res in zip(calls, call_results):
+                        result.trace.append(TraceEntry("tool", {
+                            "round": result.tool_rounds,
+                            "call": {"tool": call.tool, "args": call.args,
+                                     "id": call.id},
+                            "result": res.to_json(),
+                        }))
+                    block = tool_result_message(err_results + call_results)
+                else:
+                    # Give the model the parse errors as a tool result so it
+                    # can correct itself — the one retry the contract allows.
+                    block = tool_result_message(err_results)
                 messages.append({"role": "tool", "content": block})
                 result.messages.append(messages[-1])
                 continue
