@@ -116,6 +116,24 @@ per training window: a batch sees the shard-count mix, which is the token mix.
 The audit's "shard order" risk is about a *sequential* reader, which this
 loader never is.
 
+**Verified 2026-12-06.** Smoke run
+[47654673103](https://github.com/baketko/kislap/actions/runs/47654673103)
+built 2,012,655 train tokens and 4,985,020 val tokens across all seven
+slices and uploaded every slice with a manifest: the seven
+`slices/j*/manifest.json` files agree on `tokenizer_sha256` (`5e8267ac007f…`)
+and sum to the global target. The dispatch, not the unit tests, found the
+three defects that mattered: the runner's `out/` directory did not exist;
+the LFS batch addressed `/<repo>.git`, so a dataset the token owned answered
+404 "Repository not found"; and seven jobs committing into one repo collide
+on 409 ("another commit in progress") and 412 ("branch was updated"), which
+is only survivable by retrying with jitter and re-reading the parent instead
+of replaying the body. Each is now pinned by a test.
+
+Throughput measured in that run is **~240k tokens/s per job** (4 vCPU), so
+the 2B-token English slice — the largest of the seven — needs about 2.3 h,
+well inside the 350-minute job cap. The 4B build was then dispatched as
+[47654957270](https://github.com/baketko/kislap/actions/runs/47654957270).
+
 ## 5. What this does not solve
 
 * **The teacher is the real bottleneck for SFT, not the GPU.** A 53M model
