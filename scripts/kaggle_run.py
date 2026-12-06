@@ -32,6 +32,11 @@ def main() -> int:
     parser.add_argument("kernel", help="kernel folder name under kislap/train/kernels/")
     parser.add_argument("--no-push", action="store_true")
     parser.add_argument("--gpu", action="store_true", help="enable GPU on the kernel")
+    parser.add_argument(
+        "--tpu",
+        action="store_true",
+        help="enable TPU v5e-8 on the kernel (mutually exclusive with --gpu)",
+    )
     parser.add_argument("--timeout-min", type=int, default=90)
     parser.add_argument(
         "--no-download",
@@ -64,6 +69,10 @@ def main() -> int:
         help="set an environment variable inside the kernel; repeatable",
     )
     args = parser.parse_args()
+
+    if args.gpu and args.tpu:
+        print("--gpu and --tpu are mutually exclusive: Kaggle's accelerator is one switch")
+        return 2
 
     folder = KERNELS_DIR / args.kernel
     if not folder.is_dir():
@@ -100,6 +109,7 @@ def main() -> int:
             title=title,
             is_private=True,
             enable_gpu=args.gpu,
+            enable_tpu=args.tpu,
             enable_internet=True,
             kernel_sources=args.kernel_source,
         )

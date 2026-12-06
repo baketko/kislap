@@ -120,9 +120,24 @@ class TestKaggleApi(unittest.TestCase):
         self.assertTrue(body["isPrivate"])
         self.assertTrue(body["enableInternet"])
         self.assertFalse(body["enableGpu"])
+        self.assertFalse(body["enableTpu"])
         self.assertEqual(body["datasetDataSources"], [])
         for key in ("new_title", "kernel_type", "is_private", "enable_gpu", "enable_internet"):
             self.assertNotIn(key, body)
+
+    def test_push_requests_a_tpu_when_the_metadata_says_so(self):
+        # The payload used to hardcode "enableTpu": False, so a TPU kernel was
+        # silently pushed as a CPU one. A probe that runs on CPU measures
+        # nothing and burns a session.
+        api = self._api()
+        meta = jobs.build_metadata(
+            owner="kuya", slug="kislap-tpu-probe", code_file="run.py",
+            title="Kislap TPU Probe", enable_tpu=True,
+        )
+        api.push_kernel(meta, "print('probe')\n")
+        body = _Handler.captured[-1]["body"]
+        self.assertTrue(body["enableTpu"])
+        self.assertFalse(body["enableGpu"])
 
     def test_status_params(self):
         api = self._api()

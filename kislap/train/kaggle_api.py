@@ -323,7 +323,7 @@ class KaggleApi:
             "kernelType": metadata.get("kernel_type", "script"),
             "isPrivate": bool(metadata.get("is_private", True)),
             "enableGpu": bool(metadata.get("enable_gpu", False)),
-            "enableTpu": False,
+            "enableTpu": bool(metadata.get("enable_tpu", False)),
             "enableInternet": bool(metadata.get("enable_internet", True)),
             "datasetDataSources": list(metadata.get("dataset_sources", [])),
             "competitionDataSources": list(metadata.get("competition_sources", [])),

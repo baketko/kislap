@@ -97,6 +97,7 @@ def build_metadata(
     kernel_type: str = "script",
     is_private: bool = True,
     enable_gpu: bool = False,
+    enable_tpu: bool = False,
     enable_internet: bool = True,
     dataset_sources: Optional[Sequence[str]] = None,
     kernel_sources: Optional[Sequence[str]] = None,
@@ -107,6 +108,11 @@ def build_metadata(
         raise KaggleJobError("code_file is required")
     if not title or len(title) < 5:
         raise KaggleJobError("title must be at least five characters")
+    if enable_gpu and enable_tpu:
+        # Kaggle's accelerator switch is one radio button. Asking a kernel to
+        # be both is not a valid request, and the backend would silently pick
+        # one of them.
+        raise KaggleJobError("a kernel runs on GPU or TPU, not both")
     return {
         "id": f"{owner}/{slug}",
         "title": title,
@@ -115,6 +121,7 @@ def build_metadata(
         "kernel_type": kernel_type,
         "is_private": bool(is_private),
         "enable_gpu": bool(enable_gpu),
+        "enable_tpu": bool(enable_tpu),
         "enable_internet": bool(enable_internet),
         "dataset_sources": list(dataset_sources or []),
         "kernel_sources": list(kernel_sources or []),

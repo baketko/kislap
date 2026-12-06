@@ -61,6 +61,7 @@ class TestMetadata(unittest.TestCase):
         self.assertEqual(meta["title"], "Kislap Smoke")
         self.assertTrue(meta["enable_internet"])
         self.assertFalse(meta["enable_gpu"])
+        self.assertFalse(meta["enable_tpu"])
         self.assertTrue(meta["is_private"])
         self.assertEqual(meta["kernel_type"], "script")
 
@@ -71,6 +72,22 @@ class TestMetadata(unittest.TestCase):
             jobs.build_metadata(owner="a", slug="x", code_file="", title="Hello")
         with self.assertRaises(jobs.KaggleJobError):
             jobs.build_metadata(owner="a", slug="x", code_file="c.py", title="no")
+
+    def test_accelerator_is_one_switch(self):
+        # Kaggle's accelerator is a single radio button. A metadata dict that
+        # asks for both is not a valid request; refusing here keeps the
+        # backend from silently choosing one.
+        meta = jobs.build_metadata(
+            owner="caasi", slug="kislap-tpu-probe", code_file="run.py",
+            title="Kislap TPU Probe", enable_tpu=True,
+        )
+        self.assertTrue(meta["enable_tpu"])
+        self.assertFalse(meta["enable_gpu"])
+        with self.assertRaises(jobs.KaggleJobError):
+            jobs.build_metadata(
+                owner="caasi", slug="kislap-tpu-probe", code_file="run.py",
+                title="Kislap TPU Probe", enable_gpu=True, enable_tpu=True,
+            )
 
     def test_write_job_folder(self):
         tmp = make_tmp()
