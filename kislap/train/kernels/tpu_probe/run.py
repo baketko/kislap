@@ -48,32 +48,122 @@ def log(**kw):
     print(json.dumps(kw), flush=True)
 
 
+RESULT_PATH = "/kaggle/working/tpu_probe.json"
+
+
+def _write_result(payload: dict) -> None:
+    """The artifact, written on every exit path — including "no TPU".
+
+    A failed probe that leaves no file is indistinguishable from a probe that
+    never ran, and the next person has to re-read the log to learn the same
+    thing. The file is the answer.
+    """
+    try:
+        with open(RESULT_PATH, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+        log(event="wrote", path=RESULT_PATH)
+    except OSError as exc:
+        log(event="warn", error=f"could not write {RESULT_PATH}: {exc}")
+
+
 # ---- runtime setup -------------------------------------------------------
 
 
-def _import_xla():
+def machine() -> dict:
+    """What this box actually is, in terms a reader can check.
+
+    The first probe run failed with "torch_xla could not be imported or
+    installed" after 70 seconds of pip, which says nothing: it is consistent
+    with a TPU image that lost its wheels *and* with a kernel that was never
+    given a TPU at all. Those need opposite responses, so the probe records
+    the hardware first and names the difference.
+
+    A TPU VM exposes at least one of: ``/dev/accel*``, a PCI device from
+    vendor ``0x1ae0`` (Google), or an importable ``libtpu``. Kaggle's TPU
+    image additionally preinstalls ``torch_xla``; the plain image does not and
+    runs Python 3.13.
+    """
+    info = {
+        "python": sys.version.split()[0],
+        "cpu_count": os.cpu_count(),
+        "accel_dev": sorted(os.listdir("/dev/accel"))
+        if os.path.isdir("/dev/accel") else None,
+        "google_pci": _google_pci_devices(),
+        "libtpu": _importable("libtpu"),
+        "torch_xla": _importable("torch_xla"),
+    }
+    try:
+        import torch
+        info["torch"] = torch.__version__
+        info["cuda"] = bool(torch.cuda.is_available())
+    except Exception as exc:  # noqa: BLE001
+        info["torch"] = f"absent: {type(exc).__name__}: {exc}"
+    info["tpu_hardware"] = bool(
+        info["accel_dev"] or info["google_pci"] or info["libtpu"]
+    )
+    return info
+
+
+def _importable(module: str) -> bool:
+    try:
+        __import__(module)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _google_pci_devices():
+    """PCI vendor ids of 0x1ae0 = Google (TPU). Empty on CPU/GPU images."""
+    found = []
+    base = "/sys/bus/pci/devices"
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return found
+    for name in names:
+        try:
+            with open(os.path.join(base, name, "vendor"), encoding="ascii") as fh:
+                if fh.read().strip().lower() == "0x1ae0":
+                    found.append(name)
+        except OSError:
+            continue
+    return found
+
+
+def _import_xla(allow_install: bool = True):
     """Import torch_xla, installing the matching wheel only if it is absent.
 
     Kaggle's TPU image already ships a matched torch + torch_xla pair. Pinning
     a version here would fight that image, so the first attempt is a plain
     import; the install is a fallback and uses the libtpu index, which is what
     the torch_xla README documents for TPU VMs.
+
+    Installing is gated on ``allow_install`` because on a machine with no TPU
+    the wheel cannot work: pip would spend a minute fetching a megabyte-scale
+    package and then fail at import, which reads like a torch_xla bug instead
+    of "this kernel was not given a TPU". The caller passes the hardware
+    verdict, so the failure is named correctly.
     """
+    try:
+        import torch_xla
+        return torch_xla
+    except ImportError:
+        pass
+    if not allow_install:
+        return None
     attempts = [
-        None,
         [sys.executable, "-m", "pip", "install", "-q", "torch_xla[tpu]"],
         [sys.executable, "-m", "pip", "install", "-q", "torch_xla[tpu]",
          "-f", "https://storage.googleapis.com/libtpu-releases/index.html"],
     ]
     for cmd in attempts:
+        log(event="setup", action="installing torch_xla", cmd=" ".join(cmd))
+        subprocess.run(cmd, check=False)
         try:
-            import torch_xla  # noqa: F401
+            import torch_xla
             return torch_xla
         except ImportError:
-            if cmd is None:
-                continue
-            log(event="setup", action="installing torch_xla", cmd=" ".join(cmd))
-            subprocess.run(cmd, check=False)
+            continue
     return None
 
 
@@ -187,9 +277,22 @@ def bench(backend: str, seq: int, batch: int, steps: int, warmup: int):
 
 
 def main() -> int:
-    torch_xla = _import_xla()
+    m = machine()
+    log(event="machine", **m)
+    torch_xla = _import_xla(allow_install=bool(m["tpu_hardware"]))
     if torch_xla is None:
-        log(event="fatal", error="torch_xla could not be imported or installed")
+        # Two very different situations share one symptom; say which one it is.
+        if not m["tpu_hardware"]:
+            error = ("this kernel was not given a TPU: no /dev/accel device, "
+                     "no Google PCI device, no libtpu. Check the accelerator "
+                     "(and Kaggle's identity verification) before re-running.")
+            verdict = "no-tpu"
+        else:
+            error = ("TPU hardware is present but torch_xla could not be "
+                     "imported or installed")
+            verdict = "xla-unavailable"
+        log(event="fatal", error=error)
+        _write_result({"verdict": verdict, "machine": m, "error": error})
         return 2
     import torch
     n_dev = _device_count()
@@ -237,17 +340,12 @@ def main() -> int:
         verdict = "drop"
 
     out = {"seq": SEQ, "batch": BATCH, "steps": STEPS, "devices": n_dev,
+           "machine": m,
            "t4x2_anchor": T4X2_ANCHOR, "best_single_chip_tok_s": best,
            "verdict": verdict, "results": results}
     log(event="verdict", **{k: out[k] for k in
                             ("best_single_chip_tok_s", "verdict")})
-    path = "/kaggle/working/tpu_probe.json"
-    try:
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump(out, fh, indent=2)
-        log(event="wrote", path=path)
-    except OSError as exc:
-        log(event="warn", error=f"could not write {path}: {exc}")
+    _write_result(out)
     return 0
 
 
