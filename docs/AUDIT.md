@@ -139,6 +139,29 @@ table.** When quoting a bpb, name the corpus with it.
 | A32 | **high** | `pilot_train/train_pilot.py` | The first real pilot run asked for `KISLAP_DATA_DIR=.../tokens/bpe64k`; that path did not exist on the Kaggle mount, so the kernel **warned and fell through** to a "most bytes" heuristic — and the 32k corpus has *more* bytes than the 64k one for the same text. A **64k-vocabulary model was trained on 32k-tokenizer data** and the run reported success | an explicit `KISLAP_DATA_DIR` that does not exist is now **fatal**; with several tokenizers attached, the corpus whose vocabulary matches the model is chosen; a corpus/model vocabulary mismatch is fatal. 20 regression tests (`tests/test_pilot_train_data.py`). Re-run v2 launched |
 | A33 | **high** | `kaggle_api.py` | The published pilot checkpoint is 546 MB. The downloader read it into memory with no resume, and the phone's connection dropped after 7.7 MB (`IncompleteRead`) — the whole artifact was lost, and the log was saved separately only by luck | output files are streamed to disk and **resumed** with an HTTP `Range` request; the announced `Content-Length` is checked, because a truncated body is indistinguishable from a clean EOF to a plain read; a server that ignores the range causes a rewrite, not a corrupt file. 4 regression tests (`tests/test_kaggle_download.py`) |
 
+## 2026-12-06 round — the free-tier corpus factory
+
+The 4 B-token build runs on GitHub Actions (`.github/workflows/tokenize.yml`),
+seven source-sliced jobs uploading into one Hub dataset. The first full build
+found four defects, none of which any unit test could have produced, because
+they only exist between three real services.
+
+| ID | Sev | Problem | Fix |
+|---|---|---|---|
+| C1 | **high** | The uploader committed **one file per commit**. The Hub limits commit creation (HTTP 429, 128 per repo per hour), so one slice cost ~9 commits and the 63-commit 4 B run exhausted the hour's budget with all seven slices already built — every job died in `upload slice`, losing the work | `HfHub.upload_paths` preuploads the slice, streams the LFS objects, and sends one NDJSON commit for all of them. A slice is now atomic (manifest last, so it exists exactly when its payload does) and costs one commit. `scripts/upload_shards.py` uses it; the "one commit per slice" is pinned by a test |
+| C2 | **high** (design) | The corpus lived in the Hub and nothing could read it back: 8 GB cannot be re-uploaded as a Kaggle dataset from a phone, so the trainer had no path to the tokens it had just paid to produce | `kislap/train/hf_corpus.py`: discover `slices/jN` from the tree API, download, re-hash against each slice manifest, refuse a mismatch, flatten train/val into one directory, skip already-verified files. Wired into `pilot_train` behind `KISLAP_CORPUS_REPO` |
+| C3 | med | The git-lfs batch was addressed as `/<repo>.git`. A **dataset** the token owned therefore answered 404 "Repository not found", *after* the slice had been built | `lfs_batch` uses `/datasets/<repo>.git` for `repo_type="dataset"` |
+| C4 | med | Seven jobs committing into one repo serialise: 409 "another commit operation is in progress" and 412 "the branch was updated since you opened this page". Replaying the same NDJSON body can never fix a 412 | 409/429/5xx retry with jitter; 412 re-reads the parent and rebuilds the header, then retries |
+| C5 | low | CI watched `main`/`master` only. `free-tier` is the default branch and where every commit lands, so the workflow validated a branch nobody pushed to | `free-tier` added to the push branches |
+
+The end-to-end proof is run
+[47654673103](https://github.com/baketko/kislap/actions/runs/47654673103)
+(2,012,655 train / 4,985,020 val tokens, seven manifests agreeing on
+`tokenizer_sha256`), plus a real fetch of slice `j0` from the private dataset
+that verified 7 files against its manifest and reported the same tokenizer
+hash. Numbers and the throughput measurement live in
+`docs/research/free-tier-compute-2026-12.md` §4.
+
 ## 2026-12-01 round — upload, provenance and the dead-run guard
 
 Seven findings from the protocol and numerics tracks were closed together.
@@ -255,9 +278,10 @@ local gate: 356 stdlib tests, compileall, pyflakes, end-to-end smoke - ALL GREEN
    53M for budget reasons; the depth:width ratio at pilot scale is not the Nano
    ratio, so those results are directional only and a survivor needs a Nano
    confirmation run.
-10. **No CI** — the repo has no git remote yet; `scripts/check.sh` is the gate
-    to wire in when one exists. The workflow file (`.github/workflows/ci.yml`)
-    already mirrors it.
+10. ~~**No CI**~~ — **closed (2026-12-06)**: the repo is public at
+    `baketko/kislap`, `ci.yml` runs lint + the full suite + smoke on push to
+    `free-tier` (the default branch) and on every PR. `.github/workflows/tokenize.yml`
+    is the CPU-only corpus factory and runs there for free.
 11. **Eval-set claims were unverified until 2026-12-02** — the bench had never
     run, and its Belebele reader targeted a schema that does not exist while
     the protocol's "XNLI-fil" dataset has no Filipino config. Fixed in code

@@ -134,6 +134,32 @@ the 2B-token English slice — the largest of the seven — needs about 2.3 h,
 well inside the 350-minute job cap. The 4B build was then dispatched as
 [47654957270](https://github.com/baketko/kislap/actions/runs/47654957270).
 
+**The 4B run failed on a quota nobody had counted: commits.** All seven
+slices were built; every one died in `upload slice` with HTTP 429, "You have
+exceeded the rate limit for repository commit creation (128 per hour)". The
+uploader committed each file separately — seven train shards, the val shards,
+`meta.json` and `manifest.json` — so one slice cost ~9 commits and the run
+~63, on top of what the smoke runs had already spent that hour. The limit is
+on *commit creation*, not bytes or files, so the fix is not a smaller corpus:
+`HfHub.upload_paths` now preuploads the whole slice, streams the LFS objects,
+and sends **one** NDJSON commit for all of them. That is seven commits per
+run, and it makes the slice atomic — the manifest is the commit's last
+operation, so it exists exactly when its payload does. `scripts/upload_shards.py`
+uses it; a test pins that a slice is one commit.
+
+The trainer side is also no longer a manual step. `kislap/train/hf_corpus.py`
+discovers the slices from the Hub tree API, downloads each file, re-hashes it
+against the slice manifest and refuses a mismatch, then flattens
+`slices/jN/train*` into `dest/` and `slices/jN/val*` into `dest/val/` so
+`ShardLoader` — which draws from one directory — sees the whole corpus. It is
+wired into `pilot_train` behind `KISLAP_CORPUS_REPO` and skips files that are
+already present and verified, so a restarted Kaggle session does not re-fetch
+8 GB. Verified against the real private dataset on 2026-12-06: `list_slices`
+returned the seven directories and `fetch_slice("j0")` downloaded and verified
+7 files (1,000,191 train / 2,495,220 val tokens, `tokenizer_sha256`
+`5e8267ac007f…`) — the path a Kaggle trainer will take.
+
+
 ## 5. What this does not solve
 
 * **The teacher is the real bottleneck for SFT, not the GPU.** A 53M model

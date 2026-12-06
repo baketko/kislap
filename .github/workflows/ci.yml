@@ -2,7 +2,9 @@ name: ci
 
 on:
   push:
-    branches: [main, master]
+    # `free-tier` is the default branch: the real work happens there, and CI
+    # that only watches master validated a branch nobody pushes to.
+    branches: [main, master, free-tier]
   pull_request:
 
 jobs:
