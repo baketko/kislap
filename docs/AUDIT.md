@@ -35,7 +35,7 @@ table.** When quoting a bpb, name the corpus with it.
 > receptive field is `n_local × window` and not `window`, the tokenizer
 > charges Filipino speakers **26% more tokens** than English, and the WSD
 > schedule's endpoint was never reached — fixed, with a regression test).
-> Gate on this tree: **909 stdlib tests green**, CPU selftest **30/30 executed
+> Gate on this tree: **998 stdlib tests green**, CPU selftest **30/30 executed
 > + 1 skipped (D5, no CUDA)**, T4 selftest **31/31 executed** including D5 at
 > 32k and J2–J7, and a long-context probe artifact of 42 cells.
 >
