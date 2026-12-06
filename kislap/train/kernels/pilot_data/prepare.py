@@ -158,6 +158,14 @@ def resources() -> dict:
         out["disk_free_mb"] = st.f_bavail * st.f_frsize // (1024 * 1024)
     except OSError:
         pass
+    # Arrow's pool is the difference between "the parquet reader is holding
+    # 15 GB" and "Python objects are holding 15 GB"; the fix is opposite.
+    try:
+        import pyarrow as pa
+
+        out["arrow_mb"] = pa.total_allocated_bytes() // (1024 * 1024)
+    except Exception:  # noqa: BLE001 — instrumentation must never fail
+        pass
     return out
 
 
