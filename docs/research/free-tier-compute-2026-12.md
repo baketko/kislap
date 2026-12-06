@@ -159,6 +159,66 @@ returned the seven directories and `fetch_slice("j0")` downloaded and verified
 7 files (1,000,191 train / 2,495,220 val tokens, `tokenizer_sha256`
 `5e8267ac007f…`) — the path a Kaggle trainer will take.
 
+#### Aftermath: five runner deaths on one slice, and what they were
+
+The English slice (`fineweb-edu`/`sample-100BT`, 2 B tokens) died five times in
+a row with `##[error]The runner has received a shutdown signal` and no line
+about memory. The run conclusion was `failure`, not `cancelled`, so it was not
+a cancellation; slice 3 runs the same workflow code and finished in 92 s, so it
+was not the workflow. The pattern was a constant: **~85 s after the job
+started, every time.**
+
+Guessing was the expensive part. `prepare.py::resources()` now records
+`rss_mb`, `disk_free_mb` and `arrow_mb` (`pyarrow.total_allocated_bytes()`) on
+every progress event, and one 85-second run
+([47685328168](https://github.com/baketko/kislap/actions/runs/47685328168))
+answered it:
+
+| after | train tokens | RSS | Arrow pool |
+|---|---|---|---|
+| 0 batches | 0 | 4.4 GB | 1.8 GB |
+| 1 | 1.17 M | 9.8 GB | 3.9 GB |
+| 2 | 3.01 M | 14.1 GB | 6.1 GB |
+| 5 | 8.53 M | 14.7 GB | 6.7 GB |
+
+The hosted runner has 16 GB. Nothing in the kernel allocates that: `buf` is
+`array("H")` and caps at 200 MB per shard. **The streaming shuffle is a file
+cache in disguise.** To yield one row it pulls `buffer_size` rows ahead through
+the parquet reader, and one `fineweb-edu` parquet file is 2 GB compressed /
+~8 GB decoded — so `ds.shuffle(buffer_size=10000)` holds several whole decoded
+files resident with `datasets>=3`. Slice 3 never hit it because its shards
+finish before the buffer fills.
+
+The fix is a workflow input: `shuffle_buffer: 0` (`KISLAP_SHUFFLE_BUFFER`)
+skips the buffer shuffle for sources with 2 GB parquet files and logs
+`shuffle_disabled`. The same slice then held a flat **4.4 GB RSS** and built
+2 B tokens in **24 minutes** — 1.39 M tokens/s, not the 240 k/s the smoke run
+suggested (that number was per-job startup on a 2 M-token build). The trainer's
+window shuffle still mixes the slice.
+
+Then a second failure, visible only because the first was fixed: the kernel
+printed `{"event": "done", …}` at 18:50:47 and the step exited **134**
+(SIGABRT) 42 s later, inside `datasets`/pyarrow teardown. The slice was
+complete and the upload step never ran. The step now treats the kernel's own
+`done` event as the success contract — `python … | tee out/prepare.log`, then
+`grep -q '"event": "done"'` — and a run that does not reach `done` fails with
+its real status. A library's finaliser cannot discard a 24-minute build.
+
+**The 4 B corpus is complete** ([47689547696](https://github.com/baketko/kislap/actions/runs/47689547696),
+19:08→19:45 UTC): seven slices, **4,000,028,806 train** and **4,989,004 val**
+tokens (44 shards, ~8.0 GB of uint16), every manifest carrying the same
+`tokenizer_sha256` `5e8267ac007f…`, `job_count=7`, and quotas summed to the
+dispatch's `total_tokens=4000000000`. `scripts/verify_corpus.py` is the gate:
+it cross-checks the manifests (job coverage, tokenizer, vocab, per-file
+arithmetic, total against target) in seconds, before a session spends GPU on a
+mixture nobody chose.
+
+Measured tokenize throughput at 4 B scale, per slice job (4 vCPU): English
+**1.39 M** tok/s, code **1.35 M** tok/s, Filipino **865 k** tok/s. The whole
+corpus is ~1 h of runner wall-clock — cheap enough that the lesson to keep is
+the *instrumentation*, not the retry.
+
+
 
 ## 5. Sessions are 12 hours; the run is not
 

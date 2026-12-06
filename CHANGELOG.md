@@ -5,6 +5,25 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
 
 ## [Unreleased]
 ### Fixed
+- **The 4 B corpus could not be built, and the reason was invisible.** Five
+  consecutive `tokenize` jobs died with `The runner has received a shutdown
+  signal` and no out-of-memory line. Instrumentation (`prepare.py::resources()`
+  — RSS, free disk and Arrow pool on every progress event) showed the cause in
+  85 s: `datasets`' streaming shuffle holds whole decoded parquet files, and
+  `fineweb-edu`'s are 2 GB compressed (~8 GB decoded), so a 10 000-row buffer
+  reached 15 GB RSS on a 16 GB runner. `KISLAP_SHUFFLE_BUFFER=0` (workflow
+  input `shuffle_buffer`) skips it for such sources: the same slice ran at a
+  flat 4.4 GB and built 2 B tokens in 24 minutes. A second, previously hidden
+  failure followed: the kernel printed `done`, then `datasets`/pyarrow aborted
+  its own teardown (exit 134) 42 s later and the upload never ran, so the step
+  now treats the kernel's `done` event as the success contract. The corpus is
+  complete — 4,000,028,806 train / 4,989,004 val tokens, seven slices, one
+  tokenizer — and `scripts/verify_corpus.py` cross-checks the manifests
+  (job coverage, tokenizer, vocab, per-file arithmetic, total vs target)
+  before a GPU session spends quota on a mixture nobody chose. The slice
+  publisher is now `kislap/train/hf_slice.py`, shared by
+  `scripts/upload_shards.py` and the Kaggle kernel, so the one-commit-per-slice
+  rule has one implementation.
 - **Track 11: the serve layer could not serve weights or speak a client's
   tools.** (1) There was no way to load a checkpoint from the CLI —
   `--checkpoint`/`--tokenizer`/`--device` now do it directly through

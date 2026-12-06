@@ -153,13 +153,20 @@ they only exist between three real services.
 | C3 | med | The git-lfs batch was addressed as `/<repo>.git`. A **dataset** the token owned therefore answered 404 "Repository not found", *after* the slice had been built | `lfs_batch` uses `/datasets/<repo>.git` for `repo_type="dataset"` |
 | C4 | med | Seven jobs committing into one repo serialise: 409 "another commit operation is in progress" and 412 "the branch was updated since you opened this page". Replaying the same NDJSON body can never fix a 412 | 409/429/5xx retry with jitter; 412 re-reads the parent and rebuilds the header, then retries |
 | C5 | low | CI watched `main`/`master` only. `free-tier` is the default branch and where every commit lands, so the workflow validated a branch nobody pushed to | `free-tier` added to the push branches |
+| C6 | **high** | The English slice (2 B tokens, `fineweb-edu`/`sample-100BT`) died **five times** with `The runner has received a shutdown signal` and no out-of-memory line, ~85 s in, every time. Nothing in the kernel allocates gigabytes; the *streaming shuffle* does. `datasets>=3` pulls `buffer_size` rows ahead through the parquet reader, and one FineWeb parquet file is 2 GB compressed / ~8 GB decoded, so a 10 000-row buffer held several whole files: RSS 15.2 GB on a 16 GB runner, and the runner agent is killed without a message | `prepare.py::resources()` records RSS / free disk / Arrow pool on every progress event (one 85 s run was the whole diagnosis), and `KISLAP_SHUFFLE_BUFFER=0` (workflow input `shuffle_buffer`) skips the buffer shuffle for such sources. Same slice: flat 4.4 GB, 2 B tokens in 24 min |
+| C7 | **high** | Once C6 was fixed: the kernel printed `{"event": "done"}` and the step exited **134** (SIGABRT) 42 s later inside `datasets`/pyarrow teardown, so a finished 24-minute slice failed and `upload slice` never ran | the step's success contract is the kernel's `done` event (`python … \| tee out/prepare.log`, then `grep -q '"event": "done"'`); a run that does not reach `done` fails with its real status |
+| C8 | med | Nothing checked that the seven slices were the *same* corpus. A slice built against another tokenizer, or with a quota from a different `job_count`, still trains — on a mixture nobody chose, invisible in the loss curve | `scripts/verify_corpus.py`: cross-checks job coverage, `tokenizer_sha256`, `vocab_size`, per-file `tokens == bytes/2`, per-slice sums, and the total against the dispatch target; seconds, no downloads |
 
 The end-to-end proof is run
 [47654673103](https://github.com/baketko/kislap/actions/runs/47654673103)
 (2,012,655 train / 4,985,020 val tokens, seven manifests agreeing on
 `tokenizer_sha256`), plus a real fetch of slice `j0` from the private dataset
 that verified 7 files against its manifest and reported the same tokenizer
-hash. Numbers and the throughput measurement live in
+hash. The **full build** is run
+[47689547696](https://github.com/baketko/kislap/actions/runs/47689547696):
+4,000,028,806 train / 4,989,004 val tokens, 44 shards (~8.0 GB uint16), seven
+manifests, one `tokenizer_sha256`, `scripts/verify_corpus.py` OK. Numbers and
+the throughput measurement live in
 `docs/research/free-tier-compute-2026-12.md` §4.
 
 ## 2026-12-01 round — upload, provenance and the dead-run guard
