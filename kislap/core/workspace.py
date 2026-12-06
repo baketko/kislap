@@ -19,6 +19,7 @@ never raise: a missing file is a tool result, not a crashed run.
 """
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import tempfile
@@ -32,6 +33,12 @@ MAX_LIST_ENTRIES = 200
 MAX_SEARCH_HITS = 50
 MAX_SEARCH_FILES = 2000
 MAX_COMMAND_CHARS = 2000
+#: How many lines an unqualified read_file returns. Micro-context: a model
+#: that wants more must ask, which is what keeps a long-horizon task inside
+#: a phone's context budget.
+DEFAULT_READ_LINES = 200
+MAX_PATCH_EDITS = 16
+MAX_PATCH_BLOCK = 32 * 1024
 SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv", "venv"})
 
 #: Characters that only mean something to a shell. They are refused rather
@@ -129,8 +136,20 @@ class Workspace:
 
     # -- read ------------------------------------------------------------
 
-    def read(self, path: str) -> str:
-        """Read a UTF-8 text file, bounded."""
+    def read(self, path: str, offset: int = 0, limit: int = 0) -> str:
+        """Read a UTF-8 text file, bounded — and by default *a slice* of it.
+
+        ``offset``/``limit`` are **line** numbers, 1-based, not bytes. A model
+        reading a 2,000-line file to change one function does not need the
+        other 1,950 lines in its context: on a phone those lines are RAM,
+        prefill time, and attention it will waste re-reading them every turn.
+        Micro-context is the discipline that makes a 500M model usable on a
+        long-horizon task, and the harness enforces it by making the *default*
+        a slice (the first ``DEFAULT_READ_LINES``) rather than the whole file.
+
+        ``limit=0`` means "rest of file, up to the cap", so a caller that
+        genuinely wants more asks for it.
+        """
         target = self.resolve(path)
         if not os.path.exists(target):
             raise WorkspaceError(f"no such file: {path}")
@@ -146,11 +165,113 @@ class Workspace:
         if b"\x00" in raw:
             raise WorkspaceError(f"{path!r} looks binary (contains NUL bytes)")
         try:
-            return raw.decode("utf-8")
+            text = raw.decode("utf-8")
         except UnicodeDecodeError:
             raise WorkspaceError(f"{path!r} is not valid UTF-8") from None
 
+        lines = text.splitlines(keepends=True)
+        if offset < 0 or limit < 0:
+            raise WorkspaceError("offset and limit must be >= 0")
+        if offset >= len(lines):
+            return (f"[{path}: offset {offset} is past the end — the file has "
+                    f"{len(lines)} lines]")
+        chosen = lines[offset:]
+        if limit:
+            chosen = chosen[:limit]
+        elif offset == 0:
+            # No slice requested at all: honour it, but only up to the
+            # micro-context default, so an unqualified read cannot dump a
+            # whole repository into the context by accident.
+            chosen = chosen[:DEFAULT_READ_LINES]
+        body = "".join(chosen)
+        shown = offset + len(chosen)
+        if offset or shown < len(lines):
+            body += (f"\n[{path}: showing lines {offset + 1}-{shown} of "
+                     f"{len(lines)} — read more with offset={shown}]")
+        return body
+
     # -- write -----------------------------------------------------------
+
+    def apply_patch(self, path: str, edits: Sequence[Sequence[str]]) -> dict:
+        """Apply ordered ``(search, replace)`` edits; return what happened.
+
+        This is the tool the "smart small agent" loop needs, and the reason
+        is measured rather than stylistic: a small model asked to rewrite a
+        500-line file regenerates the whole thing, and every unregenerated
+        line is a chance to silently change something it did not mean to.
+        A surgical edit touches only the lines the model actually decided to
+        change, so the failure surface is the size of the intent.
+
+        Rules that keep it honest:
+
+        * **Every edit must match exactly once.** Zero matches means the
+          model's idea of the file is stale — that is a *read* error, and the
+          fix is to read again, not to guess harder. More than one match
+          means the edit is ambiguous, and applying it to the first hit would
+          be a coin flip.
+        * **Edits apply in order**, so a later edit sees the result of an
+          earlier one and cannot silently revert it.
+        * **All-or-nothing per file.** If any edit fails the file is left
+          untouched, so a partially-applied patch cannot be mistaken for a
+          complete one.
+        """
+        if not isinstance(edits, (list, tuple)) or not edits:
+            raise WorkspaceError("a patch needs a non-empty list of "
+                                 "[search, replace] pairs")
+        if len(edits) > MAX_PATCH_EDITS:
+            raise WorkspaceError(
+                f"{len(edits)} edits is over the {MAX_PATCH_EDITS}-edit limit; "
+                "split the patch")
+        target = self.resolve(path)
+        if os.path.isdir(target):
+            raise WorkspaceError(f"{path!r} is a directory")
+        if not os.path.exists(target):
+            raise WorkspaceError(f"no such file: {self.relative(target)}")
+
+        with open(target, "r", encoding="utf-8", errors="replace") as fh:
+            original = fh.read()
+
+        text = original
+        applied = 0
+        for index, pair in enumerate(edits):
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise WorkspaceError(
+                    f"edit {index} must be a [search, replace] pair, got "
+                    f"{type(pair).__name__}")
+            search, replace = str(pair[0]), str(pair[1])
+            if not search:
+                raise WorkspaceError(f"edit {index} has an empty search string")
+            if len(search) > MAX_PATCH_BLOCK or len(replace) > MAX_PATCH_BLOCK:
+                raise WorkspaceError(
+                    f"edit {index} is over the {MAX_PATCH_BLOCK}-byte block limit")
+            hits = text.count(search)
+            if hits == 0:
+                raise WorkspaceError(
+                    f"edit {index} found no match for:\n{search[:200]!r}\n"
+                    "The file may have changed since it was read — read it again.")
+            if hits > 1:
+                raise WorkspaceError(
+                    f"edit {index} matches {hits} times; widen the search "
+                    "string so it is unique")
+            text = text.replace(search, replace, 1)
+            applied += 1
+
+        if text == original:
+            return {"applied": 0, "changed": False, "bytes": len(original.encode("utf-8"))}
+
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        self._invalidate_bytecode(target)
+        if self.verifier is not None:
+            self.verifier.add_artifact(self.relative(target))
+        return {
+            "applied": applied,
+            "changed": True,
+            "bytes": len(text.encode("utf-8")),
+            "before_bytes": len(original.encode("utf-8")),
+            "lines_before": original.count("\n") + 1,
+            "lines_after": text.count("\n") + 1,
+        }
 
     def write(self, path: str, text: str) -> int:
         """Atomically write UTF-8 text; returns the byte count."""
@@ -350,9 +471,6 @@ class Workspace:
                  run: bool = False) -> ToolRegistry:
         """Add the workspace tools to ``registry``; writing and running are opt-in."""
 
-        def read_file(args):
-            return self.read(args["path"])
-
         def list_dir(args):
             return self.list(args.get("path", "."))
 
@@ -363,12 +481,45 @@ class Workspace:
             count = self.write(args["path"], args["content"])
             return f"wrote {count} bytes to {args['path']}"
 
+        def apply_patch(args):
+            raw = args.get("edits", "")
+            # Errors here RAISE, like every other workspace failure: a result
+            # whose content merely *starts with* "error:" would arrive with
+            # ok=True, and a model cannot tell "the tool failed" from "the tool
+            # said the word error" — which is the difference between retrying
+            # and proceeding.
+            if isinstance(raw, str):
+                try:
+                    edits = json.loads(raw) if raw.strip() else []
+                except json.JSONDecodeError as e:
+                    raise WorkspaceError(
+                        f"'edits' is not valid JSON ({e.msg}) — expected "
+                        '[[\"search\", \"replace\"], ...]') from None
+            else:
+                edits = raw
+            if not isinstance(edits, list):
+                raise WorkspaceError(
+                    "'edits' must be a JSON list of [search, replace] pairs")
+            result = self.apply_patch(args["path"], edits)
+            if not result.get("changed"):
+                return "nothing changed: the edits were already in the file"
+            return (f"patched {args['path']}: {result['applied']} edit(s) applied, "
+                    f"{result['lines_before']} -> {result['lines_after']} lines")
+
         def run_command(args):
             return self.command(args["command"])
 
+        def read_file(args):
+            offset = int(args.get("offset", 0) or 0)
+            limit = int(args.get("limit", 0) or 0)
+            return self.read(args["path"], offset=offset, limit=limit)
+
         registry.register(
-            ToolSpec("read_file", "read a UTF-8 text file",
-                     (("path", "string", True),)),
+            ToolSpec("read_file", "read a UTF-8 text file (line offset/limit; "
+                                 "defaults to the first %d lines)" % DEFAULT_READ_LINES,
+                     (("path", "string", True),
+                      ("offset", "integer", False),
+                      ("limit", "integer", False))),
             read_file,
         )
         registry.register(
@@ -387,6 +538,20 @@ class Workspace:
                          (("path", "string", True), ("content", "string", True)),
                          dangerous=True),
                 write_file,
+            )
+            # Preferred over write_file for existing code: a surgical edit
+            # cannot silently change a line the model did not decide to
+            # change, which is the dominant failure mode of a small model
+            # rewriting a long file.
+            registry.register(
+                ToolSpec("apply_patch",
+                         "apply ordered search/replace edits to an existing "
+                         "file; each search must match exactly once. 'edits' is "
+                         "a JSON string: [[\"old\",\"new\"],[\"old2\",\"new2\"]]",
+                         (("path", "string", True),
+                          ("edits", "string", True)),
+                         dangerous=True),
+                apply_patch,
             )
         if run:
             registry.register(

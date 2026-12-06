@@ -26,6 +26,19 @@ SPECIAL_TOKENS = {
     "fim_prefix": "<|fim_prefix|>",
     "fim_middle": "<|fim_middle|>",
     "fim_suffix": "<|fim_suffix|>",
+    # The two tokens the "smart small agent" loop needs but the vocabulary
+    # lacked (blueprint review, 2026-12-05):
+    #
+    # <plan>  — the decomposition step. A long task is not one answer; it is
+    #           a list of atomic steps, and a model that must *express* the
+    #           list can be trained to make one.
+    # <patch> — a surgical edit, in the dialect apply_patch consumes. It
+    #           exists so a diff is a first-class object in the prompt
+    #           rather than prose the harness has to re-parse.
+    "plan": "<|plan|>",
+    "/plan": "</|plan|>",
+    "patch": "<|patch|>",
+    "/patch": "</|patch|>",
 }
 
 

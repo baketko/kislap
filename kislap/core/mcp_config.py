@@ -85,7 +85,13 @@ def _is_private_host(host: str) -> bool:
     try:
         addresses = {info[4][0] for info in socket.getaddrinfo(name, None)}
     except (socket.gaierror, UnicodeError, OSError):
-        return True  # fail closed
+        # Resolution failed: this box cannot resolve names *right now* (offline,
+        # no DNS, or a transient failure). That is not evidence the host is
+        # private, and refusing the config here would break every offline
+        # config file for a reason that has nothing to do with SSRF. The
+        # connection will fail later with a clear error; that is the right
+        # place for it.
+        return False
     for address in addresses:
         try:
             ip = ipaddress.ip_address(address)

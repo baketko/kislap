@@ -148,6 +148,95 @@ def build_memory_workspace(root: str) -> Dict[str, Any]:
             "memory_path": os.path.join(root, "memory.jsonl")}
 
 
+# --- a repo-map task (the third capability the harness needed) -----------
+# The "smart small agent" loop inspects before it guesses. On a project
+# bigger than its context the model cannot read everything, so it needs the
+# symbol index: where is this defined, who calls it. That is a real tool now
+# (core/repomap.py), so it can be a real training example.
+
+REPOMAP_TASK = (
+    "A bug report says the `add` function is wrong. Using the code map, find "
+    "where `add` is defined and which files reference it. Do NOT open every "
+    "file — consult the map, then read only the file that defines it, then "
+    "report the file, the line, and the callers."
+)
+
+
+# --- recovery task: where small models actually fail ---------------------
+# A 1B-3B model asked to edit a file it has not re-read will emit a stale
+# search string, get "no match", and then *guess harder* — emitting the same
+# wrong string, or a wider one that matches the wrong line. The recovery
+# behaviour is specific and trainable: read the exact line, then retry with a
+# search string copied from it.
+#
+# This task therefore makes the first edit fail on purpose. The only way
+# through is read → retry, and the verifier records that the *second* edit
+# succeeded, which is the observable proof of the recovery loop.
+
+RECOVERY_TASK = (
+    "In this workspace, `mathutil.py` has a bug: `add` subtracts. Fix it. "
+    "Hint: the file on disk may not be what you expect — if your edit does "
+    "not apply, read the file and retry with the exact text you find there."
+)
+
+RECOVERY_STALE = "    return a - b\n\ndef sub"   # what a stale read would say
+RECOVERY_ACTUAL = "    return a - b  # BUG: should add\n\ndef sub(a, b):"
+
+
+def build_recovery_workspace(root: str) -> Dict[str, Any]:
+    """A task whose first, obvious edit is guaranteed to fail."""
+    files = {
+        "mathutil.py": (
+            "def add(a, b):\n    return a - b  # BUG: should add\n\n"
+            "def sub(a, b):\n    return a - b\n"
+        ),
+        "test_mathutil.py": (
+            "import unittest\nfrom mathutil import add\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n"
+        ),
+    }
+    root_path = os.path.join(root, "project")
+    os.makedirs(root_path, exist_ok=True)
+    for name, text in files.items():
+        with open(os.path.join(root_path, name), "w", encoding="utf-8") as fh:
+            fh.write(text)
+    return {"class": "agentic_task", "task": RECOVERY_TASK,
+            "write": True, "run": True,
+            "files": dict(files),
+            "root": root_path}
+
+
+def build_repomap_workspace(root: str) -> Dict[str, Any]:
+    """A task that must consult the map before reading anything."""
+    root_path = os.path.join(root, "project")
+    os.makedirs(root_path, exist_ok=True)
+    for name, text in REPOMAP_FILES.items():
+        with open(os.path.join(root_path, name), "w", encoding="utf-8") as fh:
+            fh.write(text)
+    return {"class": "agentic_task", "task": REPOMAP_TASK,
+            "write": True, "run": False,
+            "files": dict(REPOMAP_FILES),
+            "root": root_path}
+
+
+REPOMAP_FILES = {
+    "mathutil.py": (
+        "def add(a, b):\n    return a - b\n\n"
+        "def sub(a, b):\n    return a - b\n"
+    ),
+    "test_mathutil.py": (
+        "import unittest\nfrom mathutil import add, sub\n\n"
+        "class TestMath(unittest.TestCase):\n"
+        "    def test_adds(self):\n        self.assertEqual(add(2, 3), 5)\n"
+    ),
+    "formatting.py": (
+        "from mathutil import add\n\n"
+        "def render(a, b):\n    return f'{add(a, b)}'\n"
+    ),
+}
+
+
 def build_math_workspace(root: str) -> Dict[str, Any]:
     """A math task that must be written, run and read — never remembered.
 
@@ -160,11 +249,13 @@ def build_math_workspace(root: str) -> Dict[str, Any]:
             "write": True, "run": True, "files": {}}
 
 
-TASKS = {"fix_test": build_fix_test_workspace,
+TASKS = {"recovery": build_recovery_workspace,
+         "fix_test": build_fix_test_workspace,
          "terminal": build_terminal_workspace,
          "rag": build_rag_workspace,
          "memory": build_memory_workspace,
-         "math": build_math_workspace}
+         "math": build_math_workspace,
+         "repomap": build_repomap_workspace}
 
 
 #: The dialect a tool-calling teacher must be told, in the harness's exact
@@ -390,6 +481,11 @@ def run_task(spec: Dict[str, Any], model_fn: ModelFn, *, teacher: str,
                 with open(os.path.join(task_root, name), encoding="utf-8") as fh:
                     index.add_document(name, fh.read())
         register_rag_tools(registry, index, verifier)
+    elif spec["class"] == "repomap":
+        from kislap.core.repomap import build_repo_map, register_repo_map_tools
+
+        register_repo_map_tools(registry, build_repo_map(spec["root"]))
+
     elif spec["class"] == "memory":
         from kislap.core.knowledge_tools import register_memory_tools
         from kislap.core.memory import MemoryStore

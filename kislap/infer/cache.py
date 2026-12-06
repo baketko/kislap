@@ -137,6 +137,57 @@ class IncrementalKislap:
         """Cached positions per layer (local layers are bounded)."""
         return [len(keys) for keys in self._keys]
 
+    def truncate(self, position: int) -> int:
+        """Drop every cache entry at or after ``position``; return the count.
+
+        The primitive speculative decoding needs: after verifying N draft
+        tokens in one pass and accepting only k of them, the cache must be
+        rolled back to ``length - (N - k)`` — otherwise the rejected tokens
+        stay in the context and the next pass attends to tokens the model
+        never actually committed.
+
+        **It cannot roll back past the retained window.** Local layers trim
+        their front as ``advance`` goes, so a layer whose ``offset`` is 4 has
+        already *discarded* positions 0-3: emptying it would give the next
+        pass a *shorter context* than a straight advance to the same length
+        would have, and the logits would silently disagree with the
+        non-speculative path. Rather than allow that divergence,
+        :class:`ContextLengthError` names the earliest position this cache can
+        still return to. Callers must keep the lookahead inside it (for Nano,
+        2048 — a speculative window of 4-8 is nowhere near it).
+        """
+        position = int(position)
+        if position < 0:
+            raise ValueError("truncate() needs a non-negative position")
+        if position >= self._length:
+            return 0
+        earliest = min(self._offset) if self.cfg.n_layers else 0
+        if position < earliest:
+            raise ContextLengthError(
+                f"cannot truncate to {position}: this cache retains positions "
+                f"{earliest}..{self._length - 1} (local layers already trimmed "
+                f"their front). Rolling back further would silently shorten the "
+                f"context and diverge from the non-speculative path."
+            )
+        dropped = 0
+        for layer_idx in range(self.cfg.n_layers):
+            keys = self._keys[layer_idx]
+            values = self._values[layer_idx]
+            keep = position - self._offset[layer_idx]
+            if keep <= 0:
+                # Nothing survived: this layer's window starts at ``position``.
+                dropped += len(keys)
+                del keys[:]
+                del values[:]
+                self._offset[layer_idx] = position
+                continue
+            if keep < len(keys):
+                dropped += len(keys) - keep
+                del keys[keep:]
+                del values[keep:]
+        self._length = position
+        return dropped
+
     def cache_bytes(self, dtype_bytes: int = 2) -> int:
         """Approximate size of the K/V cache at ``dtype_bytes`` per value.
 
