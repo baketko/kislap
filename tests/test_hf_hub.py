@@ -32,6 +32,7 @@ class _Handler(BaseHTTPRequestHandler):
     lfs_threshold = 1024
     head = PARENT
     conflicts_left = 0
+    stale_left = 0
 
     def log_message(self, *args):
         return
@@ -125,6 +126,12 @@ class _Handler(BaseHTTPRequestHandler):
             ]
             return self._json({"objects": objects})
         if "/commit/" in self.path:
+            if type(self).stale_left > 0:
+                type(self).stale_left -= 1
+                type(self).head = os.urandom(20).hex()
+                return self._json(
+                    {"error": "The branch was updated since you opened this "
+                              "page. Please refresh and try again."}, 412)
             if type(self).conflicts_left > 0:
                 type(self).conflicts_left -= 1
                 return self._json(
@@ -192,6 +199,7 @@ class TestHfHub(unittest.TestCase):
         _Handler.lfs_threshold = 1024
         _Handler.head = PARENT
         _Handler.conflicts_left = 0
+        _Handler.stale_left = 0
         self.hub = HfHub(token=TOKEN, endpoint=self.base, timeout=10)
 
     # ---- basics ---------------------------------------------------------
@@ -345,6 +353,19 @@ class TestHfHub(unittest.TestCase):
                     max_retries=2, retry_base_delay=0.01)
         with self.assertRaises(HfHubError):
             hub.upload_file("caasiyatnilab/thing", "a.txt", b"hi")
+
+    def test_stale_parent_is_reread_not_replayed(self):
+        # A 412 means the branch moved; replaying the same body 412s again,
+        # so the retry has to re-read the head and rebuild the header.
+        _Handler.stale_left = 2
+        hub = HfHub(token=TOKEN, endpoint=self.base, timeout=10,
+                    max_retries=4, retry_base_delay=0.01)
+        self.assertTrue(hub.upload_file("caasiyatnilab/thing", "a.txt", b"hi")
+                        .get("success"))
+        commit = [c for c in _Handler.captured if "/commit/" in c["path"]][-1]
+        header = json.loads(commit["body"].decode().splitlines()[0])["value"]
+        self.assertEqual(header["parentCommit"], _Handler.head)
+        self.assertEqual(_Handler.stale_left, 0)
 
     # ---- parentCommit (P2) ---------------------------------------------
 

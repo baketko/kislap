@@ -481,20 +481,44 @@ class HfHub:
         revision: str = "main",
         summary: str = "",
     ) -> Dict[str, Any]:
-        """Commit pre-built operations as NDJSON, against an explicit parent."""
-        header: Dict[str, Any] = {"summary": summary or "kislap: update", "description": ""}
-        parent = self.parent_commit(repo_id, repo_type=repo_type, revision=revision)
-        if parent:
-            header["parentCommit"] = parent
-        lines = [json.dumps({"key": "header", "value": header})]
-        lines.extend(json.dumps(op) for op in operations)
-        body = ("\n".join(lines) + "\n").encode("utf-8")
-        return self._request(
-            "POST",
-            f"/api/{_plural(repo_type)}/{self._canonical(repo_id)}/commit/{revision}",
-            data=body,
-            content_type="application/x-ndjson",
-        )
+        """Commit pre-built operations as NDJSON, against an explicit parent.
+
+        The parent is read, then named, so a concurrent writer is detected
+        instead of silently overwritten. The Hub answers 412 when that parent
+        moved, which is exactly what happens when seven corpus jobs commit
+        into one repo: the fix is to re-read the parent and rebuild the
+        header, not to retry the identical body (it would 412 forever).
+        """
+        attempts = max(1, self.max_retries)
+        delay = self.retry_base_delay
+        last: Optional[HfHubError] = None
+        for attempt in range(attempts):
+            header: Dict[str, Any] = {
+                "summary": summary or "kislap: update",
+                "description": "",
+            }
+            parent = self.parent_commit(repo_id, repo_type=repo_type, revision=revision)
+            if parent:
+                header["parentCommit"] = parent
+            lines = [json.dumps({"key": "header", "value": header})]
+            lines.extend(json.dumps(op) for op in operations)
+            body = ("\n".join(lines) + "\n").encode("utf-8")
+            try:
+                return self._request(
+                    "POST",
+                    f"/api/{_plural(repo_type)}/{self._canonical(repo_id)}"
+                    f"/commit/{revision}",
+                    data=body,
+                    content_type="application/x-ndjson",
+                )
+            except HfHubError as e:
+                if "HTTP 412" not in str(e):
+                    raise
+                last = e
+            if attempt + 1 < attempts:
+                time.sleep(delay * (0.5 + random.random()))
+                delay = min(delay * 2.0, 10.0)
+        raise last or HfHubError("commit failed")
 
     def _upload_source(
         self,
