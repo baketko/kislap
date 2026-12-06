@@ -18,8 +18,11 @@
 #   start-up on this machine.
 # - **Tokenizer SHA pinning** (like the parity kernel): a silently updated
 #   Hub file must not poison a multi-hour corpus build.
-# - FineWeb2-HQ-Plus (top-10% quality per language via an XLM-R classifier)
-#   joins the Filipino side as the quality tier.
+# - **FineWeb2-HQ-Plus** (top-10% quality per language via an XLM-R
+#   classifier) joins the Filipino side as the quality tier.
+# - **Horizontal slicing** (2026-12-06): KISLAP_JOB_INDEX/KISLAP_JOB_COUNT
+#   split the build by *source* round-robin — disjoint, same mixture, no
+#   over-read. See the comment above JOB_INDEX for why not byte ranges.
 #
 # Requires the kislap.data.corpus bundle:
 #   python3 scripts/kaggle_run.py pilot_data --bundle kislap/data/corpus.py
@@ -41,7 +44,13 @@ except ImportError:
     import numpy as np
     from tokenizers import Tokenizer
 
-from kislap.data.corpus import NGRAM, ShingleSet, WeightedInterleaver, resolve_quotas
+from kislap.data.corpus import (
+    NGRAM,
+    ShingleSet,
+    WeightedInterleaver,
+    resolve_quotas,
+    slice_mix,
+)
 
 try:
     # One source of truth for the pinned artifact (audit 14, "Tokenizer
@@ -60,10 +69,33 @@ TOKENIZER_URL = os.environ.get(
 # against a different vocabulary than every downstream gate expects is the
 # A32 failure class at maximum cost.
 TOKENIZER_SHA256 = os.environ.get("KISLAP_TOKENIZER_SHA", _CONFIG_TOKENIZER_SHA)
-WORKDIR = "/kaggle/working"
-SHARD_TOKENS = 100_000_000  # ~200 MB per shard (uint16)
+WORKDIR = os.environ.get("KISLAP_WORKDIR", "/kaggle/working")
+SHARD_TOKENS = int(os.environ.get("KISLAP_SHARD_TOKENS", "100000000"))  # ~200 MB
 TARGET_TOKENS = int(os.environ.get("KISLAP_TARGET_TOKENS", "1000000000"))
 VAL_TOKENS = int(os.environ.get("KISLAP_VAL_TOKENS", "5000000"))
+# ---- horizontal slicing ---------------------------------------------------
+#
+# One runner cannot use a whole GPU box's worth of bandwidth, and a 4B-token
+# build is a multi-hour download. So the build is split across runners by
+# **source**, round-robin: job ``j`` of ``n`` handles ``MIX[j::n]``. Two
+# properties follow from that, and both are the point:
+#
+#   * **no overlap.** Every source belongs to exactly one job, so no document
+#     is tokenized twice and no document is skipped. (Byte-range slicing of a
+#     sequential stream cannot do this: job j has to download everything
+#     before its start offset, so n jobs over-read the corpus (n-1)/2 times.)
+#   * **same mixture.** A job's quota is its sources' share of the global
+#     target, so the union of all jobs reproduces MIX exactly.
+#
+# Per-source shards are safe for training because ``ShardLoader`` draws a
+# *uniformly random shard* per window — the mixture a batch sees is the shard
+# count mix, which is the token mix. (The audit's "shard order" risk is about
+# a sequential reader, which this loader never is.)
+JOB_INDEX = int(os.environ.get("KISLAP_JOB_INDEX", "0"))
+JOB_COUNT = int(os.environ.get("KISLAP_JOB_COUNT", "1"))
+#: Shard filename prefix. One job keeps the historical names; a sliced build
+#: tags every file with its job so a merged upload directory cannot collide.
+SHARD_PREFIX = "" if JOB_COUNT == 1 else f"j{JOB_INDEX}_"
 # A source that delivers less than this fraction of its quota is treated as
 # broken (renamed, gated, truncated) and fails the kernel.
 MIN_SOURCE_RATIO = float(os.environ.get("KISLAP_MIN_SOURCE_RATIO", "0.5"))
@@ -195,7 +227,12 @@ def main() -> int:
     import random
 
     t0 = time.monotonic()
-    log(event="start", target_tokens=TARGET_TOKENS, val_tokens=VAL_TOKENS,
+    mix, target_tokens, val_tokens = slice_mix(
+        MIX, JOB_INDEX, JOB_COUNT, TARGET_TOKENS, VAL_TOKENS
+    )
+    log(event="start", target_tokens=target_tokens, val_tokens=val_tokens,
+        job_index=JOB_INDEX, job_count=JOB_COUNT,
+        sources=[m[1] for m in mix],
         tokenizer_url=TOKENIZER_URL, seed=SEED)
 
     tok_path = os.path.join(WORKDIR, "tokenizer.json")
@@ -230,7 +267,7 @@ def main() -> int:
         return any(int(h) in eval_hash_set
                    for h in _np_shingle_hashes(ids).tolist())
 
-    quotas = resolve_quotas(MIX, TARGET_TOKENS, VAL_TOKENS)
+    quotas = resolve_quotas(mix, target_tokens, val_tokens)
     eos_id = tok.token_to_id("<|eos|>")
 
     sources = []
@@ -259,7 +296,7 @@ def main() -> int:
         nonlocal shard_idx, buf, written_tokens
         if not buf:
             return
-        path = os.path.join(WORKDIR, f"train_{shard_idx:05d}.bin")
+        path = os.path.join(WORKDIR, f"train_{SHARD_PREFIX}{shard_idx:05d}.bin")
         with open(path, "wb") as f:
             buf.tofile(f)
         shard_counts.append(len(buf))
@@ -358,10 +395,11 @@ def main() -> int:
     flush_shard()
     val_dir = os.path.join(WORKDIR, "val")
     os.makedirs(val_dir, exist_ok=True)
-    val_path = os.path.join(val_dir, "val_00000.bin")
+    val_path = os.path.join(val_dir, f"val_{SHARD_PREFIX}00000.bin")
     with open(val_path, "wb") as f:
         val_buf.tofile(f)
-    log(event="val_shard", path="val/val_00000.bin", tokens=len(val_buf))
+    log(event="val_shard", path=f"val/val_{SHARD_PREFIX}00000.bin",
+        tokens=len(val_buf))
 
     total_contaminated = 0
     for src in sources:
@@ -379,7 +417,10 @@ def main() -> int:
         "tokenizer_url": TOKENIZER_URL,
         "tokenizer_sha256": sha,
         "vocab_size": vocab,
-        "target_tokens": TARGET_TOKENS,
+        "target_tokens": target_tokens,
+        "global_target_tokens": TARGET_TOKENS,
+        "job_index": JOB_INDEX,
+        "job_count": JOB_COUNT,
         "written_tokens": written_tokens,
         "val_tokens": len(val_buf),
         "shards": shard_counts,
@@ -394,8 +435,16 @@ def main() -> int:
         ],
         "elapsed_s": round(time.monotonic() - t0, 1),
     }
+    # ``meta.json`` is the contract every downstream tool reads (the pilot
+    # trainer's vocab hint, the bench), so it is always written. A sliced
+    # build also writes an unambiguous per-job file, so that merging the
+    # slices into one directory does not let one job's meta stand in for all.
     with open(os.path.join(WORKDIR, "meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
+    if JOB_COUNT > 1:
+        with open(os.path.join(WORKDIR, f"meta_j{JOB_INDEX}.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
     log(event="done", written_tokens=written_tokens, shards=len(shard_counts),
         val_tokens=len(val_buf), decontaminated_docs=total_contaminated)
     return 0

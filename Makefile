@@ -3,7 +3,7 @@
 
 PY ?= python3
 
-.PHONY: help check test lint smoke selftest selftest-cpu tokenizers kernels clean
+.PHONY: help check test lint smoke selftest selftest-cpu tokenizers kernels clean tpu-probe tokenize
 
 help:
 	@echo "make check        # compileall + pyflakes + unit tests + smoke (the gate)"
@@ -12,6 +12,8 @@ help:
 	@echo "make selftest-cpu # FREE: validate the selftest suite on Kaggle CPU (no GPU quota)"
 	@echo "make selftest     # push the GPU self-test kernel (ONLY after selftest-cpu is green)"
 	@echo "make tokenizers   # publish tokenizer JSONs to HF (needs vault creds)"
+	@echo "make tpu-probe    # 2h TPU spike: is XLA faster than 2xT4? (decision, not a port)"
+	@echo "make tokenize     # one corpus slice (JOB=i COUNT=n); free Kaggle CPU session"
 	@echo "make kernels      # list kernel folders"
 
 check:
@@ -47,6 +49,25 @@ tokenizers:
 	    artifacts/kaggle-kislap-tokenizer-bakeoff/output/$$f.json \
 	    --path-in-repo $$f.json --public; \
 	done
+
+# The TPU pool is a *separate* quota from the GPU one (20 h/week vs 30), so
+# this probe costs the GPU budget nothing. It answers one question — is XLA
+# faster than the measured 2xT4 anchor (~13.7k tok/s)? — and the kernel prints
+# the verdict itself. Do not port anything before this number exists.
+tpu-probe:
+	$(PY) scripts/kaggle_run.py tpu_probe --tpu \
+	  --bundle kislap/config.py,kislap/train/model_torch.py \
+	  --timeout-min 90
+
+# One corpus slice. The build is split by source: JOB=i, COUNT=n. With no
+# JOB/COUNT it is the historical single-kernel whole build.
+#   make tokenize TOKENS=4000000000 COUNT=7 JOB=3
+tokenize:
+	$(PY) scripts/kaggle_run.py pilot_data \
+	  --bundle kislap/data/corpus.py \
+	  --env KISLAP_TARGET_TOKENS=$(or $(TOKENS),4000000000) \
+	  $(if $(COUNT),--env KISLAP_JOB_COUNT=$(COUNT) --env KISLAP_JOB_INDEX=$(or $(JOB),0),) \
+	  --timeout-min 720
 
 kernels:
 	@ls -1 kislap/train/kernels

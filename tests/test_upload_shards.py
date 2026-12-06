@@ -1,0 +1,124 @@
+"""Tests for scripts/upload_shards.py — the corpus-slice uploader.
+
+No network here: the Hub client is exercised elsewhere (tests/test_hf_hub.py).
+What matters locally is the part that can silently corrupt a multi-gigabyte
+build: which files are payload, which are holdout, what the manifest claims,
+and that an empty directory is an error rather than a green no-op.
+"""
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import sys
+import unittest
+from contextlib import redirect_stdout
+
+from kislap.testkit import clean_tmp, make_tmp
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _load():
+    path = os.path.join(ROOT, "scripts", "upload_shards.py")
+    spec = importlib.util.spec_from_file_location("upload_shards", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["upload_shards"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+upload_shards = _load()
+
+
+def _write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(data)
+
+
+class TestManifestInputs(unittest.TestCase):
+    def setUp(self):
+        self.tmp = make_tmp()
+
+    def tearDown(self):
+        clean_tmp(self.tmp)
+
+    def test_sha256_matches_hashlib(self):
+        path = os.path.join(self.tmp, "a.bin")
+        _write(path, b"kislap" * 1000)
+        self.assertEqual(upload_shards.sha256_file(path),
+                         hashlib.sha256(b"kislap" * 1000).hexdigest())
+
+    def test_sha256_is_independent_of_chunk_size(self):
+        # A wrong chunk boundary would still hash *something*, so the test
+        # pins the boundary behaviour rather than trusting it.
+        path = os.path.join(self.tmp, "b.bin")
+        data = bytes(range(256)) * 40
+        _write(path, data)
+        expected = hashlib.sha256(data).hexdigest()
+        for chunk in (1, 7, 4096, 1 << 20):
+            self.assertEqual(upload_shards.sha256_file(path, chunk=chunk), expected)
+
+    def test_collect_separates_the_holdout_from_train(self):
+        _write(os.path.join(self.tmp, "train_j0_00000.bin"), b"\x01\x00" * 8)
+        _write(os.path.join(self.tmp, "train_j0_00001.bin"), b"\x02\x00" * 4)
+        _write(os.path.join(self.tmp, "val", "val_j0_00000.bin"), b"\x03\x00" * 2)
+        _write(os.path.join(self.tmp, "meta.json"), b"{}")
+        train, val = upload_shards.collect(upload_shards.Path(self.tmp))
+        self.assertEqual([p.name for p in train],
+                         ["train_j0_00000.bin", "train_j0_00001.bin"])
+        self.assertEqual([p.name for p in val], ["val_j0_00000.bin"])
+
+    def test_dry_run_reports_the_mixture_and_uploads_nothing(self):
+        _write(os.path.join(self.tmp, "train_j3_00000.bin"), b"\x00\x00" * 10)
+        _write(os.path.join(self.tmp, "val", "val_j3_00000.bin"), b"\x00\x00" * 4)
+        _write(os.path.join(self.tmp, "meta.json"), json.dumps(
+            {"job_index": 3, "job_count": 7, "tokenizer_sha256": "ab",
+             "vocab_size": 32000}).encode())
+        out = io.StringIO()
+        argv = sys.argv
+        sys.argv = ["upload_shards.py", self.tmp, "--repo", "o/n", "--dry-run"]
+        try:
+            with redirect_stdout(out):
+                code = upload_shards.main()
+        finally:
+            sys.argv = argv
+        self.assertEqual(code, 0)
+        report = json.loads(out.getvalue().split("dry run")[0])
+        self.assertEqual(report["shards"], 1)
+        self.assertEqual(report["train_tokens"], 10)
+        self.assertEqual(report["val_tokens"], 4)
+        self.assertEqual(report["job_index"], 3)
+        self.assertEqual(report["job_count"], 7)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "manifest.json")))
+
+    def test_an_empty_directory_is_an_error(self):
+        # The "the build silently produced nothing" failure class: it must
+        # not return success, because the caller would then believe a slice
+        # exists.
+        out = io.StringIO()
+        argv = sys.argv
+        sys.argv = ["upload_shards.py", self.tmp, "--repo", "o/n", "--dry-run"]
+        try:
+            with redirect_stdout(out):
+                code = upload_shards.main()
+        finally:
+            sys.argv = argv
+        self.assertEqual(code, 2)
+        self.assertIn("no train *.bin", out.getvalue())
+
+    def test_a_val_only_directory_is_also_empty(self):
+        _write(os.path.join(self.tmp, "val", "val_00000.bin"), b"\x00\x00")
+        argv = sys.argv
+        sys.argv = ["upload_shards.py", self.tmp, "--repo", "o/n", "--dry-run"]
+        try:
+            with redirect_stdout(io.StringIO()):
+                code = upload_shards.main()
+        finally:
+            sys.argv = argv
+        self.assertEqual(code, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

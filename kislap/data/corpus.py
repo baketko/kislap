@@ -114,6 +114,57 @@ def resolve_quotas(
     return quotas
 
 
+def slice_mix(
+    mix: Sequence[Tuple[str, str, "str | None", float]],
+    job_index: int,
+    job_count: int,
+    target_tokens: int,
+    val_tokens: int,
+):
+    """The slice of ``mix`` that job ``job_index`` of ``job_count`` owns.
+
+    Round-robin by **source**: job ``j`` takes ``mix[j::n]``. Two properties
+    follow, and both are the point of slicing this way rather than by byte
+    range:
+
+    * **disjoint** — each source belongs to exactly one job, so no document is
+      tokenized twice and none is skipped. A byte-range split of a sequential
+      stream cannot do this: job ``j`` must download everything before its
+      start offset, so ``n`` jobs over-read the corpus ``(n-1)/2`` times.
+    * **same mixture** — a job's targets are its sources' share of the global
+      target, so the union of all jobs reproduces the global ``mix`` exactly.
+
+    Returns ``(sub_mix, sub_target, sub_val)`` where ``sub_mix``'s shares sum
+    to 1.0 so the unchanged :func:`resolve_quotas` still validates them.
+
+    Refusing is deliberate: a job that owns nothing would silently build zero
+    shards, which is the "a language disappeared and the run still reported a
+    number" failure class.
+    """
+    if job_count < 1:
+        raise ValueError(f"job_count must be >= 1, got {job_count}")
+    if not 0 <= job_index < job_count:
+        raise ValueError(f"job_index must be in [0, {job_count}), got {job_index}")
+    if job_count > len(mix):
+        raise ValueError(
+            f"job_count={job_count} exceeds the {len(mix)} sources in the mix: "
+            "the extra jobs would own nothing and build nothing"
+        )
+    chosen = [(g, d, c, s) for i, (g, d, c, s) in enumerate(mix)
+              if i % job_count == job_index]
+    share_sum = sum(m[3] for m in chosen)
+    scaled = [[g, d, c, s / share_sum] for g, d, c, s in chosen]
+    # Division leaves float dust. Hand the residue to the last source so the
+    # sum is exactly 1.0 and resolve_quotas' check is satisfied by
+    # construction rather than by luck.
+    scaled[-1][3] = 1.0 - sum(m[3] for m in scaled[:-1])
+    return (
+        [tuple(m) for m in scaled],
+        max(1, int(round(target_tokens * share_sum))),
+        max(1, int(round(val_tokens * share_sum))),
+    )
+
+
 class WeightedInterleaver:
     """Picks the next source to draw from, weighted by remaining quota.
 

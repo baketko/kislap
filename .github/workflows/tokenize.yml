@@ -1,0 +1,119 @@
+# Tokenize the corpus on GitHub-hosted runners — free, and the only part of
+# the pipeline that is embarrassingly parallel.
+#
+# Why here and not on Kaggle: tokenization needs no GPU, so spending GPU
+# quota on it is the one clearly wrong trade. GitHub Actions gives a public
+# repo unlimited minutes on 4-vCPU / 16 GB runners with 20 concurrent jobs;
+# Kaggle CPU (12 h/session, no quota) stays as the fallback and as the
+# environment where `datasets` streaming is already proven.
+#
+# The split is by **source**, not by byte range: job j of n owns MIX[j::n],
+# so the union of all jobs is the exact mixture with no document tokenized
+# twice and none skipped (see kislap/data/corpus.py::slice_mix). A byte-range
+# split would over-read the corpus (n-1)/2 times, because a sequential stream
+# has to be downloaded to be skipped.
+#
+# One consequence worth stating: each job's shards hold a single source. That
+# is safe because ShardLoader draws a *uniformly random shard* per training
+# window, so a batch sees the shard-count mix, which is the token mix.
+name: tokenize
+
+on:
+  workflow_dispatch:
+    inputs:
+      total_tokens:
+        description: "global token target (uint16 tokens across ALL slices)"
+        default: "4000000000"
+      shard_tokens:
+        description: "tokens per .bin shard (100M ≈ 200 MB)"
+        default: "100000000"
+      repo:
+        description: "HF dataset repo to upload the slices to"
+        default: "Caasiyatnilab/kislap-corpus"
+
+concurrency:
+  group: tokenize
+  cancel-in-progress: false
+
+jobs:
+  # Read MIX out of the kernel with `ast` instead of importing it: importing
+  # would pull numpy/tokenizers/datasets into the planning job for no reason,
+  # and the matrix must match the file exactly or a source silently vanishes.
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.mix.outputs.matrix }}
+      count: ${{ steps.mix.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: mix
+        shell: bash
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import ast, json
+          source = open("kislap/train/kernels/pilot_data/prepare.py", encoding="utf-8").read()
+          tree = ast.parse(source)
+          node = next(
+              n for n in tree.body
+              if isinstance(n, ast.Assign)
+              and any(getattr(t, "id", "") == "MIX" for t in n.targets)
+          )
+          n = len(ast.literal_eval(node.value))
+          print(f"count={n}")
+          print("matrix=" + json.dumps({"job": list(range(n))}).replace(" ", ""))
+          PY
+
+  tokenize:
+    needs: plan
+    runs-on: ubuntu-latest
+    # GitHub's hard ceiling is 6 h; leave room for the upload.
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -q "datasets>=3" "tokenizers>=0.20" numpy
+
+      - name: tokenize slice ${{ matrix.job }} of ${{ needs.plan.outputs.count }}
+        env:
+          # The kernel imports kislap.data.corpus; running a file puts its own
+          # directory on sys.path, not the repo root.
+          PYTHONPATH: ${{ github.workspace }}
+          KISLAP_WORKDIR: ${{ github.workspace }}/out
+          KISLAP_TARGET_TOKENS: ${{ inputs.total_tokens }}
+          KISLAP_SHARD_TOKENS: ${{ inputs.shard_tokens }}
+          KISLAP_JOB_INDEX: ${{ matrix.job }}
+          KISLAP_JOB_COUNT: ${{ needs.plan.outputs.count }}
+          # Different per-job seed only affects the buffer shuffle order, not
+          # which documents the slice owns.
+          KISLAP_SEED: "1337"
+        run: python kislap/train/kernels/pilot_data/prepare.py
+
+      - name: upload slice
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          if [ -z "$HF_TOKEN" ]; then
+            echo "::error::no HF_TOKEN secret; the slice was built but not uploaded"
+            exit 1
+          fi
+          python scripts/upload_shards.py out \
+            --repo "${{ inputs.repo }}" \
+            --prefix "slices/j${{ matrix.job }}"
+
+      - name: keep the log even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-j${{ matrix.job }}
+          path: |
+            out/meta*.json
+          if-no-files-found: warn
+          retention-days: 7
