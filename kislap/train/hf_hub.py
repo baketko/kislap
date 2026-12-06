@@ -43,7 +43,7 @@ import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 DEFAULT_ENDPOINT = "https://huggingface.co"
 
@@ -542,6 +542,53 @@ class HfHub:
             repo_type=repo_type,
             revision=revision,
             summary=commit_summary or f"kislap: add {source.repo_path}",
+        )
+
+    def upload_paths(
+        self,
+        repo_id: str,
+        items: Sequence[Tuple[str, str]],
+        *,
+        repo_type: str = "model",
+        revision: str = "main",
+        commit_summary: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Commit many files from disk as **one** commit (``(local, repo_path)``).
+
+        The Hub rate-limits *commit creation* (128 per repo per hour, answered
+        as HTTP 429), not bytes. A slice is a handful of files — one train
+        shard per 200 MB, plus ``val/``, ``meta.json`` and ``manifest.json`` —
+        and uploading them one commit at a time spent nine commits per job.
+        The 4 B build ran the repo out of commits mid-matrix and every
+        remaining job died on 429 with its shard already built. Batching makes
+        a slice one atomic commit, which is also a stronger version of the
+        "manifest last" rule: the manifest is present only if its payload was.
+        """
+        if not items:
+            raise HfHubError("upload_paths needs at least one file")
+        sources: List[_Source] = []
+        for local_path, repo_path in items:
+            if not os.path.exists(local_path):
+                raise HfHubError(f"no such file: {local_path}")
+            source = PathSource(local_path)
+            source.repo_path = repo_path
+            sources.append(source)
+        modes = self.preupload(repo_id, sources, repo_type=repo_type, revision=revision)
+        operations: List[Dict[str, Any]] = []
+        for source in sources:
+            mode = modes.get(source.repo_path, "regular")
+            if mode == "lfs":
+                operations.append(
+                    self._lfs_operation(source, repo_id, repo_type, revision)
+                )
+            else:
+                operations.append(self._inline_operation(source))
+        return self.commit(
+            repo_id,
+            operations,
+            repo_type=repo_type,
+            revision=revision,
+            summary=commit_summary or f"kislap: add {len(sources)} files",
         )
 
     def upload_file(

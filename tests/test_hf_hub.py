@@ -8,6 +8,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import tempfile
 import threading
 import unittest
@@ -318,6 +319,63 @@ class TestHfHub(unittest.TestCase):
     def test_upload_path_rejects_a_missing_file(self):
         with self.assertRaises(HfHubError):
             self.hub.upload_path("caasiyatnilab/thing", "/nonexistent/x.bin")
+
+    def test_upload_paths_makes_one_commit_for_many_files(self):
+        # The Hub limits commit *creation* (HTTP 429, 128 per repo per hour),
+        # not files. Nine files committed one at a time spent nine of those;
+        # the 4 B build died when the seven-job matrix ran the repo out.
+        tmp = tempfile.mkdtemp()
+        try:
+            files = []
+            for i in range(3):
+                path = os.path.join(tmp, f"train_0000{i}.bin")
+                with open(path, "wb") as fh:
+                    fh.write(b"k" * 8)
+                files.append((path, f"j0/train_0000{i}.bin"))
+            self.hub.upload_paths("caasiyatnilab/thing", files,
+                                  repo_type="dataset", commit_summary="slice j0")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        commits = [c for c in _Handler.captured if "/commit/" in c["path"]]
+        self.assertEqual(len(commits), 1)
+        lines = [json.loads(l) for l in
+                 commits[0]["body"].decode("utf-8").splitlines() if l.strip()]
+        self.assertEqual([l["value"]["path"] for l in lines[1:]],
+                         [p for _, p in files])
+        self.assertIn("/api/datasets/Caasiyatnilab/thing/commit/main",
+                      commits[0]["path"])
+
+    def test_upload_paths_streams_the_large_ones_and_inlines_the_small(self):
+        _Handler.lfs_threshold = 10
+        tmp = tempfile.mkdtemp()
+        try:
+            big = os.path.join(tmp, "train_00000.bin")
+            small = os.path.join(tmp, "manifest.json")
+            with open(big, "wb") as fh:
+                fh.write(b"z" * 5000)
+            with open(small, "wb") as fh:
+                fh.write(b'{"a":1}')
+            self.hub.upload_paths(
+                "caasiyatnilab/thing",
+                [(big, "j0/train_00000.bin"), (small, "j0/manifest.json")],
+                repo_type="dataset",
+            )
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        commits = [c for c in _Handler.captured if "/commit/" in c["path"]]
+        self.assertEqual(len(commits), 1)
+        lines = [json.loads(l) for l in
+                 commits[0]["body"].decode("utf-8").splitlines() if l.strip()]
+        # Mixed modes in one body: the 5 KB shard goes through LFS, the
+        # manifest — which must never travel separately — stays inline.
+        self.assertEqual([l["key"] for l in lines], ["header", "lfsFile", "file"])
+        puts = [c for c in _Handler.captured if c["path"].startswith("/storage/")]
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0]["body"], b"z" * 5000)
+
+    def test_upload_paths_rejects_an_empty_list(self):
+        with self.assertRaises(HfHubError):
+            self.hub.upload_paths("caasiyatnilab/thing", [])
 
     def test_lfs_batch_uses_the_media_type(self):
         _Handler.lfs_threshold = 0

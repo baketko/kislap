@@ -10,7 +10,11 @@ half-finished build is never mistaken for a complete one.
 Why a manifest at all: a 200 MB uint16 shard is opaque. Without a recorded
 sha256 there is no way to tell a truncated download from a good one, and the
 training run would discover it as a silently short shard. The manifest is
-small, so it is uploaded last — its presence means the slice finished.
+small, so it is the **last entry of the single commit**: the hub applies the
+operations in order, so the manifest is present only if its payload is. One
+commit per slice also matters because the Hub rate-limits commit creation
+(HTTP 429, 128 per repo per hour); a per-file loop spent nine commits per job
+and the seven-job 4 B build exhausted that budget mid-matrix.
 
 Usage:
   python3 scripts/upload_shards.py <dir> --repo <owner/name> [--prefix slices/j0]
@@ -148,27 +152,28 @@ def main() -> int:
     def dest(rel: str) -> str:
         return f"{args.prefix.strip('/')}/{rel}".lstrip("/")
 
-    uploaded = 0
+    # The manifest is built before the upload (it describes the payload), but
+    # it is listed *last* so a reader that inspects the commit sees the slice
+    # completed only after its shards.
+    manifest_path = root / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    items = []
     for entry in entries:
         local = root / entry["path"]
         print(f"upload {entry['path']} ({entry['bytes'] / 1e6:.0f} MB)")
-        hub.upload_path(args.repo, str(local), repo_type=args.repo_type,
-                        path_in_repo=dest(entry["path"]),
-                        commit_summary=f"shard {entry['path']}")
-        uploaded += 1
-
-    # Metadata last: its presence is the "this slice completed" signal.
+        items.append((str(local), dest(entry["path"])))
     for name in sorted(p.name for p in root.glob("meta*.json")):
-        hub.upload_path(args.repo, str(root / name), repo_type=args.repo_type,
-                        path_in_repo=dest(name),
-                        commit_summary=f"meta {name}")
+        items.append((str(root / name), dest(name)))
+    items.append((str(manifest_path), dest("manifest.json")))
 
-    manifest_path = root / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    hub.upload_path(args.repo, str(manifest_path), repo_type=args.repo_type,
-                    path_in_repo=dest("manifest.json"),
-                    commit_summary="manifest (written last)")
-    print(f"uploaded {uploaded} shard(s) to {args.repo}/{dest('')}")
+    # One commit per slice. The Hub rate-limits commit *creation* (HTTP 429,
+    # 128 per repo per hour), and a per-file loop spent nine commits per job —
+    # enough to exhaust the budget of a seven-job run.
+    hub.upload_paths(args.repo, items, repo_type=args.repo_type,
+                     commit_summary=f"slice {args.prefix or '.'} "
+                                     f"({len(entries)} shard(s))")
+    print(f"uploaded {len(entries)} shard(s) to {args.repo}/{dest('')}")
     return 0
 
 

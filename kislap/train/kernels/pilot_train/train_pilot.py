@@ -4,6 +4,11 @@
 # kernel_sources) and trains the 53M pilot model with the bundled kislap
 # modules (kaggle_run.py --bundle ...).
 #
+# When nothing is attached, KISLAP_CORPUS_REPO names a Hub dataset whose
+# slices are fetched, verified against their manifests, and flattened into
+# one directory (kislap/train/hf_corpus.py) — that is the path for the 4B
+# corpus, which is too large to re-upload as a Kaggle dataset from a phone.
+#
 # Phase 1 (this version): short smoke run to validate the full loop on GPU.
 import glob
 import json
@@ -232,6 +237,21 @@ def main() -> int:
     config_json = os.environ.get("KISLAP_CONFIG_JSON")
     model_vocab = model_vocab_for(preset, config_json)
     print("model vocab:", model_vocab, flush=True)
+
+    if os.environ.get("KISLAP_CORPUS_REPO") and not discover_candidate_dirs(("/kaggle/input",)):
+        # The 4B-token corpus is 8 GB on the Hub. Fetch it only when no
+        # dataset is attached, so the attached-dataset path stays the fast
+        # one and a resumed session keeps the files it already verified.
+        try:
+            from kislap.train.hf_corpus import fetch_corpus
+            corpus_dir = os.environ.get("KISLAP_CORPUS_DIR",
+                                        "/kaggle/working/corpus")
+            fetch_corpus(os.environ["KISLAP_CORPUS_REPO"], corpus_dir,
+                         token=os.environ.get("HF_TOKEN"))
+            os.environ["KISLAP_DATA_DIR"] = corpus_dir
+        except Exception as e:  # noqa: BLE001 — a bad corpus must stop the run
+            print("corpus fetch error:", e, flush=True)
+            return 5
 
     data_dir, error = resolve_data_dir(model_vocab=model_vocab)
     if error or not data_dir:

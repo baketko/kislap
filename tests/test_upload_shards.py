@@ -13,6 +13,7 @@ import os
 import sys
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 
 from kislap.testkit import clean_tmp, make_tmp
 
@@ -118,6 +119,72 @@ class TestManifestInputs(unittest.TestCase):
         finally:
             sys.argv = argv
         self.assertEqual(code, 2)
+
+
+class TestUploadBatching(unittest.TestCase):
+    """The slice must cost **one** Hub commit, not one per file.
+
+    The Hub counts commit creation (HTTP 429 at 128 per repo per hour), and
+    the 4 B corpus build exhausted that with a per-file loop: seven jobs x
+    nine files. This pins the fix at the uploader, where the file list is
+    known.
+    """
+
+    def setUp(self):
+        self.tmp = make_tmp()
+
+    def tearDown(self):
+        clean_tmp(self.tmp)
+
+    def _run(self):
+        calls = {}
+
+        class _FakeHub:
+            def __init__(self, token):
+                calls["token"] = token
+
+            def create_repo(self, repo, *, repo_type="model", private=True):
+                calls["repo"] = (repo, repo_type, private)
+
+            def upload_paths(self, repo, items, **kwargs):
+                calls["items"] = list(items)
+                calls["kwargs"] = kwargs
+                return {"success": True}
+
+        argv, hub = sys.argv, upload_shards.HfHub
+        os.environ["HF_TOKEN"] = "hf_test"
+        sys.argv = ["upload_shards.py", self.tmp, "--repo", "o/n",
+                    "--prefix", "slices/j1"]
+        upload_shards.HfHub = _FakeHub
+        try:
+            with redirect_stdout(io.StringIO()):
+                code = upload_shards.main()
+        finally:
+            upload_shards.HfHub = hub
+            sys.argv = argv
+            os.environ.pop("HF_TOKEN", None)
+        return code, calls
+
+    def test_payload_meta_and_manifest_share_one_commit(self):
+        _write(os.path.join(self.tmp, "train_j1_00000.bin"), b"\x01\x00" * 5)
+        _write(os.path.join(self.tmp, "val", "val_j1_00000.bin"), b"\x02\x00" * 2)
+        _write(os.path.join(self.tmp, "meta.json"), b"{}")
+        code, calls = self._run()
+        self.assertEqual(code, 0)
+        self.assertEqual([p for _, p in calls["items"]],
+                         ["slices/j1/train_j1_00000.bin",
+                          "slices/j1/val/val_j1_00000.bin",
+                          "slices/j1/meta.json",
+                          "slices/j1/manifest.json"])
+        self.assertEqual(calls["kwargs"]["repo_type"], "dataset")
+        self.assertEqual(calls["repo"], ("o/n", "dataset", True))
+        # The manifest is written by the uploader, before the commit.
+        manifest = json.loads(
+            (Path(self.tmp) / "manifest.json").read_text())
+        self.assertEqual(manifest["train_tokens"], 5)
+        self.assertEqual(manifest["val_tokens"], 2)
+        self.assertEqual(manifest["prefix"], "slices/j1")
+
 
 
 if __name__ == "__main__":

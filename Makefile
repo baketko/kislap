@@ -43,6 +43,17 @@ selftest:
 	  --bundle kislap/config.py,kislap/model/reference.py,kislap/train/model_torch.py,kislap/train/pretrain.py,kislap/train/kv_cache.py \
 	  --timeout-min 90
 
+# Train the pilot on Kaggle. `make pilot CORPUS=Caasiyatnilab/kislap-corpus`
+# fetches the sliced corpus from the Hub when no dataset is attached; the
+# Hub modules are bundled either way, because a resumed session that has the
+# files already just skips the download.
+pilot:
+	$(PY) scripts/kaggle_run.py pilot_train --gpu \
+	  --bundle kislap/config.py,kislap/model/reference.py,kislap/train/model_torch.py,kislap/train/pretrain.py,kislap/train/kv_cache.py,kislap/train/hf_hub.py,kislap/train/hf_corpus.py \
+	  $(if $(CORPUS),--env KISLAP_CORPUS_REPO=$(CORPUS),) \
+	  $(if $(STEPS),--env KISLAP_STEPS=$(STEPS),) \
+	  --timeout-min 540
+
 tokenizers:
 	@for f in bpe32k bpe48k bpe64k bpe48k_nopretok; do \
 	  $(PY) scripts/hf_publish.py caasiyatnilab/kislap-tokenizers \
