@@ -44,14 +44,42 @@ import datasets  # noqa: E402
 
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers  # noqa: E402
 
-SPECIALS = [
-    "<|pad|>", "<|bos|>", "<|eos|>", "<|unk|>",
-    "<|system|>", "<|user|>", "<|assistant|>",
-    "<|think|>", "</|think|>",
-    "<|tool_call|>", "<|tool_result|>",
-    "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>",
-    "<|memory|>",
-]
+# The special tokens the tokenizer bakes in. This list is NOT written here
+# twice: it is imported from the one source of truth, ``kislap.config``.
+#
+# The previous version of this file carried its own copy of the list, and the
+# two drifted — ``config.SPECIAL_TOKENS`` grew ``<|plan|>``/``<|patch|>``
+# while the baked artifact kept 15 tokens ending at ``<|memory|>``. A
+# checkpoint trained on one vocabulary and served with another is a silent
+# corruption, so the list has exactly one home (audit 14, "Tokenizer
+# desync").
+#
+# The kernel is bundled with the project modules by ``scripts/kaggle_run.py
+# --bundle``, so ``kislap.config`` is importable here. If it is not (a
+# standalone run of this file), the fallback below keeps the kernel working
+# with the list that produced the *shipped* artifact — and the mismatch is
+# loud rather than silent.
+#
+# NOTE: this bakes the 15 tokens of the published artifact. The four
+# ``<|plan|>``/``<|patch|>`` dialect markers are deliberately NOT here: a
+# vocabulary bump changes the embedding table and invalidates every
+# checkpoint trained against the current vocabulary (ADR 0010). Adding them
+# is a separate, deliberate bake — not a side effect of this one.
+try:
+    from kislap.config import SPECIAL_TOKENS as _CONFIG_SPECIALS
+
+    SPECIALS = list(_CONFIG_SPECIALS.values())
+except ImportError:  # pragma: no cover — standalone kernel run
+    SPECIALS = [
+        "<|pad|>", "<|bos|>", "<|eos|>", "<|unk|>",
+        "<|system|>", "<|user|>", "<|assistant|>",
+        "<|think|>", "</|think|>",
+        "<|tool_call|>", "<|tool_result|>",
+        "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>",
+        "<|memory|>",
+    ]
+    print("WARNING: kislap.config not importable; using the fallback special "
+          "token list, which may differ from the shipped config", flush=True)
 
 # Core Filipino function words whose single-token coverage decides how
 # expensive Filipino text is (audit track 12 §3: 26% more tokens than

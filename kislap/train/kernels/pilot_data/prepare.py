@@ -43,6 +43,15 @@ except ImportError:
 
 from kislap.data.corpus import NGRAM, ShingleSet, WeightedInterleaver, resolve_quotas
 
+try:
+    # One source of truth for the pinned artifact (audit 14, "Tokenizer
+    # desync"): the same sha the tokenizer-parity kernel checks and the
+    # same one the local parity fixture records.
+    from kislap.config import TOKENIZER_SHA256 as _CONFIG_TOKENIZER_SHA
+except ImportError:  # pragma: no cover — standalone kernel run
+    _CONFIG_TOKENIZER_SHA = (
+        "5e8267ac007fd2d42e502a2e719bea2e9c0019d50dbcdfa3b919689e2da7bdf2")
+
 TOKENIZER_URL = os.environ.get(
     "KISLAP_TOKENIZER_URL",
     "https://huggingface.co/Caasiyatnilab/kislap-tokenizers/resolve/main/bpe32k.json",
@@ -50,10 +59,7 @@ TOKENIZER_URL = os.environ.get(
 # Pinned (ADR 0006 winner). A mismatch fails the kernel: rebuilding 1B tokens
 # against a different vocabulary than every downstream gate expects is the
 # A32 failure class at maximum cost.
-TOKENIZER_SHA256 = os.environ.get(
-    "KISLAP_TOKENIZER_SHA",
-    "5e8267ac007fd2d42e502a2e719bea2e9c0019d50dbcdfa3b919689e2da7bdf2",
-)
+TOKENIZER_SHA256 = os.environ.get("KISLAP_TOKENIZER_SHA", _CONFIG_TOKENIZER_SHA)
 WORKDIR = "/kaggle/working"
 SHARD_TOKENS = 100_000_000  # ~200 MB per shard (uint16)
 TARGET_TOKENS = int(os.environ.get("KISLAP_TARGET_TOKENS", "1000000000"))

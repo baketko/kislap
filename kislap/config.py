@@ -11,6 +11,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Tuple
 
+#: The sha256 of the **shipped** tokenizer artifact
+#: (``bpe32k.json``, ADR 0006 / ADR 0007). It is pinned in three places
+#: that must never disagree: the tokenizer-parity kernel, the pilot-data
+#: kernel, and the parity fixture the local test reads.
+TOKENIZER_SHA256 = "5e8267ac007fd2d42e502a2e719bea2e9c0019d50dbcdfa3b919689e2da7bdf2"
+
+#: The special tokens baked into the shipped tokenizer, **in id order**
+#: (0–14). This dict is the single source of truth: the tokenizer bake-off
+#: kernel imports it, so re-baking reproduces the published artifact instead
+#: of drifting away from it (audit 14, "Tokenizer desync").
 SPECIAL_TOKENS = {
     "pad": "<|pad|>",
     "bos": "<|bos|>",
@@ -26,15 +36,34 @@ SPECIAL_TOKENS = {
     "fim_prefix": "<|fim_prefix|>",
     "fim_middle": "<|fim_middle|>",
     "fim_suffix": "<|fim_suffix|>",
-    # The two tokens the "smart small agent" loop needs but the vocabulary
-    # lacked (blueprint review, 2026-12-05):
-    #
-    # <plan>  — the decomposition step. A long task is not one answer; it is
-    #           a list of atomic steps, and a model that must *express* the
-    #           list can be trained to make one.
-    # <patch> — a surgical edit, in the dialect apply_patch consumes. It
-    #           exists so a diff is a first-class object in the prompt
-    #           rather than prose the harness has to re-parse.
+    # The memory marker is in the *shipped* tokenizer (ids 0-14, see
+    # artifacts/kaggle-kislap-tokenizer-bakeoff/output/bpe32k.json and the
+    # parity fixture's sha256). It was missing here, which meant this dict
+    # and the artifact disagreed — the exact desync the audit forbids
+    # ("every number points at an artifact", MASTER_LOOP §1 golden rules).
+    "memory": "<|memory|>",
+}
+
+#: Dialect markers the **harness** understands but the **vocabulary** does
+#: not carry yet:
+#:
+#:     <plan>  — the decomposition step. A long task is not one answer; it
+#:               is a list of atomic steps, and a model that must *express*
+#:               the list can be trained to make one.
+#:     <patch> — a surgical edit, in the dialect ``apply_patch`` consumes,
+#:               so a diff is a first-class object in the prompt rather
+#:               than prose the harness has to re-parse.
+#:
+#: They are **not** in :data:`SPECIAL_TOKENS` on purpose, and that is a
+#: decision, not an oversight (ADR 0010). Adding four ids to the
+#: vocabulary changes the embedding table, which invalidates every
+#: checkpoint trained against the current 15-token set — including the
+#: 200M-token pilot that is the baseline everything else is measured
+#: against. Until the vocabulary bump is taken deliberately (and the
+#: tokenizer re-baked, re-parity-checked and re-published), these markers
+#: are ordinary text to the tokenizer: the harness understands them, the
+#: tokenizer does not.
+DIALECT_MARKERS = {
     "plan": "<|plan|>",
     "/plan": "</|plan|>",
     "patch": "<|patch|>",

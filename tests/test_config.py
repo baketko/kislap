@@ -1,8 +1,62 @@
 """Tests for the architecture blueprint and its derived numbers."""
+import json
 import math
+import os
 import unittest
 
-from kislap.config import SPECIAL_TOKENS, KislapConfig
+from kislap.config import (
+    DIALECT_MARKERS,
+    SPECIAL_TOKENS,
+    TOKENIZER_SHA256,
+    KislapConfig,
+)
+
+_PARITY_FIXTURE = os.path.join(
+    os.path.dirname(__file__), "fixtures", "tokenizer_parity.json")
+
+
+class TestSpecialTokens(unittest.TestCase):
+    """The special-token dict must describe the **shipped** vocabulary.
+
+    Audit 14 found the dict and the artifact disagreeing in both
+    directions: ``<|memory|>`` was in the artifact but missing from the
+    dict, and ``<|plan|>``/``<|patch|>`` were in the dict but missing
+    from the artifact. ADR 0010 fixed it by making the dict exactly the
+    artifact's 15 tokens and moving the plan/patch markers to a separate
+    ``DIALECT_MARKERS`` dict.
+    """
+
+    #: The published bpe32k artifact's added tokens, in id order (0-14).
+    SHIPPED = [
+        "<|pad|>", "<|bos|>", "<|eos|>", "<|unk|>",
+        "<|system|>", "<|user|>", "<|assistant|>",
+        "<|think|>", "</|think|>",
+        "<|tool_call|>", "<|tool_result|>",
+        "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>",
+        "<|memory|>",
+    ]
+
+    def test_the_dict_is_exactly_the_shipped_list_in_id_order(self):
+        self.assertEqual(list(SPECIAL_TOKENS.values()), self.SHIPPED)
+
+    def test_the_memory_marker_is_in_the_dict(self):
+        # It is in the artifact (id 14); it was missing here.
+        self.assertEqual(SPECIAL_TOKENS["memory"], "<|memory|>")
+
+    def test_the_dialect_markers_are_not_claimed_as_vocabulary(self):
+        # They are harness-level markers until the deliberate vocabulary
+        # bump (ADR 0010). Claiming them as tokens would be a lie the
+        # tokenizer cannot keep.
+        self.assertEqual(sorted(DIALECT_MARKERS),
+                         ["/patch", "/plan", "patch", "plan"])
+        for key, value in DIALECT_MARKERS.items():
+            self.assertNotIn(key, SPECIAL_TOKENS)
+            self.assertNotIn(value, SPECIAL_TOKENS.values())
+
+    def test_the_pinned_sha_is_the_one_the_parity_fixture_records(self):
+        with open(_PARITY_FIXTURE, "r", encoding="utf-8") as handle:
+            fixture = json.load(handle)
+        self.assertEqual(fixture["tokenizer_sha256"], TOKENIZER_SHA256)
 
 
 class TestConfig(unittest.TestCase):
