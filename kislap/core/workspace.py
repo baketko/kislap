@@ -38,6 +38,12 @@ MAX_COMMAND_CHARS = 2000
 #: a phone's context budget.
 DEFAULT_READ_LINES = 200
 MAX_PATCH_EDITS = 16
+#: Files the harness refuses to let a model modify. An RL agent that can
+#: delete or weaken a test to make a run pass is reward hacking, not
+#: debugging -- the audit's exact failure mode. A verifier's verdict must not
+#: be editable by the thing it judges.
+READONLY_SUFFIXES = (".test.ts", ".test.js", ".spec.ts", ".spec.js",
+                     "_test.py", "test_.py", "conftest.py")
 MAX_PATCH_BLOCK = 32 * 1024
 SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv", "venv"})
 
@@ -192,6 +198,76 @@ class Workspace:
 
     # -- write -----------------------------------------------------------
 
+    @staticmethod
+    def _apply_at_line(text: str, search: str, replace: str,
+                       anchor: str, index: int) -> tuple:
+        """Replace the block starting at ``anchor`` (a 1-based line number).
+
+        The line number is a *claim the model makes about the file it read*,
+        so it is verified rather than trusted: the line at that position must
+        contain the search text (or be the start of it), otherwise the edit is
+        refused with what is actually there. A model that guessed the line
+        number is told so, exactly as a model that guessed the string is.
+        """
+        lines = text.splitlines(keepends=True)
+        try:
+            start = int(str(anchor).strip())
+        except ValueError:
+            raise WorkspaceError(
+                f"edit {index}: the line anchor {anchor!r} is not an integer; "
+                "give the 1-based line the block starts on") from None
+        if start < 1 or start > len(lines):
+            raise WorkspaceError(
+                f"edit {index}: line {start} is outside the file (1..{len(lines)})")
+        block, width = search, None
+        # The block may span several lines; the search string's newline count
+        # says how many, and the model does not have to count them.
+        wanted = search.count("\n") + 1
+        for width in range(wanted, min(len(lines) - start + 2, wanted + 1)):
+            candidate = "".join(lines[start - 1:start - 1 + width]).rstrip("\n")
+            if candidate.startswith(block.split("\n")[0]):
+                break
+        else:
+            width = wanted
+        actual = "".join(lines[start - 1:start - 1 + width])
+        if block.split("\n")[0].strip() not in actual:
+            raise WorkspaceError(
+                f"edit {index}: line {start} does not start the block you "
+                f"described. Found:\n{actual.rstrip()[:200]!r}\n"
+                "The file changed since it was read — read it again.")
+        tail = lines[start - 1 + width:]
+        new_lines = (replace if replace.endswith("\n") else replace + "\n")
+        return "".join(lines[:start - 1]) + new_lines + "".join(tail), 1
+
+    def _require_mutable(self, path: str) -> None:
+        """Refuse to modify a file the verifier depends on.
+
+        A test file is the evidence a run is measured against. An agent that
+        can edit it can make any run pass, which is reward hacking rather
+        than problem solving -- the audit's named failure mode for aggressive
+        RL on small models. The guard is on the *path*, so it holds for every
+        write path (write_file, apply_patch), not one of them.
+
+        The match is by *convention*, not by suffix, because the conventions
+        differ by language: pytest uses ``test_*.py`` and ``*_test.py``, JS/TS
+        uses ``*.test.ts`` / ``*.spec.ts``. A pure ``endswith`` misses
+        ``test_m.py`` entirely, which is the case that matters.
+        """
+        name = os.path.basename(path or "")
+        if not name:
+            return
+        locked = (
+            name in ("conftest.py", "pytest.ini", "tox.ini", "jest.config.js")
+            or name.startswith("test_")
+            or name.endswith("_test.py")
+            or name.endswith(READONLY_SUFFIXES)
+        )
+        if locked:
+            raise WorkspaceError(
+                f"{name!r} is a test/verification file and is read-only to the "
+                "model: weakening a test to make it pass is not a fix. Change "
+                "the code under test instead.")
+
     def apply_patch(self, path: str, edits: Sequence[Sequence[str]]) -> dict:
         """Apply ordered ``(search, replace)`` edits; return what happened.
 
@@ -222,6 +298,7 @@ class Workspace:
             raise WorkspaceError(
                 f"{len(edits)} edits is over the {MAX_PATCH_EDITS}-edit limit; "
                 "split the patch")
+        self._require_mutable(path)
         target = self.resolve(path)
         if os.path.isdir(target):
             raise WorkspaceError(f"{path!r} is a directory")
@@ -234,25 +311,36 @@ class Workspace:
         text = original
         applied = 0
         for index, pair in enumerate(edits):
-            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            if not isinstance(pair, (list, tuple)) or len(pair) not in (2, 3):
                 raise WorkspaceError(
-                    f"edit {index} must be a [search, replace] pair, got "
-                    f"{type(pair).__name__}")
+                    f"edit {index} must be [search, replace] or "
+                    "[search, replace, line], got {type(pair).__name__}")
             search, replace = str(pair[0]), str(pair[1])
             if not search:
                 raise WorkspaceError(f"edit {index} has an empty search string")
             if len(search) > MAX_PATCH_BLOCK or len(replace) > MAX_PATCH_BLOCK:
                 raise WorkspaceError(
                     f"edit {index} is over the {MAX_PATCH_BLOCK}-byte block limit")
+            if len(pair) == 3:
+                # Line-anchored: the model names the line the block starts on
+                # instead of reproducing the text. This is the mode a small
+                # model should prefer, because it removes the #1 cause of tool
+                # failure -- reproducing old_string/new_string exactly, with
+                # every quote and newline escaped correctly.
+                anchor = str(pair[2])
+                text, applied = self._apply_at_line(
+                    text, search, replace, anchor, index)
+                continue
             hits = text.count(search)
             if hits == 0:
                 raise WorkspaceError(
                     f"edit {index} found no match for:\n{search[:200]!r}\n"
-                    "The file may have changed since it was read — read it again.")
+                    "The file may have changed since it was read — read it again, "
+                    "or anchor the edit by line: [\"old\", \"new\", 14].")
             if hits > 1:
                 raise WorkspaceError(
                     f"edit {index} matches {hits} times; widen the search "
-                    "string so it is unique")
+                    "string so it is unique, or anchor it by line.")
             text = text.replace(search, replace, 1)
             applied += 1
 
@@ -277,6 +365,7 @@ class Workspace:
         """Atomically write UTF-8 text; returns the byte count."""
         if not isinstance(text, str):
             raise WorkspaceError("content must be a string")
+        self._require_mutable(path)
         target = self.resolve(path)
         if os.path.isdir(target):
             raise WorkspaceError(f"{path!r} is a directory")
