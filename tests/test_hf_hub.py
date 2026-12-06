@@ -104,7 +104,10 @@ class _Handler(BaseHTTPRequestHandler):
                 mode = "lfs" if f["size"] > type(self).lfs_threshold else "regular"
                 files.append({"path": f["path"], "uploadMode": mode})
             return self._json({"files": files})
-        if ".git/info/lfs/objects/batch" in self.path:
+        # Both namespaces are modelled, and a bare /<repo>.git URL (the model
+        # shape) must 404 exactly as the real Hub does for a dataset.
+        if re.match(r"^/(models|datasets)/[^/]+/[^/]+\.git/info/lfs/objects/batch$",
+                    self.path):
             payload = json.loads(body)
             objects = [
                 {
@@ -306,6 +309,17 @@ class TestHfHub(unittest.TestCase):
         self.hub.upload_file("caasiyatnilab/thing", "a.bin", b"abcd")
         batch = [c for c in _Handler.captured if c["path"].endswith("objects/batch")][-1]
         self.assertEqual(batch["ctype"], "application/vnd.git-lfs+json")
+
+    def test_dataset_lfs_batch_uses_the_datasets_namespace(self):
+        # A dataset that exists still answers 404 when the LFS batch is sent
+        # to /<repo>.git instead of /datasets/<repo>.git; the corpus upload
+        # died on exactly that, after the slice had already been built.
+        _Handler.lfs_threshold = 0
+        self.hub.upload_file("caasiyatnilab/thing", "a.bin", b"abcd",
+                             repo_type="dataset")
+        batch = [c for c in _Handler.captured if c["path"].endswith("objects/batch")][-1]
+        self.assertEqual(batch["path"].lower(),
+                         "/datasets/caasiyatnilab/thing.git/info/lfs/objects/batch")
 
     # ---- parentCommit (P2) ---------------------------------------------
 

@@ -391,7 +391,12 @@ class HfHub:
         repo_type: str = "model",
         revision: str = "main",
     ) -> Dict[str, Any]:
-        """Offer ``(sha256, size)`` pairs to the git-lfs batch endpoint."""
+        """Offer ``(sha256, size)`` pairs to the git-lfs batch endpoint.
+
+        Datasets live under ``/datasets/<repo>.git``; a model-style
+        ``/<repo>.git`` URL answers 404 "Repository not found" even when the
+        dataset exists and the token owns it.
+        """
         payload = {
             "operation": "upload",
             "transfers": ["basic"],
@@ -400,7 +405,8 @@ class HfHub:
         }
         return self._request(
             "POST",
-            f"/{self._canonical(repo_id)}.git/info/lfs/objects/batch",
+            f"/{_plural(repo_type)}/{self._canonical(repo_id)}.git"
+            "/info/lfs/objects/batch",
             data=json.dumps(payload).encode("utf-8"),
             content_type=LFS_MEDIA_TYPE,
             headers={"Accept": LFS_MEDIA_TYPE},
