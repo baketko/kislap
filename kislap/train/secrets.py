@@ -102,6 +102,29 @@ def find_secret_env(items: Iterable[str]) -> List[Tuple[str, str]]:
     return found
 
 
+#: A name whose last segment says "this is a checksum".
+#:
+#: The scan below refuses *opaque literals* assigned to credential-shaped
+#: names, because a pushed kernel's source is retrievable. A sha256 of a
+#: **public** artifact is not a credential — it is already in the repo (the
+#: tokenizer parity fixture records it) — but the scanner cannot know what
+#: the value is, only what it looks like. So a value that is exactly a
+#: 64-character hex digest, in a name that says "digest", is let through.
+#:
+#: The rule is deliberately narrow: the name must end in ``_SHA256`` /
+#: ``_SHA512`` / ``_DIGEST`` / ``_CHECKSUM`` **and** the value must be the
+#: full hex digest and nothing else. A credential hidden in such a name
+#: would still be caught by the value-shape patterns above.
+DIGEST_NAME_RE = re.compile(r"(?i)_(?:SHA256|SHA512|DIGEST|CHECKSUM)$")
+HEX_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+
+#: A credential-shaped *assignment*: the name carries a credential word and
+#: the value is a string literal.
+CREDENTIAL_ASSIGNMENT_RE = re.compile(
+    r"(?im)^\s*([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)"
+    r"[A-Za-z0-9_]*)\s*=\s*['\"]([^'\"\n]{8,})['\"]")
+
+
 def secret_source_reason(source: str) -> Optional[str]:
     """Why ``source`` looks like it carries a credential, or ``None``.
 
@@ -120,18 +143,17 @@ def secret_source_reason(source: str) -> Optional[str]:
     # name alone is not enough to refuse: `TOKENIZER_BASE = "https://…"`
     # contains TOKEN and is a URL, not a secret. Judge the VALUE: refuse
     # opaque literals, allow URLs, filesystem paths and env lookups.
-    for match in re.finditer(
-        r"(?im)^\s*[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)"
-        r"[A-Za-z0-9_]*\s*=\s*['\"]([^'\"\n]{8,})['\"]",
-        source or "",
-    ):
-        value = match.group(1)
+    for match in CREDENTIAL_ASSIGNMENT_RE.finditer(source or ""):
+        name, value = match.group(1), match.group(2)
         if value.startswith(("http://", "https://", "/", "./", "~")):
             continue  # a URL or a path is not a credential
         if re.fullmatch(r"[A-Za-z0-9_/.\[\]{}() +-]*", value) and (
             "{" in value or "os." in value or "environ" in value
         ):
             continue  # an interpolation/env expression, not a literal
+        if (DIGEST_NAME_RE.search(name)
+                and HEX_DIGEST_RE.fullmatch(value)):
+            continue  # a checksum of a public artifact, not a credential
         return "a credential-shaped assignment"
     return None
 

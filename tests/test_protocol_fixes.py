@@ -324,6 +324,28 @@ class TestSecretSourceScan(unittest.TestCase):
     def test_clean_source_is_clean(self):
         self.assertIsNone(secret_source_reason("x = 1\nprint(x)\n"))
 
+    def test_a_public_digest_is_not_a_credential(self):
+        # The tokenizer's sha256 is already in the repo (the parity fixture
+        # records it). It must not stop the config module from being bundled
+        # into a pushed kernel — but only because the name says "digest"
+        # *and* the value is exactly a hex digest.
+        self.assertIsNone(secret_source_reason(
+            'TOKENIZER_SHA256 = "5e8267ac007fd2d42e502a2e719bea2e9c0019d'
+            '50dbcdfa3b919689e2da7bdf2"'))
+
+    def test_an_opaque_token_is_still_refused(self):
+        # The digest exemption is narrow: the same value under a plain
+        # credential name is still refused.
+        self.assertIsNotNone(secret_source_reason(
+            'HF_TOKEN = "5e8267ac007fd2d42e502a2e719bea2e9c0019d'
+            '50dbcdfa3b919689e2da7bdf2"'))
+
+    def test_a_digest_name_does_not_excuse_a_credential_shape(self):
+        # A real credential value is caught by the value-shape patterns
+        # before the digest rule is reached.
+        self.assertIsNotNone(secret_source_reason(
+            'TOKENIZER_SHA256 = "hf_abcdefghijklmnopqrstuvwxyz012345"'))
+
 
 if __name__ == "__main__":
     unittest.main()

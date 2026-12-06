@@ -82,9 +82,9 @@ class TestRecoveryTask(unittest.TestCase):
         trajectory, _verifier = self._run()
         self.assertEqual(validate(trajectory), [])
 
-    def test_it_is_an_agentic_task_with_enough_rounds(self):
+    def test_it_is_a_recovery_task_with_enough_rounds(self):
         trajectory, _verifier = self._run()
-        self.assertEqual(trajectory["class"], "agentic_task")
+        self.assertEqual(trajectory["class"], "recovery")
         self.assertGreaterEqual(trajectory["tool_rounds"], 2)
 
 

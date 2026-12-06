@@ -32,7 +32,18 @@ class _StubHandler(BaseHTTPRequestHandler):
         payload = json.loads(self.rfile.read(length) or b"{}")
         if not payload.get("model"):
             return self._reply({"error": "no model"}, 400)
-        return self._reply({"choices": [{"message": {"content": "kumusta!"}}]})
+        message = {"content": "kumusta!"}
+        # The reasoning field is what NIM really returns for a reasoning
+        # model: the teacher's thinking arrives NEXT TO the answer, not
+        # inside it.
+        if payload.get("model") == "m/think":
+            message = {
+                "content": "kumusta!",
+                "reasoning_content": "the user greeted me; answer in Taglish",
+            }
+        if payload.get("model") == "m/inline":
+            message = {"content": "<|think|>already inline</|think|>\nkumusta!"}
+        return self._reply({"choices": [{"message": message}]})
 
 
 class TestNim(unittest.TestCase):
@@ -54,8 +65,8 @@ class TestNim(unittest.TestCase):
             server.server_close()
 
     def test_key_from_opencode_db_json(self):
-        tmp = make_tmp()
         try:
+            tmp = make_tmp()
             db = os.path.join(tmp, "oc.db")
             con = sqlite3.connect(db)
             con.execute(

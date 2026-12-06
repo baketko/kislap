@@ -71,7 +71,24 @@ CLASS_MIN_TOOL_ROUNDS: Dict[str, int] = {
     "delegate": 1,
     "mode_discipline": 0,
     "language": 0,
+    # The repo-map task must consult the symbol index before reading the
+    # files: a model that greps the directory itself has not demonstrated the
+    # capability, it has demonstrated ``ls``.
+    "repomap": 1,
+    # The recovery task's whole point is the failed first attempt, so it must
+    # have tried something before it succeeded.
+    "recovery": 2,
 }
+
+#: Classes whose answer must **cite** the evidence the tool returned.
+#:
+#: For the other classes the evidence is a *check* that ran (the suite
+#: passed, the file was written, the command returned a number), and the
+#: claim-level verdict is informational. For RAG and memory the citation
+#: *is* the capability: an answer that states a retrieved fact without
+#: naming its handle is exactly the failure this class exists to prevent
+#: (audit 14).
+CLASS_REQUIRE_VERIFIED = frozenset({"rag", "memory"})
 
 _MAX_MALFORMED_CALLS = 2
 
@@ -126,7 +143,18 @@ def validate(t: Dict[str, Any]) -> List[str]:
     if mode == "flash" and thinking:
         issues.append(f"{where} flash must not carry a thinking block")
     if mode in ("think", "boost") and not thinking.strip():
-        issues.append(f"{where} {mode} must think (bounded), not answer blind")
+        # Before this, the message was "must think, not answer blind" for a
+        # run that never got to answer at all. The stop reason says which
+        # happened, and the two need different fixes (audit 14).
+        stop = str(t.get("stop_reason")
+                   or (t.get("loop") or {}).get("stop_reason") or "")
+        if stop and stop != "answer":
+            issues.append(
+                f"{where} the teacher never finished (stop_reason={stop}) — "
+                "this is not an answer-blind run")
+        else:
+            issues.append(
+                f"{where} {mode} must think (bounded), not answer blind")
 
     loop = t.get("loop", {}) or {}
     malformed = int(loop.get("malformed_calls", 0) or 0)
@@ -135,6 +163,15 @@ def validate(t: Dict[str, Any]) -> List[str]:
             f"{where} {malformed} malformed calls exceeds {_MAX_MALFORMED_CALLS}")
 
     # Wire consistency: every call id must get exactly one result.
+    #
+    # Two kinds of result carry no usable id, and they are different:
+    #
+    # * a result with an ``error`` and an empty id is a **parse error** — the
+    #   harness could not read the call, so there was never an id to pair.
+    #   Counting it as an unpaired result produced a false "tool ids do not
+    #   pair" complaint (audit 14).
+    # * a result with an empty id and **no** error is a call the teacher
+    #   wrote without an id. It pairs with the empty id of that call.
     call_ids: List[str] = []
     result_ids: List[str] = []
     for turn in t.get("turns", []):
@@ -142,8 +179,12 @@ def validate(t: Dict[str, Any]) -> List[str]:
             call_ids.extend(_turn_tool_ids(turn))
         elif turn.get("role") == "tool_result":
             payload = turn.get("payload", {})
-            if "id" in payload:
-                result_ids.append(str(payload["id"]))
+            if "id" not in payload:
+                continue
+            call_id = str(payload["id"])
+            if not call_id and payload.get("error"):
+                continue  # a parse error, not a result
+            result_ids.append(call_id)
     if sorted(call_ids) != sorted(result_ids):
         issues.append(
             f"{where} tool ids do not pair: calls={sorted(call_ids)} "
@@ -164,6 +205,29 @@ def validate(t: Dict[str, Any]) -> List[str]:
     for c in checks:
         if not c.get("name") or "ok" not in c:
             issues.append(f"{where} a check needs a name and an ok flag")
+
+    # The answer must be the one the recorded turns produced. The
+    # distillation path runs with no repair round, so the answer and the
+    # turns always belong to the same transcript (audit 14).
+    verification = t.get("verification") or {}
+    if int(verification.get("repairs", 0) or 0) > 0:
+        flagged = "; ".join(str(f) for f in verification.get("flagged", []))
+        issues.append(
+            f"{where} the teacher's own answer failed the evidence check and "
+            f"was replaced by a repair round ({flagged[:200]}) — a repaired "
+            "answer under the original turns is a transcript that never "
+            "happened")
+
+    # For the classes whose capability *is* citing evidence, the answer has
+    # to name the handle the tool gave it. The tools now return that handle
+    # in the verifier's own syntax, so an answer without it is a teacher
+    # that did not do the task — not a stylistic difference.
+    if str(t.get("class", "")) in CLASS_REQUIRE_VERIFIED:
+        if not bool(verification.get("verified", False)):
+            flagged = "; ".join(str(f) for f in verification.get("flagged", []))
+            issues.append(
+                f"{where} the answer cites no evidence ({flagged[:200]}) — "
+                "this class is about naming the handle the tool returned")
 
     answer = str(t.get("answer", "") or loop.get("answer", "") or "")
     if not answer.strip():
@@ -190,7 +254,18 @@ def render(t: Dict[str, Any]) -> str:
 
     parts: List[str] = ["<|bos|>", f"{SYS}{t.get('system', '')}<|eos|>",
                         f"{USER}{user_text}<|eos|>"]
-    for turn in t.get("turns", []):
+    turns = list(t.get("turns", []))
+    # The **last** assistant turn is the answer turn: the same message whose
+    # raw text is appended below. Rendering it twice — once as a turn with
+    # only its thinking, once as the answer — taught the student to emit a
+    # thinking-only message and *then* a second message with the answer,
+    # which is not what the runtime ever shows (the runtime renders each
+    # message once, and ``chat_ids`` is the byte-for-byte reference).
+    # Audit 14: found by rendering a live trajectory and reading the tail.
+    if (turns and turns[-1].get("role") == "assistant"
+            and not (turns[-1].get("tool_calls") or [])):
+        turns = turns[:-1]
+    for turn in turns:
         if turn.get("role") == "assistant":
             content = ""
             thinking = str(turn.get("thinking", "") or "")

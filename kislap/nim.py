@@ -16,6 +16,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence
 
+from .core.modes import THINK_CLOSE, THINK_OPEN
+
 DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1"
 OPENCODE_DB = os.path.join(
     os.path.expanduser("~"), ".local", "share", "opencode", "opencode.db"
@@ -129,6 +131,7 @@ class NimClient:
         top_p: float = 0.95,
         stop: Optional[Sequence[str]] = None,
         reasoning_effort: Optional[str] = None,
+        include_reasoning: bool = False,
     ) -> str:
         """One chat completion.
 
@@ -141,6 +144,31 @@ class NimClient:
         produce 2,000-token think blocks to teach a 500M model to be brief.
         A caller that does not pass it gets the teacher's own default; the
         distillation pipeline passes it explicitly.
+
+        ``include_reasoning`` keeps the teacher's **own** reasoning instead of
+        discarding it. NIM returns it in a separate ``reasoning_content``
+        field on the message, next to ``content``; the API's own usage block
+        counts it (``usage.completion_tokens_details.reasoning_tokens``). The
+        default is to drop it, because the runtime shows a model's answer to a
+        user and the dialect markers are an internal wire format.
+
+        The distillation path sets it, and the reasoning is returned **in the
+        harness's own dialect** -- wrapped in ``<|think|>…</|think|>`` and
+        placed *before* the content, exactly where the runtime's parser expects
+        it. Two reasons this is the right place to do it:
+
+        * the reasoning is real teacher reasoning, captured where the API
+          produced it, instead of a model asked to re-type its own thinking
+          inline. Asked to do that, GLM emitted a think block on the first
+          message and then stopped doing it -- so the SFT corpus lost the
+          reasoning on two thirds of its turns, and the final answer had no
+          think block at all (audit 14, measured on the live teacher);
+        * the dialect stays in one place. ``kislap.core.modes`` already owns
+          the markers, so the wire format has exactly one definition.
+
+        If the teacher already inlined a think block in ``content``, the
+        returned text is left alone: two blocks would confuse the parser and
+        the compressor.
         """
         payload: Dict[str, Any] = {
             "model": model,
@@ -157,4 +185,11 @@ class NimClient:
         choices = data.get("choices") or []
         if not choices:
             raise NimError("NIM returned no choices")
-        return (choices[0].get("message") or {}).get("content", "") or ""
+        message = choices[0].get("message") or {}
+        content = message.get("content") or ""
+        if not include_reasoning:
+            return content
+        reasoning = str(message.get("reasoning_content") or "").strip()
+        if not reasoning or THINK_OPEN in content:
+            return content
+        return f"{THINK_OPEN}{reasoning}{THINK_CLOSE}\n{content}".strip()

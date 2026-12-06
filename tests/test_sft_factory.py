@@ -126,6 +126,51 @@ class TestWireFormat(unittest.TestCase):
         # think is the default and needs no marker
         self.assertNotIn("<|mode:think|>", render(good_trajectory()))
 
+    def test_the_answer_is_rendered_once(self):
+        # The last assistant turn IS the answer. Rendering it twice — once
+        # as a thinking-only turn, once as the answer — taught the student
+        # to emit two messages where the runtime sends one (audit 14).
+        t = good_trajectory()
+        t["turns"] = t["turns"] + [
+            {"role": "assistant", "thinking": "Suite is green.",
+             "tool_calls": []},
+        ]
+        t["answer"] = "<|think|>Suite is green.</|think|>\nAll fixed."
+        text = render(t)
+        self.assertEqual(text.count("<|assistant|>"), 3)
+        self.assertEqual(text.count("Suite is green."), 1)
+        self.assertTrue(text.endswith("All fixed.<|eos|>"))
+
+    def test_the_render_matches_the_runtime_conversation(self):
+        # The byte-for-byte reference is the runtime: one message per
+        # message, role token + content + <|eos|>.
+        t = good_trajectory()
+        t["turns"] = t["turns"] + [
+            {"role": "assistant", "thinking": "Suite is green.",
+             "tool_calls": []},
+        ]
+        t["answer"] = "<|think|>Suite is green.</|think|>\nAll fixed."
+        text = render(t)
+        expected = (
+            "<|bos|>"
+            f"<|system|>{t['system']}<|eos|>"
+            f"<|user|>{t['task']}<|eos|>"
+            "<|assistant|><|think|>The test subtracts.</|think|>"
+            "<|tool_call|>\n"
+            '{"tool": "read_file", "args": {"path": "mathutil.py"}, "id": "t1"}\n'
+            "<|/tool_call|><|eos|>"
+            '<|tool_result|>{"id": "t1", "tool": "read_file", "ok": true, '
+            '"content": "def add(a, b):\\n    return a - b"}<|/tool_result|><|eos|>'
+            "<|assistant|><|tool_call|>\n"
+            '{"tool": "run_command", "args": {"command": '
+            '"python3 -m unittest test_mathutil"}, "id": "t2"}\n'
+            "<|/tool_call|><|eos|>"
+            '<|tool_result|>{"id": "t2", "tool": "run_command", "ok": true, '
+            '"content": "Ran 1 tests OK"}<|/tool_result|><|eos|>'
+            "<|assistant|><|think|>Suite is green.</|think|>\nAll fixed.<|eos|>"
+        )
+        self.assertEqual(text, expected)
+
 
 class TestBatchRefusal(unittest.TestCase):
     def test_one_bad_trajectory_fails_the_batch(self):
@@ -299,7 +344,11 @@ class TestTraceFactory(unittest.TestCase):
             with open(path, encoding="utf-8") as fh:
                 record = json.loads(fh.readline())
             self.assertIn("<|tool_call|>", record["text"])
-            self.assertIn("unittest", record["checks"][0]["name"])
+            # The sandbox's command check is in the record. The list is
+            # sorted by name, and the read tools now register checks too
+            # (audit 14), so the command check is *among* them, not first.
+            self.assertTrue(any(c["name"].startswith("unittest")
+                                for c in record["checks"]), record["checks"])
 
     def test_nim_model_refuses_an_unlicensed_teacher_before_any_network(self):
         from kislap.train.trace_factory import nim_model
@@ -310,6 +359,140 @@ class TestTraceFactory(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             nim_model(Boom(), "meta-llama/Llama-3.1-8B")
+
+
+class TestTeacherEffortAndCompression(unittest.TestCase):
+    """ADR 0009's engineering claims must be *wired*, not just written.
+
+    Audit 14 found both claims library-only: ``reasoning_effort`` had no
+    caller (``kislap/nim.py`` defined it, nothing passed it), and
+    ``compress_trace`` was called only from the tests. A decision nobody
+    executes is a wish.
+    """
+
+    def test_nim_model_passes_the_effort_through_unchanged(self):
+        from kislap.train.trace_factory import nim_model
+
+        seen = {}
+
+        class Client:
+            def chat(self, model, messages, **kwargs):
+                seen.update({"model": model, **kwargs})
+                return "ok"
+
+        chat = nim_model(Client(), "z-ai/glm-5.3-flash",
+                         reasoning_effort="high")
+        chat([{"role": "user", "content": "hi"}])
+        self.assertEqual(seen["reasoning_effort"], "high")
+        self.assertEqual(seen["model"], "z-ai/glm-5.3-flash")
+
+    def test_nim_model_does_not_invent_an_effort(self):
+        # A teacher that does not accept the field rejects the request
+        # outright, so the factory must not default one.
+        from kislap.train.trace_factory import nim_model
+
+        seen = {}
+
+        class Client:
+            def chat(self, model, messages, **kwargs):
+                seen.update(kwargs)
+                return "ok"
+
+        chat = nim_model(Client(), "z-ai/glm-5.3-flash")
+        chat([{"role": "user", "content": "hi"}])
+        self.assertIsNone(seen.get("reasoning_effort"))
+
+    def test_every_task_has_an_effort_and_the_hard_ones_get_more(self):
+        from kislap.train.trace_factory import TASKS, TASK_REASONING_EFFORT
+
+        self.assertEqual(set(TASK_REASONING_EFFORT), set(TASKS))
+        for name, effort in TASK_REASONING_EFFORT.items():
+            self.assertIn(effort, ("low", "high", "max"), name)
+        # A grep-and-count is not a multi-file bug.
+        self.assertEqual(TASK_REASONING_EFFORT["terminal"], "low")
+        self.assertEqual(TASK_REASONING_EFFORT["rag"], "low")
+        self.assertIn(TASK_REASONING_EFFORT["recovery"], ("high", "max"))
+        self.assertIn(TASK_REASONING_EFFORT["repomap"], ("high", "max"))
+
+    def test_run_task_compresses_the_teachers_reasoning(self):
+        from kislap.train.trace_factory import (
+            build_fix_test_workspace,
+            run_task,
+            scripted_model,
+        )
+
+        verbose = (
+            "My goal here is to make the suite pass. The state right now is "
+            "that add() subtracts. My plan is to read the file, patch the "
+            "function, and run the tests again. One risk is that the test "
+            "file itself is wrong, but the task says not to touch it, so I "
+            "will only change the source. " * 6
+        )
+        script = [
+            "<|think|>" + verbose + "</|think|>\n"
+            "<|tool_call|>\n{\"tool\": \"read_file\", \"args\": {\"path\": "
+            "\"mathutil.py\"}, \"id\": \"t1\"}\n<|/tool_call|>",
+            "<|think|>" + verbose + "</|think|>\n"
+            "<|tool_call|>\n{\"tool\": \"write_file\", \"args\": {\"path\": "
+            "\"mathutil.py\", \"content\": \"def add(a, b):\\n    return a + b\\n\"}, "
+            "\"id\": \"t2\"}\n<|/tool_call|>",
+            "<|think|>" + verbose + "</|think|>\n"
+            "<|tool_call|>\n{\"tool\": \"run_command\", \"args\": {\"command\": "
+            "\"python3 -m unittest test_mathutil\"}, \"id\": \"t3\"}\n<|/tool_call|>",
+            "<|think|>" + verbose + "</|think|>\nadd() now adds; the suite is "
+            "green and I changed the source, not the test.",
+        ]
+        verifier = Verifier()
+        with tempfile.TemporaryDirectory() as tmp:
+            compressed = run_task(build_fix_test_workspace(tmp),
+                                  scripted_model(script),
+                                  teacher="scripted-offline",
+                                  example_id="fix-compress-0001", root=tmp,
+                                  verifier=verifier, compress=True)
+        thoughts = [t["thinking"] for t in compressed["turns"]
+                    if t.get("role") == "assistant"]
+        self.assertTrue(thoughts)
+        for thought in thoughts:
+            self.assertLess(len(thought), len(verbose.strip()))
+        self.assertTrue(any(t.get("thinking_compressed")
+                            for t in compressed["turns"]))
+
+    def test_compression_can_be_switched_off(self):
+        from kislap.train.trace_factory import (
+            build_fix_test_workspace,
+            run_task,
+            scripted_model,
+        )
+
+        verbose = (
+            "My goal here is to make the suite pass. The state right now is "
+            "that add() subtracts. My plan is to read the file, patch the "
+            "function, and run the tests again. One risk is that the test "
+            "file itself is wrong. " * 6
+        )
+        script = [
+            "<|think|>" + verbose + "</|think|>\n"
+            "<|tool_call|>\n{\"tool\": \"read_file\", \"args\": {\"path\": "
+            "\"mathutil.py\"}, \"id\": \"t1\"}\n<|/tool_call|>",
+            "<|think|>" + verbose + "</|think|>\n"
+            "<|tool_call|>\n{\"tool\": \"write_file\", \"args\": {\"path\": "
+            "\"mathutil.py\", \"content\": \"def add(a, b):\\n    return a + b\\n\"}, "
+            "\"id\": \"t2\"}\n<|/tool_call|>",
+            "<|think|>" + verbose + "</|think|>\n"
+            "<|tool_call|>\n{\"tool\": \"run_command\", \"args\": {\"command\": "
+            "\"python3 -m unittest test_mathutil\"}, \"id\": \"t3\"}\n<|/tool_call|>",
+            "<|think|>" + verbose + "</|think|>\nadd() now adds; the suite is "
+            "green and I changed the source, not the test.",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = run_task(build_fix_test_workspace(tmp),
+                           scripted_model(script),
+                           teacher="scripted-offline",
+                           example_id="fix-raw-0001", root=tmp,
+                           verifier=Verifier(), compress=False)
+        thoughts = [t["thinking"] for t in raw["turns"]
+                    if t.get("role") == "assistant"]
+        self.assertTrue(all(len(t) == len(verbose.strip()) for t in thoughts))
 
 
 if __name__ == "__main__":

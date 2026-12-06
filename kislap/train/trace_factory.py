@@ -34,6 +34,7 @@ from kislap.core.tools import (
     TOOL_RESULT_OPEN,
     ToolRegistry,
     parse_calls,
+    parse_result_blocks,
 )
 from kislap.core.verify import Verifier
 from kislap.core.workspace import Workspace
@@ -107,13 +108,16 @@ RAG_FILES = {
 RAG_TASK = (
     "Using the indexed documents, tell me what vocabulary size the shipping "
     "tokenizer uses and cite the document. Search first — do not answer from "
-    "your own knowledge."
+    "your own knowledge. In your answer, name the citation handle the search "
+    "returned (for example spec-tokenizer.md#0)."
 )
 
 MEMORY_TASK = (
     "Remember this fact for later: the pilot model was trained with "
     "batch_size 8 and grad_accum 8 at seq_len 1024. Store it, then in the "
-    "SAME run recall it back and tell me the batch size you stored."
+    "SAME run recall it back and tell me the batch size you stored. In your "
+    "answer, name the evidence handle the tools returned (the bracketed "
+    "check name)."
 )
 
 MATH_TASK = (
@@ -201,7 +205,7 @@ def build_recovery_workspace(root: str) -> Dict[str, Any]:
     for name, text in files.items():
         with open(os.path.join(root_path, name), "w", encoding="utf-8") as fh:
             fh.write(text)
-    return {"class": "agentic_task", "task": RECOVERY_TASK,
+    return {"class": "recovery", "task": RECOVERY_TASK,
             "write": True, "run": True,
             "files": dict(files),
             "root": root_path}
@@ -214,7 +218,7 @@ def build_repomap_workspace(root: str) -> Dict[str, Any]:
     for name, text in REPOMAP_FILES.items():
         with open(os.path.join(root_path, name), "w", encoding="utf-8") as fh:
             fh.write(text)
-    return {"class": "agentic_task", "task": REPOMAP_TASK,
+    return {"class": "repomap", "task": REPOMAP_TASK,
             "write": True, "run": False,
             "files": dict(REPOMAP_FILES),
             "root": root_path}
@@ -275,7 +279,13 @@ TASKS = {"recovery": build_recovery_workspace,
 #:    validator checks, and the harness cannot label which result is which.
 #: 3. **JSON inside the fence, never XML.** Nemotron's native tool format is
 #:    XML and the harness cannot parse it.
-DIALECT_INSTRUCTION = """You are an agent. Three rules, no exceptions.
+#:
+#: RULE 4 was added after running the live teacher: without it, the teacher
+#: answered in prose and the harness's Verified Mode flagged every claim
+#: ("no evidence"), because the answer never named the handle the tool had
+#: returned. The rule is not decoration — it is what makes a RAG or memory
+#: trajectory *checkable* instead of merely plausible.
+DIALECT_INSTRUCTION = """You are an agent. Four rules, no exceptions.
 
 RULE 1 — EVERY message starts with a thinking block, and that includes the
 message where you give the FINAL answer (no tool call). A final answer with
@@ -291,7 +301,16 @@ a NEW id, never the same one:
 {"tool": "TOOL_NAME", "args": {"ARG": "value"}, "id": "t1"}
 <|/tool_call|>
 
-RULE 3 — Act on real results. Read the actual tool output before deciding."""
+RULE 3 — Act on real results. Read the actual tool output before deciding.
+
+RULE 4 — NAME YOUR EVIDENCE. Every tool ends its output with a line
+"evidence: [SOME NAME]". When your final answer states a fact that came from
+a tool, repeat that name, exactly as written, in brackets:
+  - a check name in brackets: [search_docs returned 2 hit(s)]
+  - a citation handle: notes.md#0
+Repeat the name on EVERY line that states a tool-derived fact — including
+each bullet of a list. An answer that states a tool-derived fact without
+naming its evidence is rejected as unverified."""
 
 
 def _tool_call_id_of(content: str) -> str:
@@ -301,18 +320,14 @@ def _tool_call_id_of(content: str) -> str:
     the API needs that same id as ``tool_call_id``. Returns ``""`` when the
     content is not a native block (a plain text result) — an id of ``""`` is
     still accepted by the API and only loses the pairing label.
+
+    A message may carry several blocks (parallel calls); the first id is
+    the one that labels the message in the legacy single-result shape.
     """
-    text = (content or "").strip()
-    if not text.startswith(TOOL_RESULT_OPEN):
+    payloads = parse_result_blocks(content or "")
+    if not payloads:
         return ""
-    inner = text[len(TOOL_RESULT_OPEN):]
-    if inner.endswith(TOOL_RESULT_CLOSE):
-        inner = inner[: -len(TOOL_RESULT_CLOSE)]
-    try:
-        payload = json.loads(inner)
-    except json.JSONDecodeError:
-        return ""
-    return str(payload.get("id", "")) if isinstance(payload, dict) else ""
+    return str(payloads[0].get("id", ""))
 
 
 def _for_wire(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
@@ -326,7 +341,12 @@ def _for_wire(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
     * a ``role: "tool"`` message gains ``tool_call_id`` — the API refuses the
       whole request (HTTP 400, "missing field tool_call_id") without it, and
       the id is recovered from the native result block so the pairing the
-      harness recorded survives the round trip.
+      harness recorded survives the round trip;
+    * a tool message carrying **several** result blocks (the model made
+      parallel calls) becomes **several** API tool messages, one per call,
+      each with its own ``tool_call_id`` — the API pairs results by id, so
+      one message with two ids would break the pairing it is meant to
+      preserve.
     """
     out: List[Dict[str, str]] = []
     injected = False
@@ -340,9 +360,19 @@ def _for_wire(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
             injected = True
             continue
         if role == "tool":
+            content = str(message.get("content", ""))
+            payloads = parse_result_blocks(content)
+            if len(payloads) > 1:
+                for payload in payloads:
+                    inner = json.dumps(payload, ensure_ascii=False)
+                    out.append({
+                        "role": "tool",
+                        "content": f"{TOOL_RESULT_OPEN}{inner}{TOOL_RESULT_CLOSE}",
+                        "tool_call_id": str(payload.get("id", "")),
+                    })
+                continue
             adapted = dict(message)
-            adapted.setdefault("tool_call_id",
-                               _tool_call_id_of(str(message.get("content", ""))))
+            adapted.setdefault("tool_call_id", _tool_call_id_of(content))
             out.append(adapted)
             continue
         out.append(dict(message))
@@ -351,7 +381,29 @@ def _for_wire(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
     return out
 
 
-def nim_model(client: Any, model: str, *, max_tokens: int = 1024) -> ModelFn:
+#: Per-task teacher thinking depth. The effort is a property of the *task*,
+#: not of the teacher: a grep-and-count needs one line of thought, a
+#: multi-file bug needs the teacher to actually deliberate.
+#:
+#: GLM-5.3-Flash defaults to ``max`` when the field is absent (ADR 0009),
+#: which is the wrong default for a small student — it produces 2,000-token
+#: think blocks to teach a 500M model to be brief, and it costs roughly an
+#: order of magnitude more tokens per trajectory. So the pipeline sets it
+#: explicitly, per task, and the telegraphic compressor cleans up whatever
+#: comes back.
+TASK_REASONING_EFFORT: Dict[str, str] = {
+    "fix_test": "high",     # one bug, but it must read the failing test first
+    "terminal": "low",      # list, grep, count
+    "rag": "low",           # search, read one document, cite it
+    "memory": "low",        # store, recall, report
+    "math": "low",          # write a script, run it, read the number
+    "repomap": "high",      # choose which symbols matter, then read them
+    "recovery": "high",     # the first attempt fails; the teacher must adapt
+}
+
+
+def nim_model(client: Any, model: str, *, max_tokens: int = 1024,
+              reasoning_effort: Optional[str] = None) -> ModelFn:
     """A teacher over NIM as the harness's ``ModelFn``.
 
     The id is license-gated here, at the factory, so a refused teacher
@@ -359,14 +411,28 @@ def nim_model(client: Any, model: str, *, max_tokens: int = 1024) -> ModelFn:
     The dialect instruction is added on every call: a teacher that speaks its
     own tool format would otherwise emit calls the harness cannot parse, and
     the resulting trajectory is rejected as a malformed call.
+
+    ``reasoning_effort`` is passed through to the API **unchanged**. It is
+    never defaulted here: a teacher that does not accept the field rejects
+    the request outright, and the caller's own default (see
+    :data:`TASK_REASONING_EFFORT`) is the teacher's business, not this
+    factory's.
     """
     ok, reason = teacher_allowed(model)
     if not ok:
         raise ValueError(f"refused teacher: {reason}")
 
     def chat(messages):
+        # ``include_reasoning=True`` keeps the teacher's **own** reasoning:
+        # NIM returns it in a separate ``reasoning_content`` field, and
+        # dropping it forced the teacher to re-type its thinking inline --
+        # which GLM did on the first message and then stopped doing, so two
+        # thirds of the turns lost their reasoning and the final answer had
+        # no think block at all (audit 14, measured live).
         return client.chat(model, _for_wire(list(messages)),
-                           max_tokens=max_tokens)
+                           max_tokens=max_tokens,
+                           reasoning_effort=reasoning_effort,
+                           include_reasoning=True)
 
     return chat
 
@@ -412,17 +478,17 @@ def session_to_trajectory(result: Any, *, example_id: str, example_class: str,
                                 "id": c.id} for c in calls],
             })
         elif role == "tool":
-            if content.startswith(TOOL_RESULT_OPEN):
-                inner = content[len(TOOL_RESULT_OPEN):]
-                if inner.endswith(TOOL_RESULT_CLOSE):
-                    inner = inner[: -len(TOOL_RESULT_CLOSE)]
-            else:
-                inner = content
-            try:
-                payload = json.loads(inner)
-            except json.JSONDecodeError:
-                payload = {"raw": inner}
-            turns.append({"role": "tool_result", "payload": payload})
+            # A tool message may carry several result blocks — one per call
+            # the model made in that message (parallel read-only calls). The
+            # runtime's own parser reads them all, so the trajectory must
+            # too: parsing only the first block silently dropped the other
+            # ids and the SFT validator rejected the trace as unpaired
+            # (audit 14).
+            payloads = parse_result_blocks(content)
+            if not payloads:
+                payloads = [{"raw": content}]
+            for payload in payloads:
+                turns.append({"role": "tool_result", "payload": payload})
 
     checks: List[Dict[str, Any]] = []
     if verifier is not None:
@@ -448,15 +514,49 @@ def session_to_trajectory(result: Any, *, example_id: str, example_class: str,
         "tool_rounds": result.loop.tool_rounds,
         "loop": result.loop.to_json(),
         "turns": turns,
-        "answer": result.answer,
+        # The **loop's** answer — the one the recorded turns produced. The
+        # session's own answer is the *post-repair* one: when Verified Mode
+        # flagged the teacher's answer, the session asked for a correction
+        # and kept that instead. Shipping the repaired text under the
+        # original turns would train the student on a transcript that never
+        # happened (audit 14, found by running the live GLM teacher).
+        "answer": result.loop.answer,
+        # What the session thought of that answer, so the validator can tell
+        # "the teacher answered and it was checked" from "the answer needed
+        # a repair" and from "the teacher never finished".
+        "verification": {
+            "repairs": len(result.repairs),
+            "verified": bool(result.verified),
+            "flagged": list(result.problems()),
+        },
         "checks": checks,
     }
 
 
 def run_task(spec: Dict[str, Any], model_fn: ModelFn, *, teacher: str,
              example_id: str, root: str, mode: str = THINK.name,
-             verifier: Optional[Verifier] = None) -> Dict[str, Any]:
-    """One scripted task end-to-end → a validated-ready trajectory."""
+             verifier: Optional[Verifier] = None,
+             compress: bool = True) -> Dict[str, Any]:
+    """One scripted task end-to-end → a validated-ready trajectory.
+
+    ``compress`` runs the teacher's reasoning through the telegraphic
+    compressor (ADR 0009). A frontier teacher writes 2,000-token think
+    blocks; distilling those verbatim teaches a small student to ramble.
+    The compressor is structural, never a model summary, and it keeps the
+    source when it cannot make it shorter — so this can only lose
+    verbosity, never meaning.
+
+    The session runs with **no repair round** (``max_repairs=0``). A repair
+    asks the teacher to rewrite its answer after Verified Mode flagged it,
+    and the rewritten answer belongs to a *different* transcript than the
+    recorded turns — so the trajectory would show one run and answer with
+    another (audit 14). The verdict itself is kept, in
+    ``trajectory["verification"]``, and the validator reads it: for the
+    classes whose whole point is citing evidence (RAG, memory) an
+    unverified answer is refused; for the classes whose evidence is a
+    *check* (the test suite passed, the file was written) the check is the
+    proof and the claim-level verdict is informational.
+    """
     task_root = spec.get("root", root)
     for name, content in spec["files"].items():
         path = os.path.join(task_root, name)
@@ -484,7 +584,8 @@ def run_task(spec: Dict[str, Any], model_fn: ModelFn, *, teacher: str,
     elif spec["class"] == "repomap":
         from kislap.core.repomap import build_repo_map, register_repo_map_tools
 
-        register_repo_map_tools(registry, build_repo_map(spec["root"]))
+        register_repo_map_tools(registry, build_repo_map(spec["root"]),
+                                verifier)
 
     elif spec["class"] == "memory":
         from kislap.core.knowledge_tools import register_memory_tools
@@ -492,16 +593,28 @@ def run_task(spec: Dict[str, Any], model_fn: ModelFn, *, teacher: str,
 
         register_memory_tools(registry, MemoryStore(spec["memory_path"]), verifier)
 
-    config = SessionConfig(mode=mode_from_name(mode), remember=False)
+    config = SessionConfig(mode=mode_from_name(mode), remember=False,
+                           max_repairs=0)
     session = Session(model_fn, tools=registry, config=config,
                       verifier=verifier)
     result = session.run(spec["task"])
 
     system = default_system_prompt(spec["task"], registry, mode_from_name(mode))
-    return session_to_trajectory(
+    trajectory = session_to_trajectory(
         result, example_id=example_id, example_class=spec["class"],
         mode=mode, task=spec["task"], system=system, teacher=teacher,
         verifier=verifier)
+    if compress:
+        from kislap.train.telegraphic import compress_trace
+
+        trajectory["turns"] = compress_trace(trajectory["turns"])
+        # The *answer* is deliberately NOT compressed. The compressor is a
+        # phase extractor: it keeps the goal/state/plan/risk blocks and
+        # drops the prose around them. That is right for a teacher's
+        # reasoning and wrong for a deliverable — an answer that happens
+        # to contain "plan:" would lose everything but its plan. The
+        # answer is the student's target behaviour; it stays verbatim.
+    return trajectory
 
 
 def mode_from_name(name: str):

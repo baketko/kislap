@@ -31,9 +31,9 @@ from kislap.core.verify import Verifier  # noqa: E402
 from kislap.train import sft_examples  # noqa: E402
 from kislap.train.trace_factory import (  # noqa: E402
     TASKS,
+    TASK_REASONING_EFFORT,
     nim_model,
     run_task,
-    scripted_model,
 )
 
 SCRIPTED = [
@@ -96,7 +96,7 @@ MEMORY_SCRIPTED = [
     '{"tool": "recall", "args": {"query": "pilot batch size"}, "id": "m2"}\n'
     "<|/tool_call|>",
     '<|think|>Recall returned the stored entry.</|think|>\n'
-    "The stored batch size is 8.",
+    "The stored batch size is 8 (mem#1).",
 ]
 
 MATH_SCRIPTED = [
@@ -109,6 +109,21 @@ MATH_SCRIPTED = [
     '{"tool": "run_command", "args": {"command": "python3 compute.py"}, "id": "a2"}\n'
     "<|/tool_call|>",
     '<|think|>The run printed the number.</|think|>\n1,060,000,000 tokens.',
+]
+
+# The repo-map task must consult the map *before* reading anything: that is
+# the capability, and a script that reads the file directly would prove
+# nothing.
+REPOMAP_SCRIPTED = [
+    '<|think|>The map says which file defines the symbol.</|think|>\n'
+    '<|tool_call|>\n'
+    '{"tool": "code_map", "args": {}, "id": "p1"}\n'
+    "<|/tool_call|>",
+    '<|think|>Now find where add is defined.</|think|>\n<|tool_call|>\n'
+    '{"tool": "find_symbol", "args": {"name": "add"}, "id": "p2"}\n'
+    "<|/tool_call|>",
+    '<|think|>The map points at mathutil.py.</|think|>\n'
+    "The add() function is defined in mathutil.py (found via the repo map).",
 ]
 
 
@@ -126,6 +141,22 @@ def main() -> int:
     parser.add_argument("--model", default="",
                         help="teacher model id (required with --live; "
                              "license-gated)")
+    parser.add_argument("--reasoning-effort", default="",
+                        help="override the teacher's thinking depth for every "
+                             "task (low/high/max); empty uses the per-task "
+                             "default in trace_factory.TASK_REASONING_EFFORT")
+    parser.add_argument("--run-id", default="",
+                        help="a unique suffix for the example ids, so several "
+                             "runs of the same task do not collide in the "
+                             "merged corpus")
+    parser.add_argument("--no-compress", action="store_true",
+                        help="keep the teacher's verbose reasoning instead of "
+                             "compressing it into telegraphic checkpoints")
+    parser.add_argument("--attempts", type=int, default=1,
+                        help="how many times to try each task before giving up "
+                             "(best-of-N). A live teacher is sampled, so one "
+                             "attempt per task is a lottery; three is a fair "
+                             "price for a valid trajectory")
     args = parser.parse_args()
 
     if args.live:
@@ -148,7 +179,7 @@ def main() -> int:
             return 3
         from kislap.nim import NimClient
 
-        model_fn = nim_model(NimClient(api_key=key), args.model)
+        client = NimClient(api_key=key)
         teacher = args.model
     else:
         # Offline: every task gets a scripted model, so the whole pipeline
@@ -157,32 +188,65 @@ def main() -> int:
         # a shipped SFT set (audit track 13).
         scripts = {"fix_test": SCRIPTED, "terminal": TERMINAL_SCRIPTED,
                    "rag": RAG_SCRIPTED, "memory": MEMORY_SCRIPTED,
-                   "math": MATH_SCRIPTED}
-        model_fn = scripted_model(SCRIPTED)  # replaced per task below
+                   "math": MATH_SCRIPTED, "repomap": REPOMAP_SCRIPTED}
         teacher = "scripted-offline"
         live = False
     live = args.live
 
     trajectories = []
+    failures = []
     for name in [t for t in args.tasks.split(",") if t]:
         builder = TASKS.get(name)
         if builder is None:
             print(f"unknown task {name!r}; known: {', '.join(sorted(TASKS))}")
             return 2
-        verifier = Verifier()
-        with tempfile.TemporaryDirectory() as tmp:
-            spec = builder(tmp)
-            if not live:
-                from kislap.train.trace_factory import scripted_model as sm
+        suffix = f"-{args.run_id}" if args.run_id else ""
+        # Best-of-N per task. A live teacher is *sampled*: the same task
+        # produces a valid trajectory only some of the time (it may answer
+        # without thinking, may not cite its evidence, may not finish the
+        # work). Each attempt is a fresh, independent draw, and the first
+        # one that passes the quality bar is kept.
+        for attempt in range(1, max(1, args.attempts) + 1):
+            verifier = Verifier()
+            with tempfile.TemporaryDirectory() as tmp:
+                spec = builder(tmp)
+                if not live:
+                    from kislap.train.trace_factory import scripted_model as sm
 
-                model_fn = sm(scripts.get(name, SCRIPTED))
-            trajectories.append(run_task(
-                spec, model_fn, teacher=teacher,
-                example_id=f"{name}-0001", root=tmp, verifier=verifier))
+                    model_fn = sm(scripts.get(name, SCRIPTED))
+                else:
+                    # The effort is per task (ADR 0009): a grep-and-count
+                    # needs one line of thought; a multi-file bug needs
+                    # deliberation.
+                    effort = (args.reasoning_effort
+                              or TASK_REASONING_EFFORT.get(name, "low"))
+                    model_fn = nim_model(client, args.model,
+                                         reasoning_effort=effort)
+                example_id = f"{name}{suffix}-{attempt:04d}"
+                trajectory = run_task(
+                    spec, model_fn, teacher=teacher,
+                    example_id=example_id, root=tmp, verifier=verifier,
+                    compress=not args.no_compress)
+            probe = trajectory
+            if not live:
+                # The scripted label is refused from a shipped set by
+                # design, so the *quality* bar is measured with the label
+                # substituted. The written record keeps the real label.
+                probe = dict(trajectory, teacher="google/gemma-3-27b-it")
+            issues = sft_examples.validate(probe)
+            if issues:
+                failures.append((example_id, issues))
+                if attempt < max(1, args.attempts):
+                    continue
+                break
+            trajectories.append(trajectory)
+            break
 
     summary = sft_examples.write_examples(args.out, trajectories)
     print(f"wrote {summary['written']} trajectory/ies to {args.out} "
           f"({summary['rejected']} rejected)")
+    for example_id, issues in failures:
+        print(f"  failed {example_id}:", "; ".join(issues)[:200])
 
     if args.offline_proof and not live:
         # The offline factory is a PIPELINE PROOF, and the set gate refuses
@@ -204,7 +268,6 @@ def main() -> int:
         print(f"offline proof: {would_pass}/{len(trajectories)} would pass the "
               f"quality bar with a real teacher label")
         print("  (the scripted label is refused from a shipped set by design)")
-
     if "error" in summary:
         for item in summary.get("rejected_detail", []):
             print("  rejected", item["id"], ":", "; ".join(item["issues"])[:200])
