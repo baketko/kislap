@@ -14,8 +14,8 @@ This file is the checklist view of the same plan.
 | M3 | Tokenizer decision + pilot data | Loss bake-off picks the tokenizer; ~1B-token uint16 shards on Kaggle | **active** — tokenizer settled (bpe32k, ADR 0006/0007); 200M-token corpus built, the 1B-token build is open |
 | M4 | Pilot ablations | 53M pilot: architecture/mix/LR ablations; winners frozen into Nano | **active** — 5 rows recorded (`pilot_base` 3.7165 leads; `pilot_v2` 3.7034/1.4910 bpb awaits seed-1338) |
 | M5 | Nano pretrain | 275M model, staged context 4k→8k→32k→64k, ~20B tokens on free T4 tiers | planned |
-| M6 | Post-training | SFT on Filipino/English + reasoning traces (distilled from licensed teachers), tool-call format | planned |
-| M7 | Kislap Core | Agent harness: tools, MCP, RAG, memory, sandbox tiers, subagents, self-correction | in progress (core built + P7 gate green; subagents/self-correction not composed) |
+| M6 | Post-training | SFT on Filipino/English + reasoning traces (distilled from licensed teachers), tool-call format | **active** — factory + kernel + teacher all land; the corpus is the only open item (14 → hundreds) |
+| M7 | Kislap Core | Agent harness: tools, MCP, RAG, memory, sandbox tiers, subagents, self-correction | **done** except self-correction's critique/escalation helpers (repair rounds run) |
 | M8 | Forge + Bench + Console | Builder workflows, eval suite (incl. Verified Mode), credentials console polish | **bench run** (first real score published; Forge + Console v2 still planned) |
 | M9 | Kislap Serve | One server, two API surfaces (OpenAI + Anthropic Messages), six-harness compatibility | code landed + security-hardened; torch KV backend proven (J1); **six-harness compatibility untested** |
 | M10 | Multimodal | Frozen vision tower + projector, cached embeddings, captioning/VQA gate | planned |
@@ -77,11 +77,24 @@ This file is the checklist view of the same plan.
 - [x] RAG with **citations** (source handle per chunk, resolvable by Verified Mode)
 - [x] Structured compaction that survives a compaction *and* a process restart
 - [x] Stdlib MCP client (streamable HTTP 2026-07-28 + stdio) with flat-dialect mapping
-- [ ] Subagent orchestration (own context, token budget, artifact list)
-- [ ] Self-correction loop (bounded retry → critique → escalation)
-- [ ] Verified Mode as a policy layer (verified / flagged)
-- [ ] Sandbox tier model (T0/T1/T2) on top of the existing T0 rlimit sandbox
-- [ ] Output policy: Filipino/English output, Taglish input-only, enforced at runtime
+- [x] Subagent orchestration (own context, token budget, artifact list) — composed into `Session`
+- [~] Self-correction loop — bounded repair rounds run; the critique/escalation helpers exist but are not composed into a run
+- [x] Verified Mode as a policy layer (verified / flagged)
+- [x] Sandbox tier model (T0/T1) on top of the existing T0 rlimit sandbox
+- [x] Output policy: Filipino/English output, Taglish input-only, enforced at runtime
+- [x] **RAG and memory are callable tools** (`core/knowledge_tools.py`) — they were library-only until track 13, which is why `rag`/`memory` SFT tasks could not exist
+- [x] **Tool-first policy** (`LoopConfig.require_tool_call`) — a model that would answer from its own weights when tools are available is nudged, not obeyed
+
+## M6 exit criteria (post-training — the only phase that is genuinely early)
+
+- [x] SFT trajectory factory: real workspaces, real sandbox, real verifier, **five** task classes (fix_test, terminal, rag, memory, math)
+- [x] Anti-slop quality bar: no unmeasured outcome, wire round-trip through the runtime's own parser, license gate in code, **and a set gate that refuses the scripted stand-in**
+- [x] A working license-gated teacher (NVIDIA Nemotron, ADR 0008) producing valid trajectories with real passed checks
+- [x] The SFT kernel (`train/kernels/sft/run.py`): consumes the trajectories, dedups, reports the class/teacher mix, one shard per document
+- [x] `--init-from` in the pretrain loop: weights-only initialisation with a fresh optimizer, step and token count
+- [ ] **A few hundred trajectories** — the pool is 14 and growing (best-of-N, API-only, no GPU quota)
+- [ ] **The SFT run itself** — gated on the 200M pretraining checkpoint
+- [ ] A bench score before/after, so the SFT is judged rather than narrated
 
 ## Open decisions blocking the next phase
 
