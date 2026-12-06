@@ -106,6 +106,7 @@ def build_agent(chat: Callable[[List[Dict[str, str]]], str], *,
                 memory_path: str = "", rag_dir: str = "",
                 mode: Any = DEFAULT_MODE,
                 max_tool_rounds: Optional[int] = None,
+                require_tool_call: bool = False,
                 ) -> AgentWiring:
     """Assemble a :class:`Session` around a chat callable.
 
@@ -160,6 +161,7 @@ def build_agent(chat: Callable[[List[Dict[str, str]]], str], *,
         mode=selected,
         max_tool_rounds=max_tool_rounds,
         remember=memory is not None,
+        require_tool_call=require_tool_call,
     )
     session = Session(chat, tools=registry, config=config, memory=memory, rag=rag)
     return AgentWiring(session=session, tool_names=list(registry.names()),

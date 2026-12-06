@@ -725,6 +725,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--mode", default="think",
                         choices=("flash", "think", "boost"),
                         help="reasoning mode for the session")
+    parser.add_argument("--require-tool-call", action="store_true",
+                        help="tool-first policy: the model must call a tool "
+                             "before it may answer (bounded nudges)")
     parser.add_argument("--max-tool-rounds", type=int, default=0,
                         help="tool rounds per turn (0 = the mode's budget)")
     parser.add_argument("--trace", default="",
@@ -781,6 +784,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 rag_dir=args.rag,
                 mode=args.mode,
                 max_tool_rounds=args.max_tool_rounds or None,
+                require_tool_call=args.require_tool_call,
             )
         except (AgentConfigError, ValueError) as e:
             print(f"cannot wire the agent: {e}")

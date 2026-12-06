@@ -1,6 +1,6 @@
 """The agent loop: model ⇄ tools, under a mode policy, with a replayable trace.
 
-The loop is deliberately tiny and deterministic. It owns four things and
+The loop is deliberately tiny and deterministic. It owns five things and
 nothing else:
 
 1. **The conversation** — a list of ``{"role", "content"}`` dicts. No class,
@@ -11,9 +11,13 @@ nothing else:
 3. **The mode policy** — the thinking budget and the tool-round cap come from
    the :mod:`kislap.core.modes` mode, so "Flash never thinks" is enforced
    here rather than hoped for in a prompt.
-4. **The trace** — every model call, every tool call and every result is
-   recorded, so a run can be replayed and audited afterwards. The trace is
-   the harness's answer to "what actually happened?".
+4. **The tool-first policy** — with tools registered, a model that would
+   answer from its own weights is nudged (bounded), not obeyed. Enforced
+   here because a 53–275M model has not learned to call tools reliably and
+   "the prompt said so" is not a mechanism.
+5. **The trace** — every model call, every tool call, every result and every
+   nudge is recorded, so a run can be replayed and audited afterwards. The
+   trace is the harness's answer to "what actually happened?".
 
 Nothing in this module knows about HTTP, models, or the filesystem. The model
 is any callable, which is what makes the loop testable without a GPU and
@@ -43,6 +47,16 @@ class LoopConfig:
     max_malformed_calls: int = 2
     system_prompt: str = ""
     include_tools_in_prompt: bool = True
+    #: **Tool-first policy.** When tools are registered, the model may not
+    #: answer from its own weights until it has called at least one — and the
+    #: answer it produces must be a response to what a tool actually
+    #: returned. This is the "always-on tool calling" the spec asks for, and
+    #: it is enforced here rather than hoped for in a prompt: a small model
+    #: that has not been trained to call tools will simply answer, and a
+    #: nudge costs one extra model call. ``max_nudges`` bounds the retries so
+    #: a model that refuses cannot pin the loop.
+    require_tool_call: bool = False
+    max_nudges: int = 2
 
     def tool_rounds(self) -> int:
         if self.max_tool_rounds is not None:
@@ -73,6 +87,7 @@ class LoopResult:
     tool_rounds: int = 0
     model_calls: int = 0
     malformed_calls: int = 0
+    nudges: int = 0
     stop_reason: str = "answer"
     thinking_truncated: bool = False
 
@@ -105,6 +120,7 @@ class LoopResult:
             "tool_rounds": self.tool_rounds,
             "model_calls": self.model_calls,
             "malformed_calls": self.malformed_calls,
+            "nudges": self.nudges,
             "stop_reason": self.stop_reason,
             "thinking_truncated": self.thinking_truncated,
         }
@@ -222,6 +238,27 @@ class AgentLoop:
                 continue
 
             if not calls:
+                # Tool-first policy: a model that would answer from its own
+                # weights when tools are available is nudged, not obeyed. The
+                # nudge is a tool message (not a user message) so the model
+                # sees it as the harness's instruction and the trace records
+                # exactly why the call was made.
+                if (self.config.require_tool_call
+                        and result.nudges < self.config.max_nudges
+                        and self.registry.names()
+                        and result.tool_rounds == 0
+                        and result.tool_rounds < max_rounds):
+                    result.nudges += 1
+                    result.trace.append(TraceEntry("nudge", {
+                        "round": result.tool_rounds,
+                        "reason": "no tool call; tool-first policy",
+                        "nudges": result.nudges,
+                    }))
+                    messages.append({"role": "tool", "content":
+                        "You did not call a tool. Call exactly one of: "
+                        + ", ".join(self.registry.names())})
+                    result.messages.append(messages[-1])
+                    continue
                 # No tool calls → this is the answer.
                 final, thinking, truncated = enforce_thinking_budget(text, self.config.mode)
                 result.answer = final

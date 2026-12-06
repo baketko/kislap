@@ -79,6 +79,12 @@ class SessionConfig:
     preamble: str = ""
     max_tool_rounds: Optional[int] = None
     max_model_calls: int = 32
+    #: **Tool-first policy** (see ``kislap.core.loop.LoopConfig``): with tools
+    #: registered the model must call one before it may answer. This is the
+    #: "always-on tool calling" requirement, and it is a runtime policy
+    #: rather than a property of the weights — a small model that has not
+    #: learned to call tools is nudged, not obeyed. ``max_nudges`` bounds it.
+    require_tool_call: bool = False
 
 
 @dataclass
@@ -275,6 +281,7 @@ class Session:
             max_tool_rounds=self.config.max_tool_rounds,
             max_model_calls=self.config.max_model_calls,
             system_prompt=self._system_prompt(task, blocks, system),
+            require_tool_call=self.config.require_tool_call,
         )
         loop = AgentLoop(self.tools, self.model, config)
         loop_result = loop.run(task, history=messages)

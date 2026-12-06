@@ -229,6 +229,106 @@ class TestModeEnforcement(unittest.TestCase):
         self.assertIn(long, result.answer)
 
 
+class TestToolFirstPolicy(unittest.TestCase):
+    """The "always-on tool calling" requirement, enforced not hoped for.
+
+    A model that answers from its own weights when tools are available is
+    nudged, not obeyed. The nudge is bounded, recorded in the trace, and
+    delivered as a tool message so the model sees it as the harness's
+    instruction rather than the user's.
+    """
+
+    def _registry(self):
+        registry = ToolRegistry()
+        registry.register(ToolSpec("probe", "a test tool",
+                                   (("q", "string", True),)),
+                          lambda args: f"probed {args['q']}")
+        return registry
+
+    def test_a_model_that_ignores_tools_is_nudged_until_it_calls(self):
+        model = ScriptedModel([
+            "I can answer from memory: 42.",                       # no call
+            "Still thinking, no tool needed.",                     # no call
+            '<|tool_call|>\n{"tool": "probe", "args": {"q": "x"}, "id": "t1"}\n'
+            "<|/tool_call|>",                                     # finally calls
+            "The probe returned x.",                              # the answer
+        ])
+        cfg = LoopConfig(mode=THINK, require_tool_call=True, max_nudges=3)
+        result = AgentLoop(self._registry(), model, cfg).run("what is 6*7?")
+        self.assertEqual(result.nudges, 2, "two nudges before it called")
+        self.assertEqual(result.tool_rounds, 1)
+        self.assertEqual(result.stop_reason, "answer")
+        # The answer comes after a real tool result: the tool ran, and the
+        # answer is the model's response to it — not a memory guess.
+        self.assertEqual(result.tool_results[0].content, "probed x")
+        self.assertEqual(result.answer, "The probe returned x.")
+        nudges = [e for e in result.trace if e.kind == "nudge"]
+        self.assertEqual(len(nudges), 2)
+        self.assertIn("no tool call", nudges[0].payload["reason"])
+
+    def test_the_nudge_is_bounded(self):
+        # A model that refuses is not allowed to pin the loop: it answers
+        # after max_nudges, and the fact that it was nudged is in the result.
+        model = ScriptedModel(["no tool for me"] * 10)
+        cfg = LoopConfig(mode=THINK, require_tool_call=True, max_nudges=2)
+        result = AgentLoop(self._registry(), model, cfg).run("go")
+        self.assertEqual(result.nudges, 2)
+        self.assertEqual(result.stop_reason, "answer")
+        self.assertLessEqual(result.model_calls, cfg.max_model_calls)
+
+    def test_the_policy_is_off_by_default(self):
+        # Default behaviour is unchanged: a model that answers without tools
+        # is obeyed, so nobody's averages move without opting in.
+        model = ScriptedModel(["plain answer"])
+        cfg = LoopConfig(mode=THINK)
+        result = AgentLoop(self._registry(), model, cfg).run("go")
+        self.assertEqual(result.nudges, 0)
+        self.assertEqual(result.answer, "plain answer")
+
+    def test_no_tools_no_nudge(self):
+        # With an empty registry there is nothing to call, so the policy
+        # cannot fire — a chat-only call stays chat-only.
+        model = ScriptedModel(["plain answer"])
+        cfg = LoopConfig(mode=THINK, require_tool_call=True)
+        result = AgentLoop(ToolRegistry(), model, cfg).run("go")
+        self.assertEqual(result.nudges, 0)
+        self.assertEqual(result.answer, "plain answer")
+
+    def test_the_nudge_reaches_the_model_as_a_tool_message(self):
+        model = ScriptedModel(["no call", "still no call", "and again"])
+        cfg = LoopConfig(mode=THINK, require_tool_call=True, max_nudges=1)
+        AgentLoop(self._registry(), model, cfg).run("go")
+        # The model must have been shown the nudge, or it cannot act on it.
+        second_call = model.seen[1] if len(model.seen) > 1 else []
+        self.assertTrue(any(m.get("role") == "tool" for m in second_call))
+
+    def test_the_nudge_names_the_available_tools(self):
+        model = ScriptedModel(["no call", "and no call again"])
+        cfg = LoopConfig(mode=THINK, require_tool_call=True, max_nudges=1)
+        result = AgentLoop(self._registry(), model, cfg).run("go")
+        self.assertEqual(result.nudges, 1)
+        tool_messages = [m for m in result.messages if m.get("role") == "tool"]
+        self.assertTrue(tool_messages, "the nudge is a tool message")
+        self.assertIn("probe", tool_messages[0]["content"])
+
+    def test_one_tool_call_is_enough_and_the_answer_is_accepted(self):
+        # The policy is "call a tool at least once before answering", not
+        # "call a tool on every turn". A model that calls once and then
+        # answers is obeyed — the first draft nudged it again after the tool
+        # result, which would have made a correct run into a stale loop.
+        model = ScriptedModel([
+            '<|tool_call|>\n{"tool": "probe", "args": {"q": "x"}, "id": "t1"}\n'
+            "<|/tool_call|>",
+            "The probe returned x.",
+        ])
+        cfg = LoopConfig(mode=THINK, require_tool_call=True)
+        result = AgentLoop(self._registry(), model, cfg).run("go")
+        self.assertEqual(result.nudges, 0)
+        self.assertEqual(result.tool_rounds, 1)
+        self.assertEqual(result.answer, "The probe returned x.")
+        self.assertFalse(any(e.kind == "nudge" for e in result.trace))
+
+
 class TestModelFailure(unittest.TestCase):
     def test_a_crashing_model_is_a_stop_reason_not_an_exception(self):
         def broken(_messages):
