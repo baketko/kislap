@@ -40,6 +40,13 @@ ALLOWED_FAMILIES: Dict[str, Tuple[str, str]] = {
     # produces English traces; Filipino output data remains an open item.
     "nemotron": ("NVIDIA Nemotron Open Model License",
                  "Apache-style; derivative works and commercial use permitted"),
+    # GLM-5.3-Flash: MIT on the HuggingFace model card (zai-org/GLM-5.3-Flash,
+    # verified 2026-12-05), 320B total / 18B active, natively multimodal, and
+    # it carries an explicit reasoning_effort control (low/high/max) -- which
+    # is what makes it useful as a *teacher*: the thinking depth of the
+    # distilled trace can be set per task rather than inherited from whatever
+    # the model happens to default to. See ADR 0009.
+    "glm": ("MIT", "model card license; distillation permitted"),
     # The offline stand-in for FACTORY PIPELINE TESTS only — it proves the
     # harness-to-SFT plumbing without network or credentials. It is NOT a
     # teacher. It is allowed through the *license* check so a factory run

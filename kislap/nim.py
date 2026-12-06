@@ -128,7 +128,20 @@ class NimClient:
         temperature: float = 0.6,
         top_p: float = 0.95,
         stop: Optional[Sequence[str]] = None,
+        reasoning_effort: Optional[str] = None,
     ) -> str:
+        """One chat completion.
+
+        ``reasoning_effort`` is the teacher's thinking-depth control
+        (``low`` / ``high`` / ``max`` on GLM-5.3-Flash; also accepted by other
+        reasoning models). It is passed through *unchanged* rather than
+        defaulted here, because the model cards disagree: GLM-5.3-Flash
+        defaults to ``max`` when the field is absent or unrecognised, which is
+        exactly the wrong default for distilling a small student -- it would
+        produce 2,000-token think blocks to teach a 500M model to be brief.
+        A caller that does not pass it gets the teacher's own default; the
+        distillation pipeline passes it explicitly.
+        """
         payload: Dict[str, Any] = {
             "model": model,
             "messages": list(messages),
@@ -136,6 +149,8 @@ class NimClient:
             "temperature": temperature,
             "top_p": top_p,
         }
+        if reasoning_effort:
+            payload["reasoning_effort"] = str(reasoning_effort)
         if stop:
             payload["stop"] = list(stop)
         data = self._request("/chat/completions", payload)
