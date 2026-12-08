@@ -16,6 +16,15 @@ What it does not pretend
 * Streaming is accepted (clients request it), but the model call is not
   incremental yet: the response is sent as **one** delta followed by the
   terminator. The shape is correct, the latency win is not claimed.
+* **Sampling controls are ignored.** ``temperature``, ``top_p``, ``top_k``,
+  ``max_tokens``, ``stop``/``stop_sequences``, ``n`` and the penalty fields are
+  accepted (every client sends some of them) and then dropped: the callable
+  this server wraps is ``messages -> text``, and the generation config belongs
+  to the backend (``ChatModel.max_new_tokens`` / ``stop_strings`` /
+  ``Sampler``). The first request that asks for something other than the
+  backend's own setting logs the ignored field on stderr, because silently
+  honouring a *different* budget is worse than saying so. A client that needs
+  a per-request budget must construct the backend with it.
 * A client's **tool definitions** are still ignored — the harness has its own
   tool registry. What *is* translated is the model's own tool-call dialect
   (``<|tool_call|>``) into the wire shapes: an OpenAI ``tool_calls`` array or
@@ -209,6 +218,57 @@ def _with_client_tools(messages: List[Message],
 
 def _completion_id() -> str:
     return "chatcmpl-" + uuid.uuid4().hex[:24]
+
+
+#: Sampling fields this server accepts but cannot honour (see the module
+#: docstring): ``messages -> text`` carries no generation config. The value is
+#: the neutral default, so a client that sends it is asking for nothing.
+_IGNORED_SAMPLING: Dict[str, Any] = {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "max_tokens": None,
+    "max_completion_tokens": None,
+    "stop": None,
+    "stop_sequences": None,
+    "n": 1,
+    "presence_penalty": 0.0,
+    "frequency_penalty": 0.0,
+    "repetition_penalty": 1.0,
+    "seed": None,
+}
+
+_WARNED_SAMPLING: set = set()
+
+
+def ignored_sampling(body: Dict[str, Any]) -> List[str]:
+    """The sampling fields in ``body`` that ask for something we would drop."""
+    out = []
+    for name, neutral in _IGNORED_SAMPLING.items():
+        if name not in body:
+            continue
+        value = body[name]
+        if value == neutral or value is None:
+            continue
+        out.append(name)
+    return out
+
+
+def note_ignored_sampling(body: Dict[str, Any]) -> List[str]:
+    """Warn once per ignored field; return what was ignored.
+
+    Same rule as the GQA fallback (audit N17): a silent drop reads as "the
+    budget was honoured" when it was not, so the first occurrence is visible
+    and the noise stays bounded.
+    """
+    ignored = ignored_sampling(body)
+    for name in ignored:
+        if name in _WARNED_SAMPLING:
+            continue
+        _WARNED_SAMPLING.add(name)
+        print(f"sampling field {name!r} ignored: this server takes the "
+              f"backend's own generation config", flush=True)
+    return ignored
 
 
 def split_tool_calls(text: str) -> Tuple[str, List[ToolCall], List[str]]:
@@ -500,7 +560,14 @@ def create_server(
 
         def _openai(self, body: Dict[str, Any]) -> None:
             model = str(body.get("model") or state["model"])
-            client_tools = parse_openai_tools(body)
+            note_ignored_sampling(body)
+            try:
+                client_tools = parse_openai_tools(body)
+            except ValueError as e:
+                # A malformed `tools` array is the client's error, not a
+                # server crash: an escaping ValueError closes the connection
+                # with no HTTP response at all (audit S1).
+                raise ServeError(str(e), 400, "invalid_request_error") from None
             for tool in skipped_tools(client_tools):
                 # A required nested/object property the flat dialect cannot
                 # carry. Log it: silently offering a tool the model cannot
@@ -546,7 +613,11 @@ def create_server(
         def _anthropic(self, body: Dict[str, Any]) -> None:
             messages = anthropic_messages(body)
             model = str(body.get("model") or state["model"])
-            client_tools = parse_anthropic_tools(body)
+            note_ignored_sampling(body)
+            try:
+                client_tools = parse_anthropic_tools(body)
+            except ValueError as e:
+                raise ServeError(str(e), 400, "invalid_request_error") from None
             for tool in skipped_tools(client_tools):
                 print(f"client tool {tool.name!r} skipped: required "
                       f"{', '.join(tool.unsupported)} cannot be expressed",

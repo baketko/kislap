@@ -5,8 +5,8 @@ interface, and the difference between them is written down:
 
 | Tier | Filesystem | Network | Use |
 |---|---|---|---|
-| **T0** | read-only scratch | none | untrusted inspection |
-| **T1** | workspace rw | proxied allowlist | coding agents (default) |
+| **T0** | scratch; write coreutils denied | network binaries denied, proxies pinned | untrusted inspection |
+| **T1** | workspace rw | unreserved; the allowlist is checked by the harness, not enforced on a child | coding agents (default) |
 | **T2** | workspace rw | full | trusted, user-approved |
 
 This module turns that table into something enforceable:
@@ -14,12 +14,24 @@ This module turns that table into something enforceable:
 * **limits** — timeout, CPU time, memory, file size and output cap come
   from the tier, not from each call site;
 * **environment** — the secret scrub is applied at every tier, and the
-  network policy pins the proxy variables so a T0 child cannot reach the
-  network even though it inherits the environment;
-* **denials** — a command that obviously needs the network is refused at
-  T0 *before* it runs, with a readable reason;
+  network policy pins the proxy variables so a proxy-honouring T0 child
+  cannot reach the network even though it inherits the environment (a raw
+  socket, or an interpreter running code that opens one, is *not* covered);
+* **denials** — a command that obviously needs the network or obviously
+  writes is refused at T0 *before* it runs, with a readable reason. Only
+  ``argv[0]`` is inspected, so ``sh script.sh`` is not classified: the
+  denylist stops the accident, not the determined (see "Honest scope").
 * **path and URL checks** — the harness's own file and HTTP tools ask the
-  policy before touching anything.
+  policy before touching anything. ``TierPolicy.filesystem`` is
+  **descriptive**: nothing in this module enforces it, and
+  :func:`run_in_tier` never calls :func:`check_path`. Filesystem containment
+  for the agent's file tools is ``kislap/core/workspace.py``.
+* **the T1 allowlist is not sandbox-enforced.** :func:`apply_network_policy`
+  only touches the environment when ``network == "none"``: at T1 the child
+  inherits the host's proxy and can reach any host, so ``allowed_hosts`` is
+  a policy for :func:`check_url` (the harness's own fetch) and for the
+  prompt, not a wall around a shell command. Enforcing it on a child needs
+  an egress point this module does not have.
 
 **Honest scope.** T0 and T1 are *not* a security boundary against a
 same-UID process: the child runs as the same user and can chmod its own
@@ -129,7 +141,7 @@ DEFAULT_POLICIES: Dict[str, TierPolicy] = {
         mem_bytes=MIN_ADDRESS_SPACE,
         fsize_bytes=16 * 1024 * 1024,
         deny_network_binaries=True,
-        deny_write_binaries=False,
+        deny_write_binaries=True,
     ),
     T1: TierPolicy(
         name=T1,
@@ -188,7 +200,7 @@ def with_workspace(policy: TierPolicy, root: str,
         mem_bytes=policy.mem_bytes,
         fsize_bytes=policy.fsize_bytes,
         allowed_hosts=tuple(hosts) or policy.allowed_hosts,
-        write_roots=(os.path.abspath(root),) + tuple(policy.write_roots),
+        write_roots=(os.path.realpath(root),) + tuple(policy.write_roots),
         deny_network_binaries=policy.deny_network_binaries,
         deny_write_binaries=policy.deny_write_binaries,
     )
@@ -221,7 +233,15 @@ def with_limits(policy: TierPolicy, **overrides) -> TierPolicy:
 
 
 def _absolute(path: str, base: Optional[str] = None) -> str:
-    return os.path.abspath(os.path.join(base or os.getcwd(), path))
+    """The path a write would actually touch.
+
+    ``realpath``, not ``abspath``: ``abspath`` only normalises ``..`` and
+    never resolves a symlink, so ``ws/link -> /etc`` passed every
+    ``write_roots`` prefix check (audit S3). A path that does not exist yet
+    still resolves through its existing parents, which is the part that can
+    be a symlink.
+    """
+    return os.path.realpath(os.path.join(base or os.getcwd(), path))
 
 
 def check_path(path: str, policy: TierPolicy,
@@ -237,12 +257,13 @@ def check_path(path: str, policy: TierPolicy,
                        f"be written")
     if not policy.write_roots:
         # No declared root: only the working directory may be written.
-        cwd = os.path.abspath(base or os.getcwd())
+        cwd = os.path.realpath(base or os.getcwd())
         if resolved == cwd or resolved.startswith(cwd + os.sep):
             return True, ""
         return False, (f"{resolved} is outside the workspace {cwd}; "
                        f"tier {policy.name} does not allow writing there")
     for root in policy.write_roots:
+        root = os.path.realpath(root)
         if resolved == root or resolved.startswith(root + os.sep):
             return True, ""
     roots = ", ".join(policy.write_roots)
@@ -262,6 +283,9 @@ def check_url(url: str, policy: TierPolicy) -> Tuple[bool, str]:
     host = (parsed.hostname or "").lower()
     if not host:
         return False, "the URL has no host"
+    if parsed.scheme not in ("http", "https"):
+        return False, (f"tier {policy.name} only fetches http(s) URLs, not "
+                       f"{parsed.scheme or '(no scheme)'}")
     for allowed in policy.allowed_hosts:
         allowed = allowed.lower()
         if host == allowed or host.endswith("." + allowed):
@@ -407,8 +431,12 @@ def tier_prompt(policy: TierPolicy) -> str:
     """The one-line description of the sandbox the model is told about."""
     network = {
         "none": "no network access",
-        "allowlist": (f"network limited to {', '.join(policy.allowed_hosts)}"
-                      if policy.allowed_hosts else "network through the allowlist"),
+        # Honest: the allowlist is checked by the harness before *its* HTTP
+        # call; a command the model runs is not contained by it (audit S4).
+        "allowlist": (f"network through the harness only, limited to "
+                      f"{', '.join(policy.allowed_hosts)}"
+                      if policy.allowed_hosts
+                      else "network through the harness only"),
         "full": "full network access",
     }[policy.network]
     filesystem = ("read-only files" if not policy.writable

@@ -88,9 +88,10 @@ VAL_TOKENS = int(os.environ.get("KISLAP_VAL_TOKENS", "5000000"))
 #     target, so the union of all jobs reproduces MIX exactly.
 #
 # Per-source shards are safe for training because ``ShardLoader`` draws a
-# *uniformly random shard* per window — the mixture a batch sees is the shard
-# count mix, which is the token mix. (The audit's "shard order" risk is about
-# a sequential reader, which this loader never is.)
+# random shard per window **weighted by that shard's token count** (audit F4):
+# the mixture a batch sees is the token mix even when the last shard of a
+# slice is a short residue. (The audit's "shard order" risk is about a
+# sequential reader, which this loader never is.)
 JOB_INDEX = int(os.environ.get("KISLAP_JOB_INDEX", "0"))
 JOB_COUNT = int(os.environ.get("KISLAP_JOB_COUNT", "1"))
 #: Shard filename prefix. One job keeps the historical names; a sliced build
@@ -100,7 +101,14 @@ SHARD_PREFIX = "" if JOB_COUNT == 1 else f"j{JOB_INDEX}_"
 # broken (renamed, gated, truncated) and fails the kernel.
 MIN_SOURCE_RATIO = float(os.environ.get("KISLAP_MIN_SOURCE_RATIO", "0.5"))
 # How many rows the per-stream shuffle buffers (audit P5).
-SHUFFLE_BUFFER = int(os.environ.get("KISLAP_SHUFFLE_BUFFER", "10000"))
+#
+# Default **0** (off): the buffer is a file cache in disguise — it pulls
+# `buffer_size` rows ahead through the parquet reader and an 8 GB decoded
+# file stays resident, which is what killed five English runners (audit C6).
+# A source whose files are known to be small can opt back in with
+# KISLAP_SHUFFLE_BUFFER=10000; the trainer's window shuffle still mixes a
+# slice built with the buffer off.
+SHUFFLE_BUFFER = int(os.environ.get("KISLAP_SHUFFLE_BUFFER", "0"))
 SEED = int(os.environ.get("KISLAP_SEED", "1337"))
 
 # (group, dataset, config, share). Filipino totals 20% across four sources —
@@ -134,6 +142,25 @@ EVAL_SOURCES = [
 
 def log(**kw):
     print(json.dumps(kw), flush=True)
+
+
+def library_versions() -> dict:
+    """The reader/tokenizer versions that produced this slice.
+
+    ``meta.json`` is the corpus's provenance, and until now it did not say
+    *which* ``datasets`` built the shards. That matters: the one change that
+    killed five runners (audit C6) was a streaming-buffer behaviour change
+    between ``datasets`` versions, and the workflow installs the reader
+    unpinned. Recording it makes a rebuild comparable instead of hopeful.
+    """
+    from importlib import metadata
+    out = {}
+    for name in ("datasets", "tokenizers", "numpy", "pyarrow", "huggingface-hub"):
+        try:
+            out[name] = metadata.version(name)
+        except Exception:  # noqa: BLE001 — a missing package is not an error
+            out[name] = None
+    return out
 
 
 def resources() -> dict:
@@ -271,6 +298,17 @@ def main() -> int:
     import random
 
     t0 = time.monotonic()
+    # An unvalidated env int is a config error that presents as a hang:
+    # SHARD_TOKENS=0 makes `buf[:0]` empty and `flush_shard()` return
+    # immediately, so the shard loop spins until the 350-minute job timeout
+    # with no log line (audit F6).
+    if SHARD_TOKENS <= 0:
+        log(event="fatal", error=f"KISLAP_SHARD_TOKENS={SHARD_TOKENS} must be > 0")
+        return 2
+    if TARGET_TOKENS <= 0 or VAL_TOKENS < 0:
+        log(event="fatal", error="KISLAP_TARGET_TOKENS must be > 0 and "
+                                 "KISLAP_VAL_TOKENS >= 0")
+        return 2
     # A fresh GitHub runner has no /kaggle/working, and urlretrieve does not
     # create its destination. Kaggle always has the directory; the workflow
     # passes KISLAP_WORKDIR into a checkout that does not.
@@ -281,7 +319,8 @@ def main() -> int:
     log(event="start", target_tokens=target_tokens, val_tokens=val_tokens,
         job_index=JOB_INDEX, job_count=JOB_COUNT,
         sources=[m[1] for m in mix],
-        tokenizer_url=TOKENIZER_URL, seed=SEED)
+        tokenizer_url=TOKENIZER_URL, seed=SEED,
+        shuffle_buffer=SHUFFLE_BUFFER, versions=library_versions())
 
     tok_path = os.path.join(WORKDIR, "tokenizer.json")
     urllib.request.urlretrieve(TOKENIZER_URL, tok_path)
@@ -317,6 +356,13 @@ def main() -> int:
 
     quotas = resolve_quotas(mix, target_tokens, val_tokens)
     eos_id = tok.token_to_id("<|eos|>")
+    if eos_id is None:
+        # Without EOS, every document runs into the next one with no
+        # boundary and the corpus is quietly worse; the pinned tokenizer has
+        # `<|eos|>` = 2, so a missing one means the wrong file was built
+        # against (audit F5).
+        log(event="fatal", error="tokenizer has no <|eos|> token")
+        return 2
 
     sources = []
     for q in quotas:
@@ -466,6 +512,17 @@ def main() -> int:
         "tokenizer_url": TOKENIZER_URL,
         "tokenizer_sha256": sha,
         "vocab_size": vocab,
+        # Which library build produced these tokens. The streaming reader is
+        # the thing that decides how a shard is assembled, and its behaviour
+        # has changed across major versions (audit C6 was a buffer-size change
+        # in `datasets>=3`); without this line a rebuild cannot be compared to
+        # the build it is meant to reproduce (audit C13).
+        "versions": library_versions(),
+        # The other half of C13: which shuffle setting built these shards.
+        # The 4B corpus was built with 0 (off) because the buffer is what
+        # killed five English runners; a rebuild at the old default would
+        # produce a different document order under the same tokenizer SHA.
+        "shuffle_buffer": SHUFFLE_BUFFER,
         "target_tokens": target_tokens,
         "global_target_tokens": TARGET_TOKENS,
         "job_index": JOB_INDEX,

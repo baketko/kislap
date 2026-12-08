@@ -703,8 +703,11 @@ class Workspace:
         if run:
             registry.register(
                 ToolSpec("run_command",
-                         "run one command (no shell) in the workspace root, "
-                         "sandboxed with a timeout and no network",
+                         "run one command (no shell) in the workspace root. "
+                         "CPU/memory/time caps and a proxy pin apply, and "
+                         "network/write coreutils are denied; this is a "
+                         "blast-radius limiter, not a filesystem jail — use "
+                         "write_file/apply_patch for contained writes",
                          (("command", "string", True),),
                          dangerous=True),
                 run_command,

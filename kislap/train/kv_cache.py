@@ -308,7 +308,16 @@ def load_checkpoint(ckpt_path: str, device: str = "cpu"):
     if not isinstance(cfg_dict, dict):
         raise ValueError("checkpoint has no saved config — cannot rebuild the model")
     cfg = KislapConfig(**cfg_dict)
-    model = KislapTorch(cfg)
+    # Reuse the trained chunk budget when the run recorded one (audit R8):
+    # the loss mean is identical either way, but a checkpoint trained at a
+    # small budget served at the 32 MB default can allocate more logits than
+    # the GPU that trained it could spare.
+    run = state.get("run") if isinstance(state.get("run"), dict) else {}
+    budget = run.get("logit_budget")
+    if isinstance(budget, int) and budget > 0:
+        model = KislapTorch(cfg, logit_budget=budget)
+    else:
+        model = KislapTorch(cfg)
     model.load_state_dict(state["model"])
     return model.to(device).eval(), cfg, state
 

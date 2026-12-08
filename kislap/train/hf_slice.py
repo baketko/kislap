@@ -81,6 +81,14 @@ def build_manifest(root: Path, prefix: str = "",
     for kind, files in zip(KINDS, (train, val)):
         for path in files:
             size = path.stat().st_size
+            if size % BYTES_PER_TOKEN:
+                # tokens = bytes // 2 would round a stray byte away, and the
+                # verifier repeats the same floor, so an odd shard is
+                # self-blessed. A misaligned write is worse: every token after
+                # it decodes as garbage while the sha matches (audit F7).
+                raise HfHubError(
+                    f"{path} is {size} bytes, not a whole number of uint16 "
+                    "tokens — refusing to publish it")
             digest, _, _ = sha256_file(str(path))
             tokens = size // BYTES_PER_TOKEN
             entries.append({
@@ -105,6 +113,16 @@ def build_manifest(root: Path, prefix: str = "",
         "job_count": meta.get("job_count"),
         "tokenizer_sha256": meta.get("tokenizer_sha256"),
         "vocab_size": meta.get("vocab_size"),
+        # What this slice was asked to build, so the verifier can check the
+        # slice against its own quota instead of a ±2 % band over the total
+        # (audit F2). Absent on pre-2026-12-07 builds.
+        "target_tokens": meta.get("target_tokens"),
+        "global_target_tokens": meta.get("global_target_tokens"),
+        # Build provenance (audit C13). Optional: the 4B corpus was published
+        # before these lines existed, so `None` here means "not recorded",
+        # not "not shuffled". `verify_corpus` ignores both.
+        "versions": meta.get("versions"),
+        "shuffle_buffer": meta.get("shuffle_buffer"),
         "train_tokens": total_train,
         "val_tokens": total_val,
         "shards": len(train),

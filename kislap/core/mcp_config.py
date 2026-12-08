@@ -110,12 +110,6 @@ def _private_host_reason(host: str) -> str:
     return ""
 
 
-def _is_private_host(host: str) -> bool:
-    """True when ``host`` must not be connected to. See
-    :func:`_private_host_reason` for the policy."""
-    return bool(_private_host_reason(host))
-
-
 class McpConfigError(ValueError):
     """The config is not a valid MCP server map."""
 

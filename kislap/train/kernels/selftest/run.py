@@ -506,9 +506,29 @@ def t_large_context_no_mask():
     assert not model._mask_cache, (
         f"non-sdpa backend materialised masks: {list(model._mask_cache)}"
     )
+    # ...and the banded chunk masks that DO exist must stay band-sized. The
+    # old check only looked at the model cache, so a regression that made the
+    # banded masks (T, T) would have passed silently (audit R10).
+    from kislap.train import model_torch as mt
+
+    banded = list(mt._BANDED_MASK_CACHE.items())
+    assert banded, "the chunked local-attention path never ran"
+    for key, mask in banded:
+        window_k, q_len, kv_len, _d, _dev = key
+        assert mask.shape == (q_len, kv_len), (key, mask.shape)
+        assert q_len <= window_k and kv_len <= 2 * window_k - 1, (
+            f"banded mask is not banded: {key}")
+    # The step must actually have moved the weights: a forward that silently
+    # no-op'd would still satisfy everything above.
+    nonempty = [p for p in model.parameters() if p.grad is not None]
+    assert nonempty, "backward produced no gradients"
+    assert any(float(p.grad.abs().sum()) > 0 for p in nonempty), (
+        "every gradient is zero at 32k")
     return {"seq": 32768, "loss": round(float(loss), 4),
             "backend": "chunked", "use_gqa_sdpa": False,
-            "mask_cache_entries": len(model._mask_cache)}
+            "mask_cache_entries": len(model._mask_cache),
+            "banded_masks": len(banded),
+            "max_kv_len": max(k[2] for k, _ in banded)}
 
 
 # ---------------------------------------------------------------------------
@@ -688,37 +708,65 @@ def t_muon_step_descends():
     return {"first": round(losses[0], 5), "last": round(losses[-1], 5)}
 
 
+def _ns5_reference(g, steps=5, eps=1e-7):
+    """The published Newton–Schulz quintic, restated (KellerJordan/Muon).
+
+    Deliberately a second, independent copy: importing the implementation's
+    own ``zeropower_via_newtonschulz5`` compared it against itself, so the
+    coefficients could be wrong and the check would still pass (audit R9).
+    """
+    a, b, c = 3.4445, -4.7750, 2.0315
+    x = g.float() / (g.float().norm() + eps)
+    transposed = g.size(0) > g.size(1)
+    if transposed:
+        x = x.T
+    for _ in range(steps):
+        a_mat = x @ x.T
+        b_mat = b * a_mat + c * a_mat @ a_mat
+        x = a * x + b_mat @ x
+    return x.T if transposed else x
+
+
 def t_muon_matches_reference():
-    """Muon must implement EMA + Nesterov + NS5 + sqrt(rows/cols) exactly."""
+    """Muon must implement EMA + Nesterov + NS5 + max(1, rows/cols)^0.5.
+
+    Both shapes are checked: ``12x8`` exercises the sqrt(rows/cols) > 1 scale
+    and the NS transpose branch, ``8x12`` exercises the clamped scale and the
+    non-transposed branch. The old single ``8x12`` case had scale == 1.0, so
+    the scaling rule was never actually tested (audit R9).
+    """
     torch.manual_seed(9)
-    from kislap.train.model_torch import Muon, zeropower_via_newtonschulz5
+    from kislap.train.model_torch import Muon
 
-    rows, cols = 8, 12
     lr, mu = 0.05, 0.9
-    p0 = torch.randn(rows, cols)
-    g1 = torch.randn(rows, cols)
-    g2 = torch.randn(rows, cols)
-    p = torch.nn.Parameter(p0.clone())
-    opt = Muon([p], lr=lr, momentum=mu, nesterov=True)
+    errors = {}
+    for rows, cols in ((12, 8), (8, 12)):
+        p0 = torch.randn(rows, cols)
+        g1 = torch.randn(rows, cols)
+        g2 = torch.randn(rows, cols)
+        p = torch.nn.Parameter(p0.clone())
+        opt = Muon([p], lr=lr, momentum=mu, nesterov=True)
 
-    scale = max(1.0, rows / cols) ** 0.5
+        scale = max(1.0, rows / cols) ** 0.5
 
-    p.grad = g1.clone()
-    opt.step()
-    buf = (1 - mu) * g1
-    upd = torch.lerp(g1, buf, mu)
-    want1 = p0 - lr * zeropower_via_newtonschulz5(upd) * scale
-    err1 = float((p.detach() - want1).abs().max())
+        p.grad = g1.clone()
+        opt.step()
+        buf = (1 - mu) * g1
+        upd = torch.lerp(g1, buf, mu)
+        want1 = p0 - lr * _ns5_reference(upd) * scale
+        err1 = float((p.detach() - want1).abs().max())
 
-    p.grad = g2.clone()
-    opt.step()
-    buf = (1 - mu) * g2 + mu * buf
-    upd = torch.lerp(g2, buf, mu)
-    want2 = want1 - lr * zeropower_via_newtonschulz5(upd) * scale
-    err2 = float((p.detach() - want2).abs().max())
+        p.grad = g2.clone()
+        opt.step()
+        buf = (1 - mu) * g2 + mu * buf
+        upd = torch.lerp(g2, buf, mu)
+        want2 = want1 - lr * _ns5_reference(upd) * scale
+        err2 = float((p.detach() - want2).abs().max())
 
-    assert err1 < 1e-5 and err2 < 1e-5, f"muon mismatch {err1}, {err2}"
-    return {"step1_err": err1, "step2_err": err2}
+        assert err1 < 1e-5 and err2 < 1e-5, (
+            f"muon mismatch at {rows}x{cols}: {err1}, {err2}")
+        errors[f"{rows}x{cols}"] = {"step1_err": err1, "step2_err": err2}
+    return errors
 
 
 def t_optimizer_groups():
@@ -771,7 +819,23 @@ def t_shard_loader():
     assert x.shape == (4, 64) and y.shape == (4, 64), (x.shape, y.shape)
     assert x.is_contiguous() and y.is_contiguous()
     assert torch.equal(x[:, 1:], y[:, :-1]), "targets are not input shifted by one"
-    return {"x": list(x.shape), "shift_ok": True}
+    # One shard, so the cheaper uniform path (audit F4).
+    assert loader.weights is None, "a single shard should not need weights"
+
+    # A residue shard must not get a full shard's sampling weight: the 4B
+    # corpus ends three slices with a few hundred tokens (audit F4), and
+    # uniform choice would replay those tokens and shift the mixture.
+    big = os.path.join(d, "big_00000.bin")
+    with open(big, "wb") as f:
+        array("H", [i % 1000 for i in range(40960)]).tofile(f)
+    mixed = pretrain.ShardLoader(d, seq_len=64, seed=0)
+    assert mixed.weights is not None, "unequal shards must be weighted by size"
+    by_size = {int(s.size): float(w) for s, w in zip(mixed.shards, mixed.weights)}
+    assert abs(by_size[40960] / by_size[4096] - 10.0) < 1e-9, by_size
+    assert abs(float(mixed.weights.sum()) - 1.0) < 1e-12
+    assert mixed.total == 4096 + 40960, mixed.total
+    return {"x": list(x.shape), "shift_ok": True,
+            "weights": {str(k): round(v, 4) for k, v in by_size.items()}}
 
 
 # ---------------------------------------------------------------------------
@@ -869,9 +933,14 @@ def t_torch_kv_parity():
     fp32 / CPU on purpose: the comparison is against the eager forward, not
     a kernel, so any tolerance here is rounding, not physics.
     """
+    from dataclasses import replace
+
     from kislap.train import kv_cache
 
-    cfg = KislapConfig.micro()
+    # One global layer and one local layer: the old micro preset is all-local,
+    # so the "global layers keep all" side of the cache check never ran
+    # (audit R11).
+    cfg = replace(KislapConfig.micro(), layer_pattern=("global", "local"))
     model = KislapTorch(cfg).eval()
     dec = kv_cache.TorchIncrementalKislap(model)
     g = torch.Generator().manual_seed(7)
@@ -882,7 +951,9 @@ def t_torch_kv_parity():
     with torch.no_grad():
         full, _ = model(torch.tensor([ids]), return_logits=True)
     rows = dec.prefill(ids)
-    probes = (0, cfg.vocab_size // 3, cfg.vocab_size - 1)
+    # The micro config has 256 tokens, so comparing the whole row is cheap;
+    # probing 3 columns could miss an error anywhere else (audit R11).
+    probes = tuple(range(cfg.vocab_size))
     err_prefill = max(
         abs(rows[p][v] - float(full[0, p, v]))
         for p in range(prompt_len) for v in probes
@@ -911,12 +982,18 @@ def t_torch_kv_parity():
     assert argmax_agree == steps, f"greedy disagreement: {argmax_agree}/{steps}"
 
     # Local layers must be trimmed to the window; global layers keep all.
+    # Asserting only the local side left a global layer that wrongly trimmed
+    # passing the check (audit R11).
     kinds = cfg.layer_types()
     entries = dec.cache_entries()
     for li, kind in enumerate(kinds):
         if kind == "local":
             assert entries[li] <= window, (
                 f"local layer {li} not trimmed: {entries[li]} entries")
+        else:
+            assert entries[li] == prompt_len + steps, (
+                f"global layer {li} trimmed: {entries[li]} != "
+                f"{prompt_len + steps}")
     return {
         "prompt_len": prompt_len,
         "max_err_prefill": err_prefill,

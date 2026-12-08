@@ -349,10 +349,14 @@ if torch is not None:
             rep = self.n_heads // self.n_kv
             # Native GQA avoids materialising K/V repeats (memory + bandwidth).
             # Falls back to repeat_interleave on backends that reject it.
+            # TypeError is in the list because `enable_gqa` only exists from
+            # torch 2.5: on an older wheel the kwarg itself is rejected, and
+            # an uncaught TypeError would crash on the first forward instead
+            # of taking the documented fallback (audit R2).
             if self.use_gqa and not self._gqa_unavailable:
                 try:
                     y = F.scaled_dot_product_attention(q, k, v, enable_gqa=True, **kwargs)
-                except (RuntimeError, NotImplementedError) as exc:
+                except (RuntimeError, NotImplementedError, TypeError) as exc:
                     # The fallback is numerically identical (selftest D3), but
                     # the switch is process-global and permanent, so it must be
                     # visible: a silent fallback reads as "GQA is on" when it

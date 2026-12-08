@@ -152,6 +152,23 @@ class McpError(RuntimeError):
     """An MCP transport or protocol failure."""
 
 
+def redact_url(url: str) -> str:
+    """``url`` with userinfo and query removed — safe to log.
+
+    An MCP server URL is operator-supplied and can carry a credential
+    (``https://user:tok@host/mcp``, ``?key=…``). Those strings reach stderr
+    through the failure paths, so the transport never quotes the raw URL.
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if parts.port:
+            host = f"{host}:{parts.port}"
+    except ValueError:
+        return "<unparsable url>"
+    return f"{parts.scheme}://{host}{parts.path}" if parts.scheme else host
+
+
 class McpRpcError(McpError):
     """A JSON-RPC error returned by the server."""
 
@@ -526,7 +543,7 @@ class StreamableHttpTransport(Transport):
                 "legacy initialize handshake"
             )
         if status >= 400:
-            raise McpError(f"HTTP {status} from {self.url}: {raw[:300]}")
+            raise McpError(f"HTTP {status} from {redact_url(self.url)}: {raw[:300]}")
         if status == 202 and not raw.strip():
             return {}
 
@@ -541,9 +558,9 @@ class StreamableHttpTransport(Transport):
             try:
                 obj = json.loads(raw)
             except json.JSONDecodeError as e:
-                raise McpError(f"invalid JSON from {self.url}: {e.msg}") from e
+                raise McpError(f"invalid JSON from {redact_url(self.url)}: {e.msg}") from e
         if not isinstance(obj, dict):
-            raise McpError(f"unexpected response from {self.url}")
+            raise McpError(f"unexpected response from {redact_url(self.url)}")
         return _unwrap(obj)
 
     def notify(self, method: str, params: Optional[Dict[str, Any]] = None) -> None:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import glob
 import json
 import math
 import os
@@ -54,10 +55,18 @@ def wsd_lr(
     ``total_steps - decay_start``, which left the final step at ``t < 1`` and
     the endpoint unreachable: at 1000 steps the floor was 4.75% high, at 500
     steps 9.5% (audit track 12, §2).
+
+    Warmup is clamped to ``decay_start`` (audit R5): with
+    ``warmup_steps >= decay_start`` the old order returned a warmup value for
+    every step, so a short run never reached ``base_lr``'s plateau and never
+    decayed — a silently different schedule, not an error. The clamp keeps
+    one meaningful shape: rise to ``base_lr`` by the end of the plateau
+    window, then decay.
     """
+    decay_start = int(total_steps * (1.0 - decay_ratio))
+    warmup_steps = min(warmup_steps, decay_start)
     if step < warmup_steps:
         return base_lr * (step + 1) / max(1, warmup_steps)
-    decay_start = int(total_steps * (1.0 - decay_ratio))
     if step < decay_start:
         return base_lr
     t = (step + 1 - decay_start) / max(1, total_steps - decay_start)
@@ -129,6 +138,11 @@ _RUN_FIELDS = (
     "grad_checkpointing", "vocab_size", "logit_softcap", "embed_scale",
     "untie_embeddings", "attn_backend", "no_gqa_sdpa", "no_zero_init",
     "no_wd_exclude_embeddings", "local_window",
+    # Added by audit R7: without these, two rows that differ in clipping or
+    # eval cadence look identical in `run`, which is the whole point of the
+    # block. `rope_theta` is recoverable from the saved config; these are not.
+    "grad_clip", "bf16", "val_data_dir", "max_minutes", "compile",
+    "log_every", "save_every", "eval_every", "max_nonfinite",
 )
 
 
@@ -180,9 +194,24 @@ class ShardLoader:
             raise ValueError("all shards too small")
         self.sizes = np.array([s.size for s in self.shards], dtype=np.int64)
         self.total = int(self.sizes.sum())
+        # Draw a shard **in proportion to its tokens**, not uniformly (audit
+        # F4). A build whose quota is an exact multiple of SHARD_TOKENS ends
+        # with a residue shard of a few hundred tokens; uniform choice gives
+        # that residue the same weight as a full 100 M-token shard, so the
+        # same few thousand tokens are trained on over and over and the
+        # source's real share of the mixture shifts. Weighting by size makes
+        # every token equally likely and leaves equal-sized corpora (the
+        # common case) on the cheaper uniform path.
+        if len(np.unique(self.sizes)) == 1:
+            self.weights = None
+        else:
+            self.weights = self.sizes / float(self.total)
 
     def _one(self) -> "np.ndarray":
-        idx = int(self.rng.integers(0, len(self.shards)))
+        if self.weights is None:
+            idx = int(self.rng.integers(0, len(self.shards)))
+        else:
+            idx = int(self.rng.choice(len(self.shards), p=self.weights))
         shard = self.shards[idx]
         start = int(self.rng.integers(0, shard.size - self.seq_len - 1))
         return np.asarray(shard[start : start + self.seq_len + 1], dtype=np.int64)
@@ -489,7 +518,8 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
             "rng": {
                 "numpy": loader.rng.bit_generator.state,
                 "torch": torch.get_rng_state(),
-                "cuda": torch.cuda.get_rng_state_all() if device == "cuda" else None,
+                "cuda": (torch.cuda.get_rng_state_all()
+                         if device.startswith("cuda") else None),
             },
         }
         tmp = out_dir / "latest.pt.tmp"
@@ -551,7 +581,12 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
                                   "streak": nonfinite}), flush=True)
             muon.zero_grad(set_to_none=True)
             adamw.zero_grad(set_to_none=True)
-            scaler.update()
+            # No scaler.update() here: nothing was unscaled or stepped, and
+            # since torch 2.4 `update()` asserts that an inf-check was
+            # recorded ("No inf checks were recorded prior to update"), so
+            # calling it turned the tolerated-batch path into an
+            # AssertionError — in fp16, which is exactly the T4 path (audit
+            # R1). The scale is unchanged because no step happened.
             if nonfinite_action(nonfinite, args.max_nonfinite) == "abort":
                 if rank == 0:
                     print(json.dumps({"event": "abort", "reason": "non-finite loss",
@@ -580,7 +615,11 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
                 scaler.update(float(scale_t.item()))
 
         step += 1
-        tokens_seen += step_tokens
+        # `step_tokens` is per rank (batch × seq × accum); under DDP one
+        # optimizer step consumes world_size × that. Checkpoints and the
+        # tokens/tok_per_s events are the run's provenance, so they must
+        # count global tokens (audit R4).
+        tokens_seen += step_tokens * world_size
         if rank == 0 and (step % args.log_every == 0 or step == start_step + 1):
             elapsed = time.monotonic() - t0
             print(
@@ -659,7 +698,9 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
 def main(argv: Optional[list] = None) -> int:
     parser = argparse.ArgumentParser(description="Kislap pretraining")
     parser.add_argument("--data-dir", required=True)
-    parser.add_argument("--val-data-dir", default=None, help="defaults to --data-dir")
+    parser.add_argument("--val-data-dir", default=None,
+                        help="holdout shards; defaults to <data-dir>/val when "
+                             "that directory holds *.bin, else --data-dir")
     parser.add_argument("--bytes-per-token", type=float, default=0.0,
                         help="when set, val events include vocab-invariant val_bpb")
     parser.add_argument("--out-dir", default="/kaggle/working/run")
@@ -731,6 +772,20 @@ def main(argv: Optional[list] = None) -> int:
                         help="train from scratch even if an existing checkpoint has a "
                              "different config (it will be overwritten)")
     args = parser.parse_args(argv)
+    # --val-data-dir defaults to the sibling `val/` directory the corpus
+    # builder writes, NOT to --data-dir (audit R3): `ShardLoader` does not
+    # recurse, so the old default silently validated on the training shards
+    # and every val_bpb was in-sample. Say so when no holdout exists.
+    if args.val_batches and not args.val_data_dir:
+        candidate = os.path.join(args.data_dir, "val")
+        if glob.glob(os.path.join(candidate, "*.bin")):
+            args.val_data_dir = candidate
+        else:
+            print(json.dumps({"event": "val_same_as_train",
+                              "val_data_dir": args.data_dir,
+                              "note": "no val/*.bin next to --data-dir: "
+                                      "validation reads the training shards"}),
+                  flush=True)
     if args.ddp:
         if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
             print(json.dumps({"event": "ddp_unavailable",

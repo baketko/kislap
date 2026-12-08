@@ -3,8 +3,9 @@
 The corpus factory (``.github/workflows/tokenize.yml``) writes one directory
 per slice — ``slices/j0/train_j0_00000.bin``, ``slices/j3/...`` — because
 each job tokenizes different sources. Training does not want that shape:
-``ShardLoader`` draws a uniformly random shard from **one** directory, so a
-7-directory corpus would train on whichever directory it was pointed at.
+``ShardLoader`` draws a shard from **one** directory weighted by its token
+count, so a 7-directory corpus would train on whichever directory it was
+pointed at.
 
 This module therefore:
 
@@ -60,7 +61,14 @@ def _get_json(url: str, token: Optional[str], timeout: float) -> object:
     except urllib.error.HTTPError as e:
         detail = e.read(300).decode("utf-8", "replace")
         e.close()
-        raise CorpusError(f"HTTP {e.code} for {url}: {detail}") from e
+        hint = ""
+        if e.code in (401, 403, 404):
+            # The Hub answers 404 for a private repo without a valid token,
+            # exactly as it does for a repo that does not exist; on its own
+            # the message points at the wrong cause (audit F8).
+            hint = (" — a private dataset answers 404 without a valid token: "
+                    "check the repo name and that HF_TOKEN is set")
+        raise CorpusError(f"HTTP {e.code} for {url}: {detail}{hint}") from e
     except urllib.error.URLError as e:
         raise CorpusError(f"unreachable {url}: {e}") from e
 
@@ -98,19 +106,41 @@ def _download(url: str, dest: Path, *, token: Optional[str],
     except urllib.error.HTTPError as e:
         detail = e.read(300).decode("utf-8", "replace")
         e.close()
-        raise CorpusError(f"HTTP {e.code} for {url}: {detail}") from e
+        hint = ""
+        if e.code in (401, 403, 404):
+            # The Hub answers 404 for a private repo without a valid token,
+            # exactly as it does for a repo that does not exist; on its own
+            # the message points at the wrong cause (audit F8).
+            hint = (" — a private dataset answers 404 without a valid token: "
+                    "check the repo name and that HF_TOKEN is set")
+        raise CorpusError(f"HTTP {e.code} for {url}: {detail}{hint}") from e
     except BaseException:
         if part.exists():
             part.unlink()
         raise
 
 
+def free_bytes(path: Path) -> int:
+    """Bytes available to this user at ``path``; ``-1`` when unknowable."""
+    try:
+        st = os.statvfs(path)
+    except (OSError, AttributeError):
+        return -1
+    return int(st.f_bavail * st.f_frsize)
+
+
 def fetch_slice(repo: str, name: str, dest: Path, *, token: Optional[str] = None,
                 revision: str = "main", endpoint: str = DEFAULT_ENDPOINT,
-                timeout: float = 600.0, log=print) -> Dict[str, object]:
-    """Download one slice and verify it against its own manifest."""
+                timeout: float = 600.0, log=print,
+                manifest: Optional[Dict[str, object]] = None) -> Dict[str, object]:
+    """Download one slice and verify it against its own manifest.
+
+    ``manifest`` lets a caller that already fetched it (the preflight in
+    :func:`fetch_corpus` needs every size first) avoid a second request.
+    """
     base = f"{endpoint.rstrip('/')}/datasets/{repo}/resolve/{revision}/slices/{name}"
-    manifest = _get_json(f"{base}/manifest.json", token, timeout)
+    if manifest is None:
+        manifest = _get_json(f"{base}/manifest.json", token, timeout)
     if not isinstance(manifest, dict) or "files" not in manifest:
         raise CorpusError(f"{repo}/slices/{name}: manifest has no files list")
 
@@ -153,12 +183,59 @@ def fetch_corpus(repo: str, dest: str, *, token: Optional[str] = None,
     root.mkdir(parents=True, exist_ok=True)
     names = list(slices) if slices is not None else list_slices(
         repo, token=token, revision=revision, endpoint=endpoint, timeout=timeout)
+    if not names:
+        raise CorpusError(f"{repo}: no slices found — nothing to download")
+
+    # Fetch every manifest first: it is a few kilobytes, and it is the only
+    # place the payload sizes exist. An 8 GB download that dies at 99% on a
+    # full disk costs the whole session, and the error ("sha256 mismatch" on a
+    # truncated file, or ENOSPC mid-PUT) names the wrong cause.
+    manifests: Dict[str, Dict[str, object]] = {}
+    for name in names:
+        url = (f"{endpoint.rstrip('/')}/datasets/{repo}/resolve/{revision}"
+               f"/slices/{name}/manifest.json")
+        manifest = _get_json(url, token, timeout)
+        if not isinstance(manifest, dict) or "files" not in manifest:
+            raise CorpusError(f"{repo}/slices/{name}: manifest has no files list")
+        manifests[name] = manifest
+
+    # Consistency gate (audit F1): a slice built against a different
+    # tokenizer, or a corpus missing one of its slices, still downloads and
+    # still trains — on a mixture nobody chose. The manifests are already in
+    # hand here, so the check costs nothing; `scripts/verify_corpus.py`
+    # runs the same function standalone so an operator can look first.
+    from .corpus_check import check_manifests
+
+    summary, problems = check_manifests(manifests,
+                                        require_complete=slices is None)
+    if problems:
+        raise CorpusError(
+            f"{repo}: refusing to download an inconsistent corpus: "
+            + "; ".join(problems))
+    log(f"  ok   corpus check: {summary['slices']} slice(s), "
+        f"job_count={summary['job_count']}, "
+        f"{summary['train_tokens']:,} train tokens")
+
+    need = sum(int(entry["bytes"]) for m in manifests.values()
+               for entry in m["files"])
+    free = free_bytes(root)
+    if free >= 0 and need:
+        already = sum(int(entry["bytes"]) for m in manifests.values()
+                      for entry in m["files"]
+                      if (root / str(entry["path"])).is_file())
+        todo = max(0, need - already)
+        if todo * 1.02 > free:
+            raise CorpusError(
+                f"{repo}: needs {todo / 1e9:.1f} GB more in {root} but only "
+                f"{free / 1e9:.1f} GB is free ({need / 1e9:.1f} GB total, "
+                f"{already / 1e9:.1f} GB already present)")
 
     train_tokens = val_tokens = 0
     files: List[Dict[str, object]] = []
     for name in names:
         manifest = fetch_slice(repo, name, root, token=token, revision=revision,
-                               endpoint=endpoint, timeout=timeout, log=log)
+                               endpoint=endpoint, timeout=timeout, log=log,
+                               manifest=manifests[name])
         train_tokens += int(manifest.get("train_tokens") or 0)
         val_tokens += int(manifest.get("val_tokens") or 0)
         for entry in manifest["files"]:
