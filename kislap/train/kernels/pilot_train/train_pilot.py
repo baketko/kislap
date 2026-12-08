@@ -221,22 +221,56 @@ def bytes_per_token_from_val(val_dir, max_tokens=65536):
         return None
 
 
-def _hf_token():
-    """The Hub token for a private corpus: env first, then a Kaggle secret.
+def _token_from_relay(roots=("/kaggle/input",)):
+    """The Hub token published by the ``kislap-secret-relay`` kernel.
+
+    Kaggle has no API for kernel secrets, so the one automated route is a
+    *private* kernel whose only output is ``hf_token.txt``, attached here as
+    a ``kernel_source``. Its source is retrievable by the owning account
+    only, which is what keeps the value out of this public repo. Returns
+    ``None`` when the relay is not attached — a public corpus needs no
+    token at all.
+    """
+    explicit = os.environ.get("KISLAP_HF_TOKEN_FILE")
+    paths = [explicit] if explicit else []
+    for root in roots:
+        paths.extend(sorted(glob.glob(os.path.join(root, "*", "hf_token.txt"))))
+    for path in paths:
+        if not path:
+            continue
+        try:
+            with open(path, encoding="utf-8") as fh:
+                value = fh.read().strip()
+        except OSError:
+            continue
+        if value:
+            return value
+    return None
+
+
+def _hf_token_with_source():
+    """``(token, source)`` — env, then a Kaggle secret, then the relay mount.
 
     Kaggle's *secrets* are not environment variables — they are reachable only
     through ``UserSecretsClient``, and only if the notebook was granted access
-    to them. A public corpus needs no token at all, which is why the fetch
-    works with ``None``.
+    to them. The relay is the fallback for an account that cannot attach a
+    secret (Kaggle exposes no API for that). Never print the value, only the
+    source, so a log line can say *why* the fetch is about to work or fail.
     """
     token = os.environ.get("HF_TOKEN")
     if token:
-        return token
+        return token, "env"
     try:
         from kaggle_secrets import UserSecretsClient
-        return UserSecretsClient().get_secret("HF_TOKEN")
+        token = UserSecretsClient().get_secret("HF_TOKEN")
     except Exception:  # noqa: BLE001 — not on Kaggle, or the secret is not attached
-        return None
+        token = None
+    if token:
+        return token, "secret"
+    token = _token_from_relay()
+    if token:
+        return token, "relay"
+    return None, "none"
 
 
 def _checkpoint_progress(path: str):
@@ -264,6 +298,12 @@ def main() -> int:
     model_vocab = model_vocab_for(preset, config_json)
     print("model vocab:", model_vocab, flush=True)
 
+    # Resolved once, so the log says *where* the Hub token came from and a
+    # session that cannot reach the private corpus fails with that reason on
+    # one line instead of a traceback from inside the download.
+    hf_token, hf_token_source = _hf_token_with_source()
+    print("hub token:", hf_token_source, flush=True)
+
     if os.environ.get("KISLAP_CORPUS_REPO") and not discover_candidate_dirs(("/kaggle/input",)):
         # The 4B-token corpus is 8 GB on the Hub. Fetch it only when no
         # dataset is attached, so the attached-dataset path stays the fast
@@ -273,7 +313,7 @@ def main() -> int:
             corpus_dir = os.environ.get("KISLAP_CORPUS_DIR",
                                         "/kaggle/working/corpus")
             fetch_corpus(os.environ["KISLAP_CORPUS_REPO"], corpus_dir,
-                         token=_hf_token())
+                         token=hf_token)
             os.environ["KISLAP_DATA_DIR"] = corpus_dir
         except Exception as e:  # noqa: BLE001 — a bad corpus must stop the run
             print("corpus fetch error:", e, flush=True)
@@ -310,12 +350,12 @@ def main() -> int:
         # this session produced.
         from kislap.train.ckpt_hub import NoCheckpoint, restore
         from kislap.train.hf_hub import HfHub
-        token = _hf_token()
-        if not token:
-            print("KISLAP_CKPT_REPO needs HF_TOKEN (env or Kaggle secret)",
+        if not hf_token:
+            print("KISLAP_CKPT_REPO needs a Hub token: set the HF_TOKEN "
+                  "secret, or attach the relay kernel (make secret-check)",
                   flush=True)
             return 6
-        hub = HfHub(token=token)
+        hub = HfHub(token=hf_token)
         try:
             state = restore(hub, ckpt_repo, out_dir)
             print("checkpoint:", "resumed at step", state["step"],

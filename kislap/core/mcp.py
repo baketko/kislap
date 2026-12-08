@@ -759,15 +759,18 @@ class McpClient:
             if tool is None:
                 continue
 
-            def make_handler(server_name: str):
+            # The handler must capture *this* tool, not the loop variable:
+            # a closure over ``tool`` would make every registered tool call
+            # the last one that happened to be registered (audit S4).
+            def make_handler(tool_name: str):
                 def handler(args: Dict[str, Any]) -> str:
                     try:
-                        return self.call_tool(tool.name, args)
+                        return self.call_tool(tool_name, args)
                     except McpError as e:
                         raise RuntimeError(str(e)) from e
                 return handler
 
-            registry.register(spec, make_handler(self.server_name))
+            registry.register(spec, make_handler(tool.name))
 
     def close(self) -> None:
         self.transport.close()

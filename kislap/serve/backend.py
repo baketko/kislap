@@ -43,6 +43,12 @@ def split_messages(messages: Sequence[Message]) -> Tuple[str, List[Message], str
     * everything before it is history,
     * ``tool`` messages and assistant turns are kept as history (a client
       replaying a conversation should not lose its own turns).
+
+    The task must also be the *last* message. A conversation that continues
+    after it (an assistant tool call, then its result) belongs to a
+    client-side tool loop: the harness would replay the old task and lose the
+    result entirely, so the request is refused instead. Those clients want
+    :func:`chat_model_backend`, which passes every message through untouched.
     """
     if not messages:
         raise BackendError("no messages")
@@ -61,6 +67,16 @@ def split_messages(messages: Sequence[Message]) -> Tuple[str, List[Message], str
             task_index = index
     if task is None or not task.strip():
         raise BackendError("a non-empty user message is required")
+    trailing = [m for m in messages[task_index + 1:] if m.get("role") != "system"]
+    if trailing:
+        roles = ", ".join(sorted({str(m.get("role")) for m in trailing}))
+        raise BackendError(
+            "the last message is not the user turn: %d message(s) follow it "
+            "(%s). The session backend runs its own tool loop and cannot "
+            "consume a client's tool results; send the conversation as it "
+            "stood before the final user message, or use the chat-model "
+            "backend, which keeps every message" % (len(trailing), roles)
+        )
     history = [
         dict(m) for i, m in enumerate(messages[:task_index])
         if m.get("role") != "system"
@@ -75,9 +91,10 @@ def session_backend(
 ) -> Callable[[List[Message]], str]:
     """A chat callable that runs every request through the harness.
 
-    Messages after the last user turn (trailing assistant/tool turns) are
-    dropped from the replayed history: the wire formats end with the turn
-    being answered, and the Session's own memory carries anything older.
+    The request must end with the user turn it is answering. A conversation
+    that continues past it is refused by :func:`split_messages` rather than
+    half-replayed — the session runs its own tools and cannot consume a
+    client's tool results.
 
     ``trace``, when given, receives ``result.to_json()`` for each request.
     That is the replayable log the P7 gate asks for, and it is caller-owned

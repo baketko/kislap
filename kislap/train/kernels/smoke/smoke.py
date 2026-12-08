@@ -4,24 +4,43 @@
 # reach the Hub fails 11 hours later inside `pilot_train`, so the one thing
 # worth reporting here is whether the HF_TOKEN secret is attached. The check
 # never prints the value — only whether it exists and how long it is.
+import glob
 import os
 import platform
 import sys
 
 
-def hf_token_status() -> str:
-    """``present (len=N)`` or ``absent`` — never the token itself."""
-    token = os.environ.get("HF_TOKEN")
-    if not token:
-        try:
-            from kaggle_secrets import UserSecretsClient
+def hf_token_status(roots=("/kaggle/input",)) -> str:
+    """Where the token came from, never the token itself.
 
-            token = UserSecretsClient().get_secret("HF_TOKEN")
-        except Exception as e:  # noqa: BLE001 — not on Kaggle, or not attached
-            return f"absent ({type(e).__name__})"
-    if not token:
-        return "absent"
-    return f"present (len={len(token)})"
+    Three sources, in the same order ``train_pilot`` uses: the environment,
+    a Kaggle secret, then the private ``kislap-secret-relay`` kernel's output
+    mounted under ``/kaggle/input``.
+    """
+    token = os.environ.get("HF_TOKEN")
+    if token:
+        return f"present (len={len(token)}, via=env)"
+    reason = "no secret"
+    try:
+        from kaggle_secrets import UserSecretsClient
+
+        token = UserSecretsClient().get_secret("HF_TOKEN")
+        if token:
+            return f"present (len={len(token)}, via=secret)"
+        reason = "empty secret"
+    except Exception as e:  # noqa: BLE001 — not on Kaggle, or not attached
+        reason = type(e).__name__
+    for root in roots:
+        for path in sorted(glob.glob(os.path.join(root, "*", "hf_token.txt"))):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    token = fh.read().strip()
+            except OSError:
+                continue
+            if token:
+                source = os.path.basename(os.path.dirname(path))
+                return f"present (len={len(token)}, via=relay:{source})"
+    return f"absent ({reason})"
 
 
 def main() -> None:

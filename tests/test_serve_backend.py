@@ -68,6 +68,64 @@ class TestSplitMessages(unittest.TestCase):
         with self.assertRaises(BackendError):
             split_messages([{"role": "user", "content": [{"type": "text"}]}])
 
+    def test_a_trailing_assistant_turn_is_refused(self):
+        with self.assertRaises(BackendError) as caught:
+            split_messages([
+                {"role": "user", "content": "what is the weather?"},
+                {"role": "assistant", "content": "let me look"},
+            ])
+        self.assertIn("not the user turn", str(caught.exception))
+        self.assertIn("assistant", str(caught.exception))
+
+    def test_a_trailing_tool_result_is_refused(self):
+        with self.assertRaises(BackendError) as caught:
+            split_messages([
+                {"role": "user", "content": "what is the weather?"},
+                {"role": "assistant", "content": ""},
+                {"role": "tool", "content": "sunny"},
+            ])
+        self.assertIn("not the user turn", str(caught.exception))
+        self.assertIn("tool", str(caught.exception))
+
+    def test_a_system_message_after_the_task_is_accepted(self):
+        system, history, task = split_messages([
+            {"role": "user", "content": "go"},
+            {"role": "system", "content": "be brief"},
+        ])
+        self.assertEqual(task, "go")
+        self.assertEqual(system, "be brief")
+        self.assertEqual(history, [])
+
+    def test_a_client_tool_loop_after_the_task_is_refused(self):
+        # A client that ran its own tools sends the call *and* the result
+        # after the task. The session cannot consume them, so half-replaying
+        # the conversation (and losing the result) must be an error instead.
+        with self.assertRaises(BackendError) as caught:
+            split_messages([
+                {"role": "user", "content": "look it up"},
+                {"role": "assistant", "content": "calling search"},
+                {"role": "tool", "content": "the answer is 42"},
+            ])
+        message = str(caught.exception)
+        self.assertIn("not the user turn", message)
+        self.assertIn("assistant, tool", message)
+
+    def test_one_message_after_the_task_is_enough_to_refuse(self):
+        with self.assertRaises(BackendError):
+            split_messages([
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": "partial"},
+            ])
+
+    def test_trailing_system_messages_are_still_accepted(self):
+        system, history, task = split_messages([
+            {"role": "user", "content": "go"},
+            {"role": "system", "content": "a late reminder"},
+        ])
+        self.assertEqual(task, "go")
+        self.assertEqual(history, [])
+        self.assertIn("a late reminder", system)
+
 
 class TestSessionBackend(unittest.TestCase):
     def test_the_client_system_prompt_reaches_the_model(self):

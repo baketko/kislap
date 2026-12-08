@@ -191,5 +191,31 @@ class TestBundle(unittest.TestCase):
             clean_tmp(tmp)
 
 
+    def test_a_relative_import_between_bundled_modules_works(self):
+        # A bundled module must keep its package context: with ``__package__``
+        # unset the import system treats the module itself as the package and
+        # ``from .b import VALUE`` asks for ``pkg.a.b`` (audit P13).
+        tmp = make_tmp()
+        try:
+            os.makedirs(os.path.join(tmp, "pkg"))
+            with open(os.path.join(tmp, "pkg", "b.py"), "w", encoding="utf-8") as f:
+                f.write("VALUE = 42\n")
+            with open(os.path.join(tmp, "pkg", "a.py"), "w", encoding="utf-8") as f:
+                f.write("from .b import VALUE\n\ndef get():\n    return VALUE\n")
+            bundled = jobs.bundle_sources(
+                "from pkg.a import get\nprint('REL_OK', get())\n",
+                ["pkg/b.py", "pkg/a.py"],
+                root=tmp,
+            )
+            path = os.path.join(tmp, "rel.py")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(bundled)
+            r = run([sys.executable, path], timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("REL_OK 42", r.stdout)
+        finally:
+            clean_tmp(tmp)
+
+
 if __name__ == "__main__":
     unittest.main()

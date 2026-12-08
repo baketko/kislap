@@ -414,6 +414,40 @@ class TestModernHttpClient(HttpServerTestCase):
         self.assertTrue(result.ok)
 
 
+class TestRegisterInto(unittest.TestCase):
+    """Each handler must be bound to its own tool (audit S4)."""
+
+    class Stub:
+        server_name = "weather"
+
+        def __init__(self, names):
+            self._tools = [McpTool(name=n, description=n) for n in names]
+            self.calls = []
+
+        def tool_specs(self):
+            return [mcp_tool_to_spec(self.server_name, t) for t in self._tools]
+
+        def call_tool(self, name, args):
+            self.calls.append((name, dict(args)))
+            return "ran " + name
+
+    def test_each_handler_calls_its_own_tool(self):
+        # A closure over the loop variable would make every tool call the
+        # last one registered; dispatch the *first* to pin the binding.
+        stub = self.Stub(["alpha", "beta", "gamma"])
+        registry = ToolRegistry()
+        McpClient.register_into(stub, registry)
+        self.assertEqual(
+            registry.names(),
+            ["mcp__weather__alpha", "mcp__weather__beta", "mcp__weather__gamma"],
+        )
+        for name in ("alpha", "beta", "gamma"):
+            result = registry.dispatch(_call(f"mcp__weather__{name}", {}))
+            self.assertTrue(result.ok, result.error)
+            self.assertEqual(result.content, "ran " + name)
+        self.assertEqual([c[0] for c in stub.calls], ["alpha", "beta", "gamma"])
+
+
 class TestSseHttpClient(HttpServerTestCase):
     mode = "sse"
 

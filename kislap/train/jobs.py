@@ -186,16 +186,25 @@ import sys as _sys, types as _types
 
 
 def _kislap_install(_mods):
+    _names = [_name for _name, _src in _mods]
     for _name in {pkgs!r}:
         if _name not in _sys.modules:
             _m = _types.ModuleType(_name)
             _m.__path__ = []
+            _m.__package__ = _name
             _sys.modules[_name] = _m
     for _name, _src in _mods:
         if _name in _sys.modules:
             continue
         _m = _types.ModuleType(_name)
-        _m.__path__ = []
+        # A bundled module is not automatically a package. Without this,
+        # ``from .sibling import x`` resolves against the module itself
+        # (``kislap.train.hf_corpus.hf_hub``) and fails (audit P13).
+        _is_pkg = any(_other.startswith(_name + ".") for _other in _names)
+        _m.__package__ = _name if _is_pkg else _name.rpartition(".")[0]
+        if _is_pkg:
+            _m.__path__ = []
+        _m.__file__ = "<bundle:%s>" % _name
         _sys.modules[_name] = _m
         exec(compile(_src, "<bundle:%s>" % _name, "exec"), _m.__dict__)
 

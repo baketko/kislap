@@ -3,13 +3,21 @@
 
 PY ?= python3
 
-.PHONY: help check test lint smoke selftest selftest-cpu tokenizers kernels clean tpu-probe tokenize
+.PHONY: help check test lint smoke secret-check selftest selftest-cpu tokenizers kernels clean tpu-probe tokenize
+
+# Kaggle has no API for kernel secrets (checked: /api/v1/secrets is 404), so the
+# Hub token for a private corpus is published once by a *private* relay kernel
+# whose only output is hf_token.txt, then mounted into the training kernel as a
+# kernel source. The value never enters this repo or a pushed kernel's source.
+# Override when the relay lives under another account or slug.
+SECRET_KERNEL ?= caasiyatnilab/kislap-secret-relay
 
 help:
 	@echo "make check        # compileall + pyflakes + unit tests + smoke (the gate)"
 	@echo "make test         # unit tests only"
 	@echo "make lint         # pyflakes only"
 	@echo "make selftest-cpu # FREE: validate the selftest suite on Kaggle CPU (no GPU quota)"
+	@echo "make secret-check # FREE: prove the Hub token is reachable from a kernel"
 	@echo "make selftest     # push the GPU self-test kernel (ONLY after selftest-cpu is green)"
 	@echo "make tokenizers   # publish tokenizer JSONs to HF (needs vault creds)"
 	@echo "make tpu-probe    # 2h TPU spike: is XLA faster than 2xT4? (decision, not a port)"
@@ -27,6 +35,13 @@ lint:
 
 smoke:
 	$(PY) scripts/smoke.py
+
+# Free CPU session: proves the Hub token is reachable *from inside a kernel*.
+# Reads the private relay kernel's output through the same three-step lookup
+# train_pilot uses, and prints only the source and length, never the value.
+secret-check:
+	$(PY) scripts/kaggle_run.py smoke --kernel-source $(SECRET_KERNEL) \
+	  --timeout-min 20 --no-download
 
 # CPU sessions are free and do not touch the 30h/week GPU quota. Every
 # selftest/kernel change is validated here FIRST: the suite self-skips the
@@ -51,6 +66,7 @@ selftest:
 # already just skips the download.
 pilot:
 	$(PY) scripts/kaggle_run.py pilot_train --gpu \
+	  --kernel-source $(SECRET_KERNEL) \
 	  --bundle kislap/config.py,kislap/model/reference.py,kislap/train/model_torch.py,kislap/train/pretrain.py,kislap/train/kv_cache.py,kislap/train/hf_hub.py,kislap/train/hf_corpus.py,kislap/train/ckpt_hub.py \
 	  $(if $(CORPUS),--env KISLAP_CORPUS_REPO=$(CORPUS),) \
 	  $(if $(CKPT),--env KISLAP_CKPT_REPO=$(CKPT),) \
