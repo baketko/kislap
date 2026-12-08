@@ -199,12 +199,12 @@ this table and §0.2's checklist.
 
 | Area | State |
 |---|---|
-| Repo | 27 commits, **644** local stdlib tests green (`bash scripts/check.sh`) |
+| Repo | 135 commits, **1,100** local stdlib tests green (`bash scripts/check.sh`) |
 | Blueprint | Nano `20×1024`, 16/4 heads, hd 64, **SwiGLU 3072**, **vocab 32k**, `273,985,024` params, 64k ctx. Pilot `10×512`, ffn 1952, `52,932,352` params |
 | Tokenizer | **bpe32k adopted** (ADR 0006) — parameter-parity bpb 1.2896 vs 48k 1.3001 vs 64k 1.3078 |
 | Oracle | stdlib reference model; **full-forward parity** now proven on T4 hardware (`C3`) |
-| GPU gate | `selftest` 19/19 last run; **21 checks** now (C3 parity, C4 softcap) — needs a T4 re-run |
-| In flight | none — pilot v2 (300 steps, val 6.035→4.958) and the parity bake-off both completed; next is a 32k pilot on the new shape |
+| GPU gate | `selftest` **31/31 passed, 0 skipped** on T4 (torch 2.11.0+cu130), C3 parity and C4 softcap included — artifact `artifacts/kaggle-kislap-selftest/output/selftest.md` |
+| In flight | none on GPU. The 200M pilot finished (val_bpb 1.3512, `ablations/results.jsonl`); the 4B corpus is built; the 4B run waits on the Kaggle `HF_TOKEN` secret, the TPU probe on Persona verification |
 | Bench | Protocol **frozen** in `docs/audit/06-bench.md`; minimal loglikelihood runner written (`kislap/train/kernels/bench/run.py`), not yet run |
 | Audit | `01-security`, `02-numerics`, `03-protocols`, `05-design`, `06-bench`, `07-capability` (done, each with a verification pass) |
 | Core | **started**: tool dialect, modes, loop, memory, RAG, compaction, MCP, subagents, verify, selfcorrect, language policy, `Session` composition, workspace tools. P7's end-to-end gate is the next milestone |
@@ -338,12 +338,17 @@ reachable from local tests.
 - [x] **200M-token uint16 corpus** tokenized with bpe32k, interleaved across
       sources, 13-gram decontaminated, per-source counts published
       (`artifacts/kaggle-kislap-pilot-data/output/meta.json`)
-- [ ] 1B-token uint16 corpus (the Nano build; 200M is enough for the ladder)
+- [x] **4B-token uint16 corpus** (4,000,028,806 train / 4,989,004 val, 44
+      shards, ~8.0 GB) built by seven free GitHub runners (run 47689547696);
+      7/7 slice manifests agree (`scripts/verify_corpus.py`, exit 0)
+- [ ] Corpus *inside a Kaggle kernel* — blocked on the Kaggle `HF_TOKEN`
+      secret (AUDIT C9); the repo is private and the GitHub token belongs to
+      another account
 
 **Gate:** a corpus whose tokenizer is the adopted one, whose mix matches the
 spec, whose validation split is held out **per source**, with published token
 counts — and a tokenizer decision that survives a parameter-parity check.
-*Met at 200M tokens; the 1B-token build remains.*
+*Met at 4B tokens on CPU runners; the Kaggle half is a credential, not code.*
 
 ### P2 — Training correctness ✅ (100%)
 

@@ -102,6 +102,22 @@ class TestPathPolicy(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("outside the workspace", reason)
 
+    def test_a_symlink_cannot_smuggle_a_write_out_of_the_root(self):
+        """`abspath` does not resolve links, so `ws/link` passed the check.
+
+        The escape is a write through a symlink inside the workspace that
+        points outside it (audit S3). ``realpath`` on both sides is what
+        closes it.
+        """
+        outside = os.path.join(self.tmp, "outside")
+        os.mkdir(outside)
+        link = os.path.join(self.workspace, "link")
+        os.symlink(outside, link)
+        policy = with_workspace(resolve_tier(T1), self.workspace)
+        ok, reason = check_path(os.path.join(link, "escape.txt"), policy)
+        self.assertFalse(ok)
+        self.assertIn("outside the allowed write roots", reason)
+
 
 class TestUrlPolicy(unittest.TestCase):
     def test_t0_has_no_network(self):
@@ -131,6 +147,15 @@ class TestUrlPolicy(unittest.TestCase):
         ok, reason = check_url("not-a-url", policy)
         self.assertFalse(ok)
         self.assertIn("no host", reason)
+
+    def test_only_http_urls_pass_the_allowlist(self):
+        """`file://example.com/etc/passwd` had an allowlisted *host*."""
+        policy = with_workspace(resolve_tier(T1), "/tmp", hosts=["example.com"])
+        ok, reason = check_url("file://example.com/etc/passwd", policy)
+        self.assertFalse(ok)
+        self.assertIn("http", reason)
+        ok, _ = check_url("https://example.com/data", policy)
+        self.assertTrue(ok)
 
 
 class TestEnvironment(unittest.TestCase):
@@ -193,6 +218,22 @@ class TestRunning(unittest.TestCase):
         self.assertEqual(run.returncode, 0)
         self.assertIn("hello", run.stdout)
 
+    def test_t0_denies_a_write_binary(self):
+        """T0's "untrusted inspection" claim needs the write denylist on.
+
+        It was off, so `rm -rf` was allowed at the tier that claims to be the
+        read-only one (audit S2). The denylist is not a filesystem jail — an
+        interpreter can still write — but it should stop the accident.
+        """
+        run = run_in_tier(["rm", "-rf", "/tmp/kislap-nope"], resolve_tier(T0))
+        self.assertTrue(run.denied)
+        self.assertIn("does not allow writes", run.stderr)
+
+    def test_t0_still_runs_an_interpreter(self):
+        run = run_in_tier([sys.executable, "-c", "print('ok')"], resolve_tier(T0))
+        self.assertFalse(run.denied)
+        self.assertEqual(run.returncode, 0)
+
     def test_the_tier_limits_the_runtime(self):
         policy = with_limits(resolve_tier(T1), timeout_s=0.5)
         run = run_in_tier([sys.executable, "-c", "import time; time.sleep(5)"], policy)
@@ -223,6 +264,17 @@ class TestDescription(unittest.TestCase):
         policy = with_workspace(resolve_tier(T1), "/tmp", hosts=["example.com"])
         prompt = tier_prompt(policy)
         self.assertIn("example.com", prompt)
+
+    def test_the_prompt_does_not_claim_a_child_is_contained(self):
+        """T1's allowlist is not enforced on a command (audit S4).
+
+        Telling the model "network limited to example.com" is a lie it can
+        check by running ``curl``: the environment is inherited untouched.
+        """
+        policy = with_workspace(resolve_tier(T1), "/tmp", hosts=["example.com"])
+        prompt = tier_prompt(policy)
+        self.assertIn("harness", prompt)
+        self.assertNotIn("network limited to", prompt)
 
 
 if __name__ == "__main__":

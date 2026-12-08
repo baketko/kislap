@@ -14,8 +14,9 @@
 # has to be downloaded to be skipped.
 #
 # One consequence worth stating: each job's shards hold a single source. That
-# is safe because ShardLoader draws a *uniformly random shard* per training
-# window, so a batch sees the shard-count mix, which is the token mix.
+# is safe because ShardLoader draws a shard per training window weighted by
+# its token count (audit F4), so a batch sees the token mix even when a
+# slice ends with a short residue shard.
 name: tokenize
 
 on:
@@ -35,7 +36,13 @@ on:
         default: ""
       shuffle_buffer:
         description: "streaming shuffle buffer in rows; 0 = off (English: 2 GB parquet files)"
-        default: "10000"
+        # DEFAULT 0, not 10000: the buffer is what killed the English slice
+        # five times (audit C6) — `datasets>=3` pulls `buffer_size` rows ahead
+        # through the parquet reader, one FineWeb file is 2 GB compressed and
+        # ~8 GB decoded, and the 16 GB runner agent was killed with no OOM
+        # line. The proven-good full build ran with 0. Set it back per-source
+        # only when the source's files are known to be small.
+        default: "0"
 
 concurrency:
   group: tokenize
@@ -101,7 +108,15 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-      - run: pip install -q "datasets>=3" "tokenizers>=0.20" numpy
+      # The reader is part of the build's provenance, not a detail: the one
+      # change that killed five runners (audit C6) was a streaming-buffer
+      # behaviour change inside `datasets`. Version bounds stay (a pin here
+      # would silently rot), but the exact resolved versions go into the log
+      # and into meta.json (audit C13).
+      - name: install the reader and record its version
+        run: |
+          pip install -q "datasets>=3,<5" "tokenizers>=0.20,<1" numpy
+          python -c "import datasets, tokenizers, numpy; print('reader', datasets.__version__, 'tokenizers', tokenizers.__version__, 'numpy', numpy.__version__)"
 
       - name: tokenize slice ${{ matrix.job }} of ${{ needs.plan.outputs.count }}
         env:
@@ -141,14 +156,35 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           PYTHONPATH: ${{ github.workspace }}
+          # `${{ inputs.repo }}` inlined into the script would be executed by
+          # the shell (`$(…)`, backticks); through the environment it is only
+          # data (audit S6). Same discipline as KISLAP_ONLY above.
+          INPUT_REPO: ${{ inputs.repo }}
         run: |
           if [ -z "$HF_TOKEN" ]; then
             echo "::error::no HF_TOKEN secret; the slice was built but not uploaded"
             exit 1
           fi
-          python scripts/upload_shards.py out \
-            --repo "${{ inputs.repo }}" \
-            --prefix "slices/j${{ matrix.job }}"
+          if [ -z "$INPUT_REPO" ]; then
+            echo "::error::no repo input; nothing to upload to"
+            exit 1
+          fi
+          # The commit is atomic (manifest last) and idempotent, so a retry
+          # re-sends the same tree. A single transient 5xx here used to throw
+          # away a 24-minute build (audit C11).
+          for attempt in 1 2 3; do
+            if python scripts/upload_shards.py out \
+                 --repo "$INPUT_REPO" \
+                 --prefix "slices/j${{ matrix.job }}"; then
+              echo "uploaded on attempt ${attempt}"
+              exit 0
+            fi
+            echo "::warning::upload attempt ${attempt} failed"
+            if [ "${attempt}" = "3" ]; then
+              exit 1
+            fi
+            sleep $((attempt * 30))
+          done
 
       - name: keep the log even on failure
         if: always()
@@ -160,3 +196,20 @@ jobs:
             out/prepare.log
           if-no-files-found: warn
           retention-days: 7
+
+      # The only durable output of a slice is the Hub commit. When the upload
+      # is what failed, the shards are still on the runner and a re-run has to
+      # re-stream a 2 GB parquet source to get them back — that is 25 minutes
+      # of a public runner, spent twice. Keep them instead (audit C11).
+      - name: keep the shards if the upload failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shards-j${{ matrix.job }}
+          path: |
+            out/*.bin
+            out/val/*.bin
+            out/meta.json
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 0

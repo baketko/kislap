@@ -39,6 +39,7 @@ from kislap.core.mcp import (
     http_client,
     is_private_address,
     mcp_tool_to_spec,
+    redact_url,
     sanitize_name,
     stdio_client,
 )
@@ -249,6 +250,30 @@ class TestSsrfGuard(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class TestUrlRedaction(unittest.TestCase):
+    """An MCP URL is operator input and can carry a credential.
+
+    The failure paths put the URL into ``McpError`` text, which reaches
+    stderr and the serve warning line; a ``?key=`` or ``user:tok@`` in it
+    would be echoed on every failed connect (audit S5).
+    """
+
+    def test_userinfo_and_query_are_dropped(self):
+        self.assertEqual(
+            redact_url("https://user:s3cret@mcp.example.com/v1/mcp?key=abc"),
+            "https://mcp.example.com/v1/mcp")
+
+    def test_a_port_survives(self):
+        self.assertEqual(redact_url("http://127.0.0.1:9/mcp"),
+                         "http://127.0.0.1:9/mcp")
+
+    def test_no_credential_survives_any_form(self):
+        for url in ("https://u:p@h/mcp?token=t", "https://h/mcp#frag?k=v"):
+            text = redact_url(url)
+            for secret in ("s3cret", "token=t", "u:p"):
+                self.assertNotIn(secret, text)
 
 
 class TestSchemaFlattening(unittest.TestCase):

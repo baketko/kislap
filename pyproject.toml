@@ -21,7 +21,7 @@ dependencies = []
 
 [project.optional-dependencies]
 # Remote/GPU work (Kaggle, Colab, a workstation). Not needed on-device.
-gpu = ["torch>=2.4", "numpy>=1.26", "datasets>=3", "tokenizers>=0.20"]
+gpu = ["torch>=2.5", "numpy>=1.26", "datasets>=3", "tokenizers>=0.20"]
 dev = ["pyflakes>=3"]
 
 [project.scripts]

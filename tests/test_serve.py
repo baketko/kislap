@@ -589,5 +589,76 @@ class TestRateLimit(unittest.TestCase):
             create_server("not a model", port=0)
 
 
+class TestRequestValidation(ServeCase):
+    """A client mistake is a 400, never a dropped connection.
+
+    ``parse_*_tools`` raises ``ValueError``; that used to escape ``do_POST``
+    (audit S1), so ``socketserver`` printed a traceback and closed the socket
+    with no HTTP response at all — a client sees a reset, not "your tools
+    array is wrong".
+    """
+
+    def test_openai_tools_that_are_not_an_array_are_400(self):
+        resp, data = self.request("POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": {"not": "an array"},
+        })
+        self.assertEqual(resp.status, 400)
+        self.assertIn("tools", data["error"]["message"])
+
+    def test_anthropic_tools_that_are_not_an_array_are_400(self):
+        resp, data = self.request("POST", "/v1/messages", {
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": "nope",
+        })
+        self.assertEqual(resp.status, 400)
+        self.assertEqual(data["type"], "error")
+
+
+class TestIgnoredSampling(unittest.TestCase):
+    """Sampling fields are accepted and dropped; that must be visible once.
+
+    The callable the server wraps is ``messages -> text``, so there is no
+    place to put a per-request budget. Warning once (not per request) is the
+    same rule as the GQA fallback (audit N17).
+    """
+
+    def test_neutral_values_are_not_reported(self):
+        from kislap.serve.server import ignored_sampling
+        self.assertEqual(ignored_sampling({
+            "temperature": 1.0, "top_p": 1.0, "n": 1, "stop": None,
+        }), [])
+
+    def test_real_requests_are_reported(self):
+        from kislap.serve.server import ignored_sampling
+        self.assertEqual(
+            sorted(ignored_sampling({
+                "max_tokens": 64, "temperature": 0.2, "stop": ["\n\n"],
+            })),
+            ["max_tokens", "stop", "temperature"])
+
+    def test_each_field_warns_once(self):
+        import io
+        from contextlib import redirect_stdout
+        from kislap.serve import server as srv
+        srv._WARNED_SAMPLING.clear()
+        self.addCleanup(srv._WARNED_SAMPLING.clear)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            srv.note_ignored_sampling({"max_tokens": 10})
+            srv.note_ignored_sampling({"max_tokens": 99})
+            srv.note_ignored_sampling({"temperature": 0.1})
+        text = buf.getvalue()
+        self.assertEqual(text.count("'max_tokens'"), 1)
+        self.assertEqual(text.count("'temperature'"), 1)
+
+    def test_the_docstring_says_so(self):
+        # The gap was not the drop, it was the silence: the module lists what
+        # it does not pretend, and this has to be one of them.
+        from kislap.serve.server import __doc__ as doc
+        self.assertIn("Sampling controls are ignored", doc)
+
+
 if __name__ == "__main__":
     unittest.main()

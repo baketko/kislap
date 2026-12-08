@@ -221,6 +221,27 @@ class TestWsdLr(unittest.TestCase):
         self.assertEqual(max(lrs[warmup:]), base)
         self.assertEqual(lrs[-1], base * 0.05)
 
+    def test_warmup_longer_than_the_plateau_still_decays(self):
+        # Audit R5: the old order tested `step < warmup` before computing
+        # decay_start, so --steps 100 --warmup 100 --decay-ratio 0.3 returned
+        # a warmup value for *every* step: no plateau, no decay, and the run
+        # ended at base_lr instead of the floor. Warmup is now clamped to the
+        # plateau window, so the shape survives.
+        base = 1e-3
+        total, warmup = 100, 100
+        decay_start = int(total * 0.7)
+        self.assertEqual(wsd_lr(decay_start - 1, total, warmup, 0.3, base), base)
+        self.assertLess(wsd_lr(decay_start, total, warmup, 0.3, base), base)
+        self.assertEqual(wsd_lr(total - 1, total, warmup, 0.3, base),
+                         base * 0.05)
+
+    def test_warmup_longer_than_the_run_reaches_base_and_decays(self):
+        base = 1e-3
+        total, warmup = 100, 500
+        lrs = [wsd_lr(s, total, warmup, 0.3, base) for s in range(total)]
+        self.assertEqual(max(lrs), base)          # it does reach base_lr
+        self.assertEqual(lrs[-1], base * 0.05)    # and it does decay
+
     def test_module_imports_without_torch(self):
         module = importlib.import_module("kislap.train.pretrain")
         self.assertTrue(hasattr(module, "ShardLoader"))
@@ -278,6 +299,89 @@ class TestRunRecord(unittest.TestCase):
 
         record = _run_record(self._args(), KislapConfig.pilot(), 65_536)
         json.dumps(record)  # must not raise — it is torch.save()d
+
+    def test_clipping_and_cadence_are_recorded(self):
+        # Audit R7: two rows that differ in grad clipping or eval cadence
+        # used to be indistinguishable in `run`, which defeats the block.
+        from kislap.train.pretrain import _run_record
+
+        record = _run_record(
+            self._args(grad_clip=0.5, bf16=True, val_data_dir="/data/val",
+                       max_minutes=20.0, compile=False, log_every=1,
+                       save_every=5, eval_every=7, max_nonfinite=0),
+            KislapConfig.pilot(), 65_536)
+        self.assertEqual(record["grad_clip"], 0.5)
+        self.assertTrue(record["bf16"])
+        self.assertEqual(record["val_data_dir"], "/data/val")
+        self.assertEqual(record["max_minutes"], 20.0)
+        self.assertEqual(record["eval_every"], 7)
+        self.assertEqual(record["max_nonfinite"], 0)
+
+
+class TestValDataDirDefault(unittest.TestCase):
+    """Audit R3: the holdout is <data-dir>/val, not the training shards.
+
+    ``ShardLoader`` globs one directory non-recursively, and the builder
+    writes val shards to ``val/``. The old default fell back to
+    ``--data-dir``, so every val_bpb was an in-sample estimate.
+    """
+
+    def _dispatch(self, data_dir):
+        from unittest import mock
+
+        from kislap.train import pretrain as pt
+
+        seen = {}
+
+        def fake_train(args, rank=0, world_size=1):
+            seen.update(vars(args))
+            return 0
+
+        with mock.patch.object(pt, "train", side_effect=fake_train):
+            rc = pt.main(["--data-dir", data_dir])
+        return rc, seen
+
+    def test_a_sibling_val_directory_is_picked_up(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            val = Path(tmp) / "val"
+            val.mkdir()
+            (val / "val_j0_00000.bin").write_bytes(b"\x00\x00")
+            rc, seen = self._dispatch(tmp)
+        self.assertEqual(rc, 0)
+        self.assertTrue(seen["val_data_dir"].endswith("/val"))
+
+    def test_an_explicit_val_directory_is_not_overridden(self):
+        import tempfile
+        from unittest import mock
+
+        from kislap.train import pretrain as pt
+
+        captured = {}
+
+        def fake(args, rank=0, world_size=1):
+            captured.update(vars(args))
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(pt, "train", side_effect=fake):
+                pt.main(["--data-dir", tmp, "--val-data-dir", "/elsewhere"])
+        self.assertEqual(captured["val_data_dir"], "/elsewhere")
+
+    def test_no_holdout_is_announced(self):
+        import contextlib
+        import io
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc, seen = self._dispatch(tmp)
+        self.assertEqual(rc, 0)
+        self.assertIsNone(seen["val_data_dir"])
+        self.assertIn("val_same_as_train", buf.getvalue())
 
 
 class TestTokensPerStep(unittest.TestCase):

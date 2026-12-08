@@ -89,14 +89,14 @@ table.** When quoting a bpb, name the corpus with it.
 
 | Claim | Evidence |
 |---|---|
-| SDPA boolean `attn_mask`: `True` = participates | PyTorch docstring + C++ impl (Context7, DeepWiki); selftest `D2` (all-True mask == unmasked, exact 0.0) |
-| `is_causal=True` needs `attn_mask=None`, square L=S → lower-triangular | PyTorch docstring (Context7); selftest `D1` max err 2.2e-16 |
+| SDPA boolean `attn_mask`: `True` = participates (inverse of `key_padding_mask`) | PyTorch 2.14 docs (Context7, re-checked 2026-12-07); selftest `D2` (all-True mask == unmasked, exact 0.0) |
+| `is_causal=True` needs `attn_mask=None`, square L=S → lower-triangular | PyTorch 2.14 docs: the reference impl is `if is_causal: assert attn_mask is None` (Context7, re-checked 2026-12-07); every call site passes exactly one (`model_torch.py:352`); selftest `D1` max err 2.2e-16 |
 | `GradScaler.unscale_` per optimizer, then `step`/`update` | Official multi-optimizer recipe (Context7); selftest `F1` |
 | `checkpoint(..., use_reentrant=False)` accepts non-tensor args (mask/cos/sin) | Context7; selftest `E1` loss identical, **max grad diff 0.0** |
 | RoPE (interleaved pairs, θ=1e6) matches the stdlib oracle | selftest `C1` max abs err **0.0** |
 | Local/global mask matches `reference.attention_allowed` | selftest `C2` over all 64×64 positions |
-| Torch model is the blueprint (52,768,512 params) | selftest `A1` |
-| `BpeTrainer(vocab_size=N)` counts specials inside N | selftest `H1`: vocab == 48000 exactly |
+| Torch model is the blueprint (**52,932,352** params at vocab 32k; 273,985,024 for Nano) | selftest `A1` `{'params': 52932352}`; `config.param_count` |
+| `BpeTrainer(vocab_size=N)` counts specials inside N | selftest `H1`: vocab == 32000 exactly; artifact has 32,000 contiguous ids and 15 specials |
 | Kaggle push is `POST /api/v1/kernels/push` | DeepWiki `Kaggle/kaggle-api` + live push |
 | HF `/upload/` is gone; `/commit/` takes NDJSON | huggingface_hub source (Context7) + live uploads |
 | Muon step = EMA momentum → Nesterov → NS5 → `sqrt(rows/cols)` scaling | modded-nanogpt reference (DeepWiki); selftest `F3` matches a hand-computed step to < 1e-5 |
@@ -169,7 +169,54 @@ manifests, one `tokenizer_sha256`, `scripts/verify_corpus.py` OK. Numbers and
 the throughput measurement live in
 `docs/research/free-tier-compute-2026-12.md` §4.
 
-## 2026-12-01 round — upload, provenance and the dead-run guard
+## 2026-12-07/08 round — the corpus meets its first reader
+
+The 4 B-token corpus exists and is verified, so this round audited the code
+that will *consume* it: the data pipeline (`prepare.py`, `hf_slice.py`,
+`hf_corpus.py`, `verify_corpus.py`), the trainer's numerics
+(`pretrain.py`, `model_torch.py`, `kv_cache.py`) and the selftest that is
+supposed to pin all of it. Two subagents read the tree independently; every
+finding below was re-read in the source or the artifact before it was
+recorded. Fixes are in the working tree and the full gate is green.
+
+### Data pipeline
+
+| ID | Sev | Problem | Fix |
+|---|---|---|---|
+| F1 | **high** | `fetch_corpus` downloaded and trained on whatever slices were there; the consistency gate existed only as a CLI (`scripts/verify_corpus.py`), so a Kaggle run never ran it. A slice built against another tokenizer still trains — on a mixture nobody chose | the rules moved to `kislap/train/corpus_check.py`; `fetch_corpus` runs them on the manifests it already fetched and **refuses to download** an inconsistent corpus. The CLI imports the same function (a one-implementation test pins both call sites) |
+| F2 | **high** | The verifier's total band was ±2 % — exactly one source's share of 4 B — so a whole missing Filipino source passed; and `--target` defaulted to `None`, so in normal use the total was never checked at all | per-slice `target_tokens` is checked to 0.1 % (the quota is checked before a document is appended, so the real overshoot is one document); the total comes from the manifests' `global_target_tokens` when `--target` is omitted; 0.1 % of 4 B is 4 M tokens, the per-slice error class, not a missing source |
+| F3 | med | The build was described as "4.00 B exactly" and a `prepare.py` comment claimed validation was carved out of the train budget. Val quotas are **additive**, so the corpus is 4,005,017,810 tokens and the train count overshoots the 4,000,000,000 quotas by ~28.8 k (one document per source) | audit and research docs state train / val / total separately; the comment now says additive and explains the overshoot; each manifest's `files` are summed and compared to its declared train count |
+| F4 | **high** | `ShardLoader` chose a shard **uniformly** over shards of unequal size. Three quotas divide `SHARD_TOKENS` exactly and each gained a ≤1-document residue shard, so 44 shards exist instead of 41; a 2,499-token residue then got the same sampling weight as a 100 M-token shard and the same tokens were replayed, shifting the mixture | shard choice is weighted by token count (`sizes / total`), with the old `integers()` path kept when every shard is the same size (so existing RNG streams are unchanged); selftest G1 pins a 10× size ratio to 10× weight |
+| F5 | med | `eos_id = token_to_id("<\|eos\|>")` could be `None` and the builder appended it anyway: every document ran into the next with no boundary, quietly | fatal before the first document; the pinned tokenizer has `<\|eos\|>` = 2, so a missing one means the wrong file |
+| F6 | med | `KISLAP_SHARD_TOKENS=0` made `buf[:0]` empty and `flush_shard()` a no-op, so the shard loop spun until the 350-minute job timeout with no log line | validated at start: `SHARD_TOKENS > 0`, `TARGET_TOKENS > 0`, `VAL_TOKENS >= 0` |
+| F7 | med | An odd-byte shard was published, and the verifier repeated the same `bytes // 2` floor — the check blessed the defect it was meant to catch | the publisher refuses a file that is not a whole uint16 array; the verifier flags it too |
+| F8 | low | A private dataset answers 404 exactly like a missing one, so "check the repo name" is the wrong advice for the common case (no token) | the 401/403/404 message names the private-repo possibility |
+| F9 | med | A slice filed under `slices/jN/` with `job_index` or `shards` disagreeing with its directory/file list passed every check | `job_index == int(name[1:])` and `shards == len(train files)` are checked per slice |
+
+### Training numerics and the selftest
+
+| ID | Sev | Problem | Fix |
+|---|---|---|---|
+| R1 | **critical** | The tolerated-non-finite path called `scaler.update()` although no `unscale_()`/`step()` had run. Since torch 2.4 `update()` asserts "No inf checks were recorded prior to update", so the first bad batch raised `AssertionError` — in fp16, which is exactly the T4 path the branch exists for | `scaler.update()` removed there (nothing stepped, so the scale needs no update) |
+| R2 | **high** | `F.scaled_dot_product_attention(..., enable_gqa=True)` needs torch ≥ 2.5, but `pyproject.toml` declared `torch>=2.4`; on 2.4 the unknown kwarg is a `TypeError` and the guard caught only `RuntimeError`/`NotImplementedError`, so the documented fallback was unreachable and the first forward crashed | floor raised to `torch>=2.5` **and** `TypeError` added to the fallback (both directions: honest metadata and an honest runtime) |
+| R3 | med | `--val-data-dir` defaulted to `--data-dir`, and `ShardLoader` does not recurse, so the default validated on the training shards and every `val_bpb` was in-sample | the default is `<data-dir>/val` when it holds `*.bin`; without a holdout the run prints `val_same_as_train` instead of pretending |
+| R4 | med | `tokens_seen += step_tokens`, but `step_tokens` is per rank — under DDP the checkpoint and every `tokens`/`tok_per_s` event under-reported by `world_size` | multiplied by `world_size` |
+| R5 | med | `wsd_lr` tested warmup before computing `decay_start`; with `warmup >= decay_start` every step was warmup — no plateau, no decay, and the run ended above the floor | warmup is clamped to the plateau window; tests cover `warmup == total` and `warmup > total` |
+| R6 | low | CUDA RNG was saved only when `device == "cuda"`, never on the DDP path (`cuda:0`) | `device.startswith("cuda")` |
+| R7 | low | The checkpoint's `run` block omitted `grad_clip`, `bf16`, `val_data_dir`, `max_minutes`, `compile` and the cadences, so two rows with different clipping looked identical | fields added; a test pins them |
+| R8 | low | `load_checkpoint` rebuilt the model with the default logit budget, ignoring the one the run trained at — same loss mean, avoidable memory spike on the same GPU | reuses `run.logit_budget` when present |
+| R9 | low | The Muon selftest compared `zeropower_via_newtonschulz5` against itself and used `8×12`, where `max(1, r/c)**0.5 == 1.0`: neither the scale rule nor the coefficients were actually tested | independent NS5 with the published `(3.4445, -4.7750, 2.0315)` coefficients; `12×8` exercises both the >1 scale and the transpose branch |
+| R10 | low | D5 asserted only `not model._mask_cache`; the banded chunk masks could regress to `(T, T)` unseen, and a no-op forward would pass | asserts every banded entry is `(q_len, kv_len)` with `kv_len <= 2w-1`, the path ran, and gradients are non-zero |
+| R11 | low | J1 asserted only that local layers trimmed; a global layer that wrongly trimmed passed, and only 3 of 256 logit columns were compared | global layers must hold `prompt_len + steps`; the full row is compared (micro vocab is 256); micro is built with `("global", "local")` so both branches exist |
+
+Library facts used above were read from source, not memory: the
+`scaled_dot_product_attention` signature per torch tag (2.4 vs 2.5), the
+`GradScaler.update()` assertion in `torch/amp/grad_scaler.py`, the
+`datasets` streaming `shuffle(buffer_size, max_buffer_input_shards=10)` path
+(which is the C6 mechanism), and the `preupload_lfs_files` →
+`create_commit` mutation contract on the Hub.
+
+
 
 Seven findings from the protocol and numerics tracks were closed together.
 Each is listed with the evidence that closes it; the authoritative status
@@ -210,21 +257,42 @@ the findings below are the code changes.
 ## Verification runs
 
 ```
-selftest (T4, torch 2.11.0+cu130): 19/19 passed
-  A1 params 52,768,512           A2 fwd/bwd all grads after 1 step
-  A3 zero-init identity err 0.0  A4 softcap formula 0.0, embed scale effective
-  B1 chunked vs naive rel 6e-8   B2 ignore_index exact
-  B3 softcap loss rel 0.0        C1 rope err 0.0
-  C2 mask parity all positions   D1 is_causal err 2.2e-16
-  D2 bool-mask exact             D3 GQA kernel+model err 0.0 (native backend)
-  E1 ckpt grad diff 0.0          F1 fp16 loss 5.5471 -> 5.3209
-  F2 muon 0.9124 -> 0.7461       F3 muon matches reference step 1.2e-7
-  F4 muon wd 0.1, adamw wd 0.0   G1 shards shift OK
-  H1 tokenizer vocab 48000, 3.81 chars/token, roundtrip exact
+selftest (T4, torch 2.11.0+cu130) — last GPU run, before the 12-07/08
+selftest additions (F3 shapes, G1 weights, J1 global cache, D5 banded masks):
+  31/31 executed passed, 0 skipped
+  artifact: artifacts/kaggle-kislap-selftest/output/selftest.md
+  A1 params 52,932,352            A2 fwd/bwd all grads after 1 step
+  A3 zero-init identity err 0.0   A4 softcap/embed-scale err 0.0
+  B1 chunked vs naive rel 6.1e-8  B2 ignore_index exact
+  B3 softcap loss rel 0.0         C1 rope err 0.0
+  C2 mask parity, local+global    C3 full-forward parity oracle<->torch
+                                    3.2e-7 / 4.8e-7, argmax 32/32
+  C4 CE(returned logits)==loss    fp32 0.0, fp16 0.0
+  D1 is_causal err 2.2e-16        D2 bool-mask exact
+  D3 GQA kernel+model err 0.0     D4 chunked/flex/single-head agree 0.0
+  D5 32,768-token forward, 0 mask-cache entries
+  E1 ckpt grad diff 0.0           F1 fp16 loss 5.5471 -> 5.3209
+  F2 muon 0.9124 -> 0.7460        F3 muon vs reference 1.2e-7
+  F4 muon wd 0.1, adamw wd 0.0    G1 shard loader shift OK
+  H1 tokenizer vocab 32,000, 3.81 chars/token, roundtrip exact
+  I1 ckpt roundtrip 31,424 params J1 torch KV parity 0.0 / 1.5e-8
+  J2 reconfigure refuses shape    J3 rope identity exact
+  J4 kv pos scale 0.0             J5 rope cache key rebuilds
+  J6 logits_at 0.0                J7 factory roundtrip
+  (the older "19/19" and "21 checks pending" lines were stale: this run
+   contains C3 and C4 and every check the 19/19 list named)
 
-selftest v2 (pending T4 run): 21 checks
-  C3 full-forward parity oracle<->torch (2 flag sets, argmax agreement)
-  C4 softcap: CE(returned logits) == model loss (fp32 rel < 1e-5)
+selftest-cpu (Kaggle CPU, torch 2.11.0+cpu, after the F/R fixes) —
+  the free half of the gate, run before any GPU launch:
+  30/30 executed passed, 1 skipped (D5 needs CUDA)
+  artifact: artifacts/kaggle-kislap-selftest/output/selftest.json
+  G1 shard weights 0.9091 / 0.0909 for a 10:1 size ratio (audit F4)
+  F3 muon against the independent NS5: 12x8 and 8x12 both 1.2e-7 (R9)
+  J1 KV parity: full 256-token row, prefill 0.0 / step 1.8e-7; cache
+     entries [30, 8] = the global layer kept every token, the local one
+     trimmed to the 8-token window (R11)
+  caveat: D5's new banded-mask assertions are CUDA-only and therefore
+     still code-only evidence; the next GPU selftest run confirms them
 
 tokenizer bake-off (Kaggle GPU, 1000 steps/candidate, seed 1337):
   bpe32k val_bpb 1.3000   bytes/token 4.342   32,000 vocab
@@ -235,16 +303,41 @@ tokenizer bake-off (Kaggle GPU, 1000 steps/candidate, seed 1337):
      bpe32k 1.2896 < bpe48k 1.3001 < bpe64k 1.3078 at ~52.9M params each
      -> bpe32k adopted (ADR 0006); 0005 superseded
 
-pilot training (Kaggle T4, kislap-pilot-train v1) — FIRST real training run:
+pilot training v1 (Kaggle T4, kislap-pilot-train) — first real training run:
   52,850,432 params, vocab 64k, 300 steps, 19,660,800 tokens, 3,002 s
   val_loss  5.7823 (step 100) -> 5.1136 (200) -> 4.7822 (300)   monotone
   throughput 6,548 tok/s final on one T4; checkpoints at 100/200/300
   published run/latest.pt (546 MB)
   caveat: the corpus was bpe32k, not bpe64k (A32) -> the run proves the LOOP,
-  not the shipping-tokenizer data path. Re-run v2 in flight.
-  artifact: artifacts/kislap-pilot-train/report.md
+  not the shipping-tokenizer data path.
+  artifact: artifacts/kislap-pilot-train/report.md   (v1 only: its latest.pt
+  in the artifact dir is 0 bytes — do not cite it as weights)
 
-local gate: 356 stdlib tests, compileall, pyflakes, end-to-end smoke - ALL GREEN
+pilot 200M-token run (Kaggle T4, pilot-base-200m) — the shipping-tokenizer run:
+  52,932,352 params, vocab 32k, 3,052 steps, 200,015,872 tokens, 6.92 GPU-h
+  val_bpb 1.3512 (curve 2.4028 -> 1.3512, monotone); 8,040 tok/s
+  pre-registered verdict IN-BAND (no rejection, no bargain); measured slope
+  -0.1256, shallower than the -0.1721 the 1B projection used
+  checkpoint 489,149,579 B on HF Caasiyatnilab/kislap-pilot:pilot-base-200m/
+  latest.pt, sha256 194658ef8499b0481e46c243d159a9ff6e19765273ca3789a4e0d1eb3120f691
+  artifact: ablations/results.jsonl row "pilot_base_200m"
+
+corpus build (7 GitHub runners, run 47689547696) — the 4 B-token corpus:
+  4,000,028,806 train / 4,989,004 val tokens = 4,005,017,810 total,
+  44 shards, ~8.0 GB uint16
+  7/7 slices agree on job_count and tokenizer_sha256 5e8267ac007fd2…;
+  the *train* quotas sum to total_tokens=4,000,000,000 and val is additive
+  on top (the val quotas are not carved out of the train budget), which is
+  why the train count overshoots by one document per source (~28,806) and
+  the grand total is 4.005 B, not 4.000 B
+  gate: scripts/verify_corpus.py <repo> -> "OK: every slice agrees", exit 0;
+  hf_corpus.fetch_corpus runs the same check before downloading (audit F1)
+  caveats: a streaming shuffle buffer was what killed five English runners
+  (audit C6); a pyarrow teardown SIGABRT after the slice was written is why
+  success is the {"event": "done"} line, not the process exit code (C7)
+
+local gate: 1,100 stdlib tests (~115 s), compileall, pyflakes, end-to-end
+  smoke — bash scripts/check.sh -> exit 0, "ALL GREEN ✅"
 ```
 
 ## Open risks (tracked, not hidden)
@@ -294,3 +387,16 @@ local gate: 356 stdlib tests, compileall, pyflakes, end-to-end smoke - ALL GREEN
     the protocol's "XNLI-fil" dataset has no Filipino config. Fixed in code
     (`build_belebele` real schema; NLI slot recorded UNAVAILABLE pending the
     Batayan integration); the frozen protocol doc needs the same correction.
+12. **A 404 cannot distinguish "no token" from "no repo"** — a private dataset
+    answers 404 exactly like a missing one, and the corpus is not public. The
+    error message now names both causes (audit F8), but the *diagnosis* still
+    needs a human; `KISLAP_HF_TOKEN` being set is the only signal we can add.
+13. **`bypass_sandbox` provenance in the T1 tier is advisory, not enforced** —
+    the filesystem/network wording now says "blast-radius limiter, not a jail"
+    (audit S4), but nothing records whether a run actually used T1. It is a
+    documented limitation, not a claim of isolation.
+14. **The 4 B training path has never run on Kaggle** — `fetch_corpus` +
+    `corpus_check` are proven by tests and by the CPU selftest, but no kernel
+    has yet fetched the real corpus from the Hub: the Kaggle `HF_TOKEN` secret
+    is absent (`hf_token: absent`). Until a 2-step `make pilot` run succeeds,
+    that path is code-only evidence.

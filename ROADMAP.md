@@ -11,7 +11,7 @@ This file is the checklist view of the same plan.
 | M0 | Foundation | Repo, config blueprint, stdlib reference model, smoke BPE, T0 sandbox, NIM client, Console vault/server, tests | **done** |
 | M1 | Kaggle loop + data audit | Push → run → fetch proven; corpus sizes audited; tokenizer bake-off published | **done** |
 | M2 | Pilot pipeline | PyTorch model parity, pretrain loop, auto-bundler, pilot data/train kernels, first GPU run | **done** (31/31 selftest on T4, first real run published) |
-| M3 | Tokenizer decision + pilot data | Loss bake-off picks the tokenizer; ~1B-token uint16 shards on Kaggle | **active** — tokenizer settled (bpe32k, ADR 0006/0007); 200M-token corpus built, the 1B-token build is open |
+| M3 | Tokenizer decision + pilot data | Loss bake-off picks the tokenizer; ~1B-token uint16 shards on Kaggle | **active** — tokenizer settled (bpe32k, ADR 0006/0007); a **4B-token** corpus is built and slice-verified on free GitHub runners, but fetching it into a Kaggle kernel is blocked on the Kaggle `HF_TOKEN` secret (AUDIT C9) |
 | M4 | Pilot ablations | 53M pilot: architecture/mix/LR ablations; winners frozen into Nano | **active** — 5 rows recorded (`pilot_base` 3.7165 leads; `pilot_v2` 3.7034/1.4910 bpb awaits seed-1338) |
 | M5 | Nano pretrain | 275M model, staged context 4k→8k→32k→64k, ~20B tokens on free T4 tiers | planned |
 | M6 | Post-training | SFT on Filipino/English + reasoning traces (distilled from licensed teachers), tool-call format | **active** — factory + kernel + teacher all land; the corpus is the only open item (14 → hundreds) |
@@ -29,7 +29,7 @@ This file is the checklist view of the same plan.
 - [x] **Full-forward parity** oracle↔torch (all attention kinds, GQA, QK-norm, RoPE/NoPE, both flag sets) — `selftest` C3
 - [x] Gradient checkpointing is numerically equivalent — verified (grad diff 0.0)
 - [x] fp16 + GradScaler + Muon reduce loss on a T4
-- [x] Self-test kernel: **24/24 on Tesla T4** (torch 2.11.0+cu130) — artifact
+- [x] Self-test kernel: **31/31 on Tesla T4** (torch 2.11.0+cu130; 24/24 at the first gate) — artifact
       `artifacts/kaggle-kislap-selftest/output/selftest.md`
 - [x] **Large-context attention**: `chunked` and `flex` backends agree with
       `sdpa` at **0.0** max-logit error (`D4`), and a 32k fp16
@@ -56,8 +56,9 @@ This file is the checklist view of the same plan.
 - [x] 200M-token uint16 corpus tokenized with **bpe32k**, interleaved across
       sources, 13-gram decontaminated, per-source counts published
       (`artifacts/kaggle-kislap-pilot-data/output/meta.json`)
-- [ ] 1B-token uint16 corpus (the pilot corpus is 200M — enough for the ladder,
-      not enough for Nano)
+- [x] **4B-token uint16 corpus** (4,000,028,806 train / 4,989,004 val, 44
+      shards, ~8.0 GB; 7/7 slices agree — `scripts/verify_corpus.py`), built
+      on seven free GitHub runners (run 47689547696)
 - [ ] Ablation ladder: 7 pilot variants at ≥1 token/param, winners frozen into Nano
       (rows done: `pilot_base` 3.7165 leader · `pilot_deep` fails the rule ·
       `pilot_wide` fails the rule · `pilot_hd128` running)

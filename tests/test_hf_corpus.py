@@ -30,14 +30,19 @@ META = {"vocab_size": 32000, "tokenizer_sha256": "a" * 64}
 REDIRECT_PAYLOAD = b"through-the-cdn"
 
 
-def _manifest(job, train, val, *, corrupt=False):
+SHA = "a" * 64
+
+
+def _manifest(job, train, val, *, corrupt=False, sha=SHA):
     entries = [
         {"path": f"train_{job}_00000.bin", "kind": "train",
-         "bytes": len(train), "sha256": _sha(train if not corrupt else b"x")},
+         "bytes": len(train), "tokens": len(train) // 2,
+         "sha256": _sha(train if not corrupt else b"x")},
         {"path": f"val/val_{job}_00000.bin", "kind": "val",
-         "bytes": len(val), "sha256": _sha(val)},
+         "bytes": len(val), "tokens": len(val) // 2, "sha256": _sha(val)},
     ]
     return {"job_index": int(job[1:]), "job_count": 2,
+            "tokenizer_sha256": sha, "vocab_size": 32000, "shards": 1,
             "train_tokens": len(train) // 2,
             "val_tokens": len(val) // 2, "files": entries}
 
@@ -161,6 +166,42 @@ class TestFetchCorpus(unittest.TestCase):
         with self.assertRaises(CorpusError):
             fetch_corpus("nobody/nothing", self.tmp, endpoint=self.base,
                          log=lambda *_: None)
+
+    def test_a_full_disk_is_refused_before_the_download(self):
+        """8 GB that dies at 99% costs the whole session (audit C12)."""
+        from unittest import mock
+        from kislap.train import hf_corpus as hc
+        with mock.patch.object(hc, "free_bytes", return_value=1024):
+            with self.assertRaises(CorpusError) as ctx:
+                fetch_corpus(REPO, os.path.join(self.tmp, "small"),
+                             endpoint=self.base, log=lambda *_: None)
+        message = str(ctx.exception)
+        self.assertIn("free", message)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "small",
+                                                     "train_j0_00000.bin")))
+
+    def test_an_inconsistent_corpus_is_refused_before_the_download(self):
+        """A slice built with another tokenizer is a silent mixture (audit F1)."""
+        _State.manifests["j1"] = _manifest("j1", TRAIN1, VAL1, sha="b" * 64)
+        with self.assertRaises(CorpusError) as ctx:
+            fetch_corpus(REPO, self.tmp, endpoint=self.base, log=lambda *_: None)
+        message = str(ctx.exception)
+        self.assertIn("different tokenizers", message)
+        self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_already_present_bytes_are_not_counted_twice(self):
+        """A resumed fetch only needs room for what is missing."""
+        from unittest import mock
+        from kislap.train import hf_corpus as hc
+        fetch_corpus(REPO, self.tmp, endpoint=self.base, log=lambda *_: None)
+        need = 0
+        for name in ("j0", "j1"):
+            m = _State.manifests[name]
+            need += sum(e["bytes"] for e in m["files"])
+        with mock.patch.object(hc, "free_bytes", return_value=int(need * 1.01)):
+            got = fetch_corpus(REPO, self.tmp, endpoint=self.base,
+                               log=lambda *_: None)
+        self.assertGreater(got["train_tokens"], 0)
 
 
 if __name__ == "__main__":
