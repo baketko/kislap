@@ -5,6 +5,32 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
 
 ## [Unreleased]
 ### Fixed
+- **The corpus met its first reader.** The 4 B tokens existed but the code that
+  consumes them had nine defects: the consistency gate was CLI-only (a Kaggle
+  run trained on whatever slices were present), the total band was ±2 % (one
+  source's share), `ShardLoader` gave a 2,499-token residue shard the same
+  weight as a 100 M-token one, a missing `<|eos|>` / zero shard size / odd-byte
+  shard were published or spun forever, and a slice filed under the wrong
+  `job_index` passed. The rules now live in one module
+  (`kislap/train/corpus_check.py`) that `fetch_corpus` runs **before** it
+  downloads anything, quotas are checked to 0.1 %, and shard choice is weighted
+  by token count (equal-size corpora keep the old RNG stream).
+- **Eleven numerics defects in the trainer and its selftest.** The tolerated
+  non-finite path called `GradScaler.update()` without `unscale_()` (an
+  `AssertionError` since torch 2.4, in the fp16 path it exists for); the SDPA
+  `enable_gqa` fallback could not be reached on torch 2.4 (`TypeError` was not
+  caught) and `pyproject` claimed 2.4; `--val-data-dir` defaulted to the train
+  shards (in-sample `val_bpb`); DDP under-reported tokens by `world_size`; WSD
+  warmup could swallow the whole schedule; RNG was not saved on `cuda:N`. Three
+  selftests were also comparing implementations to themselves (Muon NS5, the
+  banded mask cache, and 3 of 256 KV-parity columns).
+- **Sandbox and serve claims now match the code.** T0 denied network binaries
+  but not write binaries; `check_path` used `abspath` prefixes, so a symlink out
+  of the workspace passed; the T1 "proxied allowlist" was a doc claim, not an
+  enforcement (it guards `check_url`, not a child process). MCP errors redacted
+  operator URLs, a malformed `tools` array now answers 400 instead of a reset,
+  and the tokenize workflow no longer interpolates a dispatch input into a
+  shell script.
 - **The 4 B corpus could not be built, and the reason was invisible.** Five
   consecutive `tokenize` jobs died with `The runner has received a shutdown
   signal` and no out-of-memory line. Instrumentation (`prepare.py::resources()`

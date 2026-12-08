@@ -156,6 +156,11 @@ they only exist between three real services.
 | C6 | **high** | The English slice (2 B tokens, `fineweb-edu`/`sample-100BT`) died **five times** with `The runner has received a shutdown signal` and no out-of-memory line, ~85 s in, every time. Nothing in the kernel allocates gigabytes; the *streaming shuffle* does. `datasets>=3` pulls `buffer_size` rows ahead through the parquet reader, and one FineWeb parquet file is 2 GB compressed / ~8 GB decoded, so a 10 000-row buffer held several whole files: RSS 15.2 GB on a 16 GB runner, and the runner agent is killed without a message | `prepare.py::resources()` records RSS / free disk / Arrow pool on every progress event (one 85 s run was the whole diagnosis), and `KISLAP_SHUFFLE_BUFFER=0` (workflow input `shuffle_buffer`) skips the buffer shuffle for such sources. Same slice: flat 4.4 GB, 2 B tokens in 24 min |
 | C7 | **high** | Once C6 was fixed: the kernel printed `{"event": "done"}` and the step exited **134** (SIGABRT) 42 s later inside `datasets`/pyarrow teardown, so a finished 24-minute slice failed and `upload slice` never ran | the step's success contract is the kernel's `done` event (`python … \| tee out/prepare.log`, then `grep -q '"event": "done"'`); a run that does not reach `done` fails with its real status |
 | C8 | med | Nothing checked that the seven slices were the *same* corpus. A slice built against another tokenizer, or with a quota from a different `job_count`, still trains — on a mixture nobody chose, invisible in the loss curve | `scripts/verify_corpus.py`: cross-checks job coverage, `tokenizer_sha256`, `vocab_size`, per-file `tokens == bytes/2`, per-slice sums, and the total against the dispatch target; seconds, no downloads |
+| C9 | **high** (ops) | The 4 B corpus is private to one account and the Kaggle trainer cannot see it: `kaggle_run.py` refuses to push credentials (A22) and Kaggle's API cannot attach a secret to a kernel version. That is why `fetch_corpus` has never run on Kaggle | a one-time UI action (`HF_TOKEN` in Kaggle → Add-ons → Secrets); the Makefile target and the 401/403/404 message name it, and `fetch_corpus` now fails in seconds. **Still open** until a human adds it — this entry is the open dependency the ROADMAP points at |
+| C10 | **high** | A Kaggle session is ≤12 h and the 4 B run needs ~69 GPU-h (~7 sessions, capped at 30 GPU-h/week), but every new session started at step 0 and re-hashed the corpus: the run could never finish | `--ckpt-repo` uploads `latest.pt` every `--save-every`; a new session resumes step/optimizer/RNG/data position, and files whose hash already matches are skipped rather than re-downloaded. `--force-restart` is still required to overwrite deliberately (A25) |
+| C11 | med | One transient 5xx during upload threw away a finished 24-minute slice: the runner's workspace dies with it, and a re-run re-streams a 2 GB parquet | 3 attempts with backoff around `upload_shards.py` (the commit is atomic and idempotent) plus a `shards-jN` artifact when the upload itself failed |
+| C12 | med | `fetch_corpus` began an 8 GB download with no idea whether the volume had room; a full disk then surfaces as "sha256 mismatch" on a truncated file, which names the wrong cause | every manifest (kilobytes) is fetched first and `statvfs` compares the missing bytes ×1.02 against free space before the first shard |
+| C13 | med | A rebuild could not be compared to the build it was meant to reproduce: `datasets>=3` changed streaming-buffer behaviour (that is C6), and neither `meta.json` nor the slice manifest recorded the reader version or the shuffle setting | `prepare.py` records `library_versions()` and `shuffle_buffer`; `hf_slice` passes both into the manifest; the workflow logs the resolved versions and bounds the install (`datasets>=3,<5`) |
 
 The end-to-end proof is run
 [47654673103](https://github.com/baketko/kislap/actions/runs/47654673103)
@@ -177,7 +182,7 @@ that will *consume* it: the data pipeline (`prepare.py`, `hf_slice.py`,
 (`pretrain.py`, `model_torch.py`, `kv_cache.py`) and the selftest that is
 supposed to pin all of it. Two subagents read the tree independently; every
 finding below was re-read in the source or the artifact before it was
-recorded. Fixes are in the working tree and the full gate is green.
+recorded. Fixes are committed and the full gate is green.
 
 ### Data pipeline
 
@@ -208,6 +213,22 @@ recorded. Fixes are in the working tree and the full gate is green.
 | R9 | low | The Muon selftest compared `zeropower_via_newtonschulz5` against itself and used `8×12`, where `max(1, r/c)**0.5 == 1.0`: neither the scale rule nor the coefficients were actually tested | independent NS5 with the published `(3.4445, -4.7750, 2.0315)` coefficients; `12×8` exercises both the >1 scale and the transpose branch |
 | R10 | low | D5 asserted only `not model._mask_cache`; the banded chunk masks could regress to `(T, T)` unseen, and a no-op forward would pass | asserts every banded entry is `(q_len, kv_len)` with `kv_len <= 2w-1`, the path ran, and gradients are non-zero |
 | R11 | low | J1 asserted only that local layers trimmed; a global layer that wrongly trimmed passed, and only 3 of 256 logit columns were compared | global layers must hold `prompt_len + steps`; the full row is compared (micro vocab is 256); micro is built with `("global", "local")` so both branches exist |
+
+### Security, the sandbox and honest claims
+
+The same sweep read the serving path, the sandbox tiers and the tokenize
+workflow. Two of these were claims in the docs that the code did not keep.
+
+| ID | Sev | Problem | Fix |
+|---|---|---|---|
+| S1 | med | A client's malformed `tools` array raised `ValueError` out of the request handler; `socketserver` printed a traceback and closed the socket, so the client saw a connection reset instead of an HTTP error | `ServeError(..., 400, "invalid_request_error")` around `parse_openai_tools` |
+| S2 | **high** | The T0 tier refused network binaries but not write binaries: `tee`, `dd`, `mv`, `rm`, `ln` ran inside the tier whose table said "read-only scratch". The child is the same UID, so this was a real write path | `deny_write_binaries=True` at T0. The docstring is explicit that only `argv[0]` is inspected: it stops the accident, not the determined (`sh script.sh` is unclassified) |
+| S3 | **high** | `with_workspace` and `check_path` compared `abspath` prefixes, and `abspath` never resolves a symlink — `ws/link -> /etc` passed every containment check | `realpath` on the candidate **and** on every root; a path whose parents do not exist yet still resolves through them |
+| S4 | **high** (docs) | The T1 table claimed a "proxied allowlist" around shell commands. Nothing enforces it: `apply_network_policy` only touches the environment at `network == "none"`, and `check_url` only guards the harness's own fetch | the table and docstring now say the allowlist is a policy for `check_url` and the prompt, not a wall around a child; T0/T1 are "a blast-radius limiter, not a jail" |
+| S5 | med | MCP transport errors printed the server URL verbatim. An operator-supplied URL can carry a credential (`https://user:tok@host/mcp`, `?key=…`) and those strings reached stderr | `redact_url()` strips userinfo and query in every failure path; the port survives so the message stays useful |
+| S6 | **high** | `${{ inputs.repo }}` was inlined into a shell script in the tokenize workflow, so a dispatch input containing `$(…)` or backticks executed on the runner | passed through the `INPUT_REPO` environment variable, validated non-empty — the same discipline as `KISLAP_ONLY`; the raw value is never interpolated into a shell |
+| S7 | low | `check_url` accepted any scheme for an allowlisted host, so `ftp://allowed.host/...` passed the URL policy | only `http`/`https` pass |
+| S8 | low | Clients send `temperature`, `top_p`, `max_tokens`, `stop` and penalties; the server accepted and silently dropped them, so a caller could believe a 32-token budget was honoured while the backend ran its own | every dropped field is compared against its neutral default and the first non-neutral occurrence is logged once (same rule as the GQA fallback, N17); the module docstring says the contract is `messages -> text` |
 
 Library facts used above were read from source, not memory: the
 `scaled_dot_product_attention` signature per torch tag (2.4 vs 2.5), the
