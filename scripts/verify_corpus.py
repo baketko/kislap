@@ -31,6 +31,9 @@ from kislap.train.corpus_check import (  # noqa: E402
     check_manifests,
     fetch_manifest,
     manifest_url,
+    merge_meta,
+    meta_url,
+    needs_meta,
 )
 from kislap.train.hf_corpus import list_slices  # noqa: E402
 from kislap.train.hf_hub import DEFAULT_ENDPOINT  # noqa: E402
@@ -72,11 +75,32 @@ def main() -> int:
             print(f"error: {name}: cannot read manifest: {type(e).__name__}: {e}")
             return 2
 
+    # A manifest published before the targets were copied into it still has
+    # them in the ``meta.json`` uploaded in the same commit (audit R1).
+    for name, manifest in manifests.items():
+        if not needs_meta(manifest):
+            continue
+        try:
+            meta = fetch_manifest(meta_url(args.endpoint, args.repo,
+                                           args.revision, name), token)
+        except Exception as e:  # noqa: BLE001
+            print(f"warn: {name}: no meta.json, its quota is unchecked "
+                  f"({type(e).__name__}: {e})")
+            continue
+        if isinstance(meta, dict):
+            merge_meta(manifest, meta)
+
     summary, problems = check_manifests(manifests, target=args.target)
     print(json.dumps({k: v for k, v in summary.items() if k != "rows"}, indent=2))
     for row in summary["rows"]:
         print(f"  {row['slice']}  train {row['train_tokens']:>12,}  "
               f"val {row['val_tokens']:>10,}  shards {row['shards']}")
+    if not summary["quotas_checked"] or not summary["target_checked"]:
+        # Silence here is the bug (audit R1): "OK: every slice agrees" must not
+        # be printed when nothing was compared against a target.
+        print("WARNING: not every slice could be compared with its quota "
+              f"(quotas_checked={summary['quotas_checked']}, "
+              f"target_checked={summary['target_checked']})")
     if problems:
         for line in problems:
             print(f"INCONSISTENT: {line}")

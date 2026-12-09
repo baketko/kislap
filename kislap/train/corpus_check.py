@@ -37,6 +37,37 @@ TOTAL_TOLERANCE = 0.001
 
 _SLICE_NAME = re.compile(r"^j\d+$")
 
+#: The fields ``check_manifests`` needs to compare a slice with what it was
+#: asked to build. They live in ``meta.json`` (written by ``prepare.py``) and
+#: in the manifest (copied by ``hf_slice.build_manifest`` since audit F2).
+PROVENANCE_KEYS = ("target_tokens", "global_target_tokens")
+
+
+def needs_meta(manifest: Dict[str, Any]) -> bool:
+    """True when the manifest cannot answer "was this slice on target?".
+
+    The 4 B corpus was published 2026-12-06, before ``build_manifest`` copied
+    the targets into the manifest, so its manifests carry ``None`` for both
+    fields while ``meta.json`` — uploaded in the same commit — has them. The
+    verifier then skipped the per-slice and total comparisons and reported a
+    corpus it had never compared to its targets as consistent (audit R1).
+    """
+    return any(manifest.get(k) is None for k in PROVENANCE_KEYS)
+
+
+def merge_meta(manifest: Dict[str, Any], meta: Dict[str, Any]) -> Dict[str, Any]:
+    """Fill the manifest's absent provenance fields from the slice's meta.json.
+
+    Only absent fields are filled: a manifest that disagrees with its own
+    ``meta.json`` is left alone so the disagreement surfaces instead of being
+    papered over. Mutates and returns ``manifest`` so the caller's dict is
+    what ``check_manifests`` sees.
+    """
+    for key in PROVENANCE_KEYS:
+        if manifest.get(key) is None and isinstance(meta.get(key), int):
+            manifest[key] = meta[key]
+    return manifest
+
 
 def _index(name: str) -> int:
     return int(name[1:])
@@ -138,7 +169,8 @@ def check_manifests(manifests: Dict[str, Dict[str, Any]],
         # This is what catches "one source's slice is short" — an aggregate
         # band cannot see it if another slice ran long.
         want = m.get("target_tokens")
-        if isinstance(want, int) and want > 0:
+        quota_checked = isinstance(want, int) and want > 0
+        if quota_checked:
             drift = abs(train - want) / want
             if drift > SLICE_TOLERANCE:
                 problems.append(f"{name}: {train:,} train tokens is "
@@ -158,7 +190,7 @@ def check_manifests(manifests: Dict[str, Dict[str, Any]],
             problems.append(f"{name}: files sum to {claimed} train tokens, "
                             f"manifest says {train}")
         rows.append({"slice": name, "train_tokens": train, "val_tokens": val,
-                     "shards": shards})
+                     "shards": shards, "quota_checked": quota_checked})
 
     # Validation is **additive** — `resolve_quotas` gives every source
     # `val_quota` on top of its train quota — so the train total is the thing
@@ -166,6 +198,7 @@ def check_manifests(manifests: Dict[str, Dict[str, Any]],
     # added in (the old comment claimed it was carved out; it is not).
     # A deliberate subset (``require_complete=False``) cannot be compared to
     # the whole-corpus target, so that check is skipped for it.
+    target_checked = bool(target) and require_complete
     if target and total_train and require_complete:
         drift = abs(total_train - target) / target
         if drift > TOTAL_TOLERANCE:
@@ -180,6 +213,9 @@ def check_manifests(manifests: Dict[str, Dict[str, Any]],
         "val_tokens": total_val,
         "total_tokens": total_train + total_val,
         "target": target,
+        # A check that could not run must not look like a check that passed.
+        "target_checked": target_checked,
+        "quotas_checked": all(row["quota_checked"] for row in rows),
         "rows": rows,
     }
     return summary, problems
@@ -188,6 +224,12 @@ def check_manifests(manifests: Dict[str, Dict[str, Any]],
 def manifest_url(endpoint: str, repo: str, revision: str, name: str) -> str:
     return (f"{endpoint.rstrip('/')}/datasets/{repo}/resolve/{revision}"
             f"/slices/{name}/manifest.json")
+
+
+def meta_url(endpoint: str, repo: str, revision: str, name: str) -> str:
+    """The slice's build record, published in the same commit as its shards."""
+    return (f"{endpoint.rstrip('/')}/datasets/{repo}/resolve/{revision}"
+            f"/slices/{name}/meta.json")
 
 
 def fetch_manifest(url: str, token: Optional[str],

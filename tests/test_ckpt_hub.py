@@ -16,7 +16,7 @@ import os
 import unittest
 
 from kislap.testkit import clean_tmp, make_tmp
-from kislap.train.ckpt_hub import NoCheckpoint, restore, upload
+from kislap.train.ckpt_hub import NoCheckpoint, ensure_repo, restore, upload
 from kislap.train.hf_hub import HfHubError, sha256_file
 
 
@@ -173,6 +173,65 @@ class TestUpload(unittest.TestCase):
                              sha256_file_bytes(data))
         finally:
             clean_tmp(other)
+
+
+class _NoRepoYet(_FakeHub):
+    """A Hub where the checkpoint repo has to be created first.
+
+    This is what the real API does when the repo does not exist: every
+    upload answers 404 until ``create_repo`` has been called.
+    """
+
+    def __init__(self, auth_error=None):
+        super().__init__()
+        self.created = []
+        self.calls = 0
+        self.auth_error = auth_error
+
+    def upload_paths(self, repo, items, **kwargs):
+        self.calls += 1
+        if self.calls == 1:
+            raise HfHubError(self.auth_error or
+                             'HTTP 404 {"error":"Repository not found"}')
+        return super().upload_paths(repo, items, **kwargs)
+
+    def create_repo(self, repo, repo_type="model", private=True):
+        self.created.append((repo, repo_type, private))
+        return {"created": True}
+
+
+class TestMissingRepo(unittest.TestCase):
+    """The first real session died here *after* training: 404 on publish."""
+
+    def setUp(self):
+        self.tmp = make_tmp()
+        with open(os.path.join(self.tmp, "latest.pt"), "wb") as fh:
+            fh.write(b"weights" * 100)
+
+    def tearDown(self):
+        clean_tmp(self.tmp)
+
+    def test_the_repo_is_created_on_404_and_the_commit_is_retried(self):
+        hub = _NoRepoYet()
+        out = upload(hub, "o/new", self.tmp, step=6, tokens=393216,
+                     log=lambda *_: None)
+        self.assertEqual(hub.created, [("o/new", "model", True)])
+        self.assertEqual(hub.calls, 2)
+        self.assertEqual(len(hub.commits), 1)  # one commit, not two
+        self.assertEqual(hub.commits[0]["paths"], ["latest.pt", "latest.json"])
+        self.assertEqual(out["step"], 6)
+
+    def test_an_auth_error_does_not_create_a_repo(self):
+        hub = _NoRepoYet(auth_error="HTTP 401 invalid token")
+        with self.assertRaises(HfHubError):
+            upload(hub, "o/new", self.tmp, step=1, tokens=2, log=lambda *_: None)
+        self.assertEqual(hub.created, [])
+        self.assertEqual(hub.calls, 1)
+
+    def test_ensure_repo_is_the_pre_flight_call(self):
+        hub = _NoRepoYet()
+        ensure_repo(hub, "o/new", log=lambda *_: None)
+        self.assertEqual(hub.created, [("o/new", "model", True)])
 
 
 if __name__ == "__main__":

@@ -93,6 +93,16 @@ This file is the checklist view of the same plan.
 - [x] A working license-gated teacher (NVIDIA Nemotron, ADR 0008) producing valid trajectories with real passed checks
 - [x] The SFT kernel (`train/kernels/sft/run.py`): consumes the trajectories, dedups, reports the class/teacher mix, one shard per document
 - [x] `--init-from` in the pretrain loop: weights-only initialisation with a fresh optimizer, step and token count
+- [x] **Reasoning data without a teacher** (`train/cot_seed.py`): arithmetic, rate
+      and elimination problems whose answers are *computed*, `teacher="authored"`,
+      rendered through the runtime's own template and round-tripped through
+      `split_thinking` at build time; a text-disjoint holdout is graded by
+      `train/reason_eval.py` into `correct / wrong / no_answer / no_number /
+      incomplete`, so a truncated answer is never reported as a wrong answer
+- [ ] **The first measured reasoning number** — the seed run (`make reason`)
+      trains in-kernel from a pinned seed (no dataset, no credential) and writes
+      `reason_eval.json`; the accuracy and the status counts on 40 held-out
+      problems are that number
 - [ ] **A few hundred trajectories** — the pool is 14 and growing (best-of-N, API-only, no GPU quota)
 - [ ] **The SFT run itself** — gated on the 200M pretraining checkpoint
 - [ ] A bench score before/after, so the SFT is judged rather than narrated

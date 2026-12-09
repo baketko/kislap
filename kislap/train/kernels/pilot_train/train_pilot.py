@@ -157,15 +157,62 @@ def find_val_dir(data_dir):
     return None
 
 
+def val_sample_plan(sizes, max_tokens=65536):
+    """``[(shard_index, offset, count)]`` for a representative val sample.
+
+    A sliced build publishes **one** ``val_*.bin`` per slice, flattened into
+    ``val/`` (see ``hf_corpus``), so the held-out set is a mixture of
+    sources. Reading only the first shard measures one slice's bytes/token
+    and reports it as the corpus's — measured 4.1503 from one shard against
+    3.9840 weighted over the seven of the 4B build (audit R3), a 4 % error in
+    the unit every bpb number is divided by.
+
+    The budget is therefore spread over every shard in proportion to its
+    size (largest-remainder rounding, leftover redistributed to shards with
+    headroom), and each read starts at the shard's midpoint: a slice's head
+    is where a header or a debug-heavy source would sit, and a contiguous
+    run is what keeps the byte count honest (concatenating far-apart ids
+    would split multi-byte characters).
+    """
+    sizes = [max(0, int(n)) for n in sizes]
+    total = sum(sizes)
+    if total == 0:
+        return []
+    budget = min(max_tokens, total)
+    quotas = [0] * len(sizes)
+    if budget == total:
+        quotas = list(sizes)
+    else:
+        exact = [budget * n / total for n in sizes]
+        quotas = [min(n, int(e)) for e, n in zip(exact, sizes)]
+        # Largest remainder: the shortfall from truncation is always smaller
+        # than the shard count, so one extra token each always closes it, and
+        # a quota can never exceed its shard (budget <= total).
+        order = sorted(range(len(sizes)), key=lambda i: -(exact[i] - int(exact[i])))
+        for i in order:
+            if sum(quotas) >= budget:
+                break
+            if quotas[i] < sizes[i]:
+                quotas[i] += 1
+    plan = []
+    for i, (n, share) in enumerate(zip(sizes, quotas)):
+        if share <= 0:
+            continue
+        plan.append((i, max(0, (n - share) // 2), share))
+    return plan
+
+
 def bytes_per_token_from_val(val_dir, max_tokens=65536):
     """Decode a sample of the held-out tokens to measure bytes/token.
 
     The ladder's decision rule is written in val_bpb (ADR 0004), and bpb
     needs the corpus's bytes-per-token. The honest source is the corpus
     itself: the pinned tokenizer from ``meta.json``, decoded over a slice of
-    the val shards. Returns ``None`` (and the run continues without bpb)
-    when anything is missing — a missing metric must not fail a training
-    run, but a *guessed* constant must never be used either.
+    **every** val shard (``val_sample_plan``) — the val set of a sliced build
+    is a mixture, and one shard is not the mixture (audit R3). Returns
+    ``None`` (and the run continues without bpb) when anything is missing —
+    a missing metric must not fail a training run, but a *guessed* constant
+    must never be used either.
     """
     import hashlib
     import urllib.request
@@ -207,13 +254,23 @@ def bytes_per_token_from_val(val_dir, max_tokens=65536):
             return None
         import numpy as np
 
-        ids = np.fromfile(shards[0], dtype=np.uint16)[:max_tokens].astype(int)
-        text = tok.decode(ids.tolist())
-        n_bytes = len(text.encode("utf-8"))
-        if n_bytes <= 0 or len(ids) == 0:
+        plan = val_sample_plan([os.path.getsize(p) // 2 for p in shards], max_tokens)
+        if not plan:
             return None
-        bpt = n_bytes / len(ids)
-        print(f"bytes/token (val sample, {len(ids)} tokens): {bpt:.4f}", flush=True)
+        n_bytes = n_tokens = 0
+        for index, offset, count in plan:
+            ids = np.fromfile(shards[index], dtype=np.uint16,
+                              count=count, offset=offset * 2).astype(int)
+            if len(ids) == 0:
+                continue
+            text = tok.decode(ids.tolist())
+            n_bytes += len(text.encode("utf-8"))
+            n_tokens += len(ids)
+        if n_bytes <= 0 or n_tokens == 0:
+            return None
+        bpt = n_bytes / n_tokens
+        print(f"bytes/token (val sample, {n_tokens} tokens over "
+              f"{len(plan)} shard(s)): {bpt:.4f}", flush=True)
         return round(bpt, 4)
     except Exception as e:  # noqa: BLE001 — a metric must never fail the run
         print("bytes/token measurement failed:", type(e).__name__, str(e)[:120],
@@ -348,7 +405,7 @@ def main() -> int:
         # outlive the session that wrote it. restore() puts latest.pt where
         # pretrain's own resume reads it; upload() below publishes the file
         # this session produced.
-        from kislap.train.ckpt_hub import NoCheckpoint, restore
+        from kislap.train.ckpt_hub import NoCheckpoint, ensure_repo, restore
         from kislap.train.hf_hub import HfHub
         if not hf_token:
             print("KISLAP_CKPT_REPO needs a Hub token: set the HF_TOKEN "
@@ -356,6 +413,17 @@ def main() -> int:
                   flush=True)
             return 6
         hub = HfHub(token=hf_token)
+        # Create the repo BEFORE the first optimizer step. The publish step
+        # used to be the first thing that touched it, so a missing repo (the
+        # first real session) failed only after the corpus was fetched and
+        # training had started: "checkpoint upload error: HTTP 404
+        # {\"error\":\"Repository not found\"}". This turns a bad token or a
+        # typo into a failure at minute two instead of hour two.
+        try:
+            ensure_repo(hub, ckpt_repo, log=lambda m: print(m, flush=True))
+        except Exception as e:  # noqa: BLE001 — no repo, no resumable run
+            print("checkpoint repo error:", e, flush=True)
+            return 6
         try:
             state = restore(hub, ckpt_repo, out_dir)
             print("checkpoint:", "resumed at step", state["step"],

@@ -47,6 +47,16 @@ ALLOWED_FAMILIES: Dict[str, Tuple[str, str]] = {
     # distilled trace can be set per task rather than inherited from whatever
     # the model happens to default to. See ADR 0009.
     "glm": ("MIT", "model card license; distillation permitted"),
+    # Data written **in this repository**, with no teacher model (the CoT
+    # seed: ``kislap.train.cot_seed``). There is no model whose terms could
+    # apply, so there is nothing to license — what the entry affects is
+    # provenance: a trajectory that claims a teacher is persisted with that
+    # name, and this name is the honest one for output no model produced.
+    # It is NOT the same thing as ``scripted-offline``: that label marks a
+    # stub model's output inside a pipeline test, and
+    # ``sft_examples.validate`` refuses it from ever entering a training set.
+    "authored": ("none (project-authored)",
+                 "written in this repository; no model output to license"),
     # The offline stand-in for FACTORY PIPELINE TESTS only — it proves the
     # harness-to-SFT plumbing without network or credentials. It is NOT a
     # teacher. It is allowed through the *license* check so a factory run

@@ -204,7 +204,26 @@ def fetch_corpus(repo: str, dest: str, *, token: Optional[str] = None,
     # still trains — on a mixture nobody chose. The manifests are already in
     # hand here, so the check costs nothing; `scripts/verify_corpus.py`
     # runs the same function standalone so an operator can look first.
-    from .corpus_check import check_manifests
+    #
+    # The 4 B corpus predates the manifest carrying the build targets, so a
+    # slice whose manifest cannot answer "was it on target?" is filled from
+    # the ``meta.json`` published in the same commit (audit R1). Without
+    # this the quota and total checks silently did not run.
+    from .corpus_check import (PROVENANCE_KEYS, check_manifests, merge_meta,
+                               meta_url, needs_meta)
+
+    for name, manifest in manifests.items():
+        if not needs_meta(manifest):
+            continue
+        try:
+            meta = _get_json(meta_url(endpoint, repo, revision, name), token, timeout)
+        except CorpusError as e:
+            log(f"  warn  {name}: no meta.json to check its quota against: {e}")
+            continue
+        if isinstance(meta, dict):
+            merge_meta(manifest, meta)
+            log(f"  meta  {name}: targets taken from meta.json "
+                f"({ {k: manifest.get(k) for k in PROVENANCE_KEYS} })")
 
     summary, problems = check_manifests(manifests,
                                         require_complete=slices is None)
@@ -212,6 +231,12 @@ def fetch_corpus(repo: str, dest: str, *, token: Optional[str] = None,
         raise CorpusError(
             f"{repo}: refusing to download an inconsistent corpus: "
             + "; ".join(problems))
+    if not summary["target_checked"] or not summary["quotas_checked"]:
+        # Loud, because the alternative is what audit R1 found: a "corpus
+        # check" line that never compared a single token to its target.
+        log(f"  warn  corpus check could not compare every slice with its "
+            f"quota (target_checked={summary['target_checked']}, "
+            f"quotas_checked={summary['quotas_checked']})")
     log(f"  ok   corpus check: {summary['slices']} slice(s), "
         f"job_count={summary['job_count']}, "
         f"{summary['train_tokens']:,} train tokens")

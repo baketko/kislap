@@ -78,6 +78,10 @@ CLASS_MIN_TOOL_ROUNDS: Dict[str, int] = {
     # The recovery task's whole point is the failed first attempt, so it must
     # have tried something before it succeeded.
     "recovery": 2,
+    # Reasoning examples are tool-less by design: the capability is the
+    # trace between the question and the answer, not a tool round. Their
+    # check is the solver that produced the answer (see cot_seed).
+    "reasoning": 0,
 }
 
 #: Classes whose answer must **cite** the evidence the tool returned.

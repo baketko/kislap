@@ -525,6 +525,17 @@ def train(args, rank: int = 0, world_size: int = 1) -> int:
         tmp = out_dir / "latest.pt.tmp"
         torch.save(state, tmp)
         os.replace(tmp, ckpt_path)
+        # The step the checkpoint *actually* holds, next to it. ``latest.pt``
+        # cannot be read without torch, so a publish step that resumes, or a
+        # session stopped by --max-minutes, has no way to learn the real step
+        # except by guessing the plan. That guess is what the Hub sidecar
+        # would then claim.
+        progress = {"step": step, "tokens": tokens_seen,
+                    "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                              time.gmtime())}
+        tmp_json = out_dir / "progress.json.tmp"
+        tmp_json.write_text(json.dumps(progress))
+        os.replace(tmp_json, out_dir / "progress.json")
 
     model.train()
     t0 = time.monotonic()

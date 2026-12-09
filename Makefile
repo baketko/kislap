@@ -2,6 +2,16 @@
 # On-device Python is stdlib-only; GPU work runs on Kaggle via scripts/kaggle_run.py.
 
 PY ?= python3
+# Public 200M-token pilot checkpoint: the starting weights for `make reason`.
+# LR for the seed run: 1e-4 is a typical SFT rate (the kernel's 2e-5 default is
+# a *format* fit). Override with `make reason LR=2e-5` to reproduce the first
+# low-rate run.
+INIT_URL ?= https://huggingface.co/Caasiyatnilab/kislap-pilot/resolve/main/pilot-base-200m/latest.pt
+# Steps and learning rate for `make reason`. 1e-4 is a usual SFT rate; the
+# kernel's 2e-5 default is a *format* fit and moves the loss too slowly for a
+# 200-step seed run. `make reason LR=2e-5` reproduces the slower attempt.
+STEPS ?= 400
+LR ?= 1e-4
 
 .PHONY: help check test lint smoke secret-check selftest selftest-cpu tokenizers kernels clean tpu-probe tokenize
 
@@ -57,6 +67,21 @@ selftest:
 	$(PY) scripts/kaggle_run.py selftest --gpu \
 	  --bundle kislap/config.py,kislap/model/reference.py,kislap/train/model_torch.py,kislap/train/pretrain.py,kislap/train/kv_cache.py \
 	  --timeout-min 90
+
+# Train + measure the authored reasoning seed on Kaggle (no dataset, no
+# credential: the corpus is generated in-kernel from a pinned seed, and the
+# holdout accuracy is written to reason_eval.json). Starts from the public
+# 200M-token pilot checkpoint.
+reason:
+	$(PY) scripts/kaggle_run.py sft --gpu --timeout-min 120 \
+	  --bundle kislap/config.py,kislap/model/reference.py,kislap/train/model_torch.py,kislap/train/pretrain.py,kislap/train/kv_cache.py,kislap/train/cot_seed.py,kislap/train/sft_examples.py,kislap/train/teachers.py,kislap/train/reason_eval.py,kislap/train/ckpt_hub.py,kislap/train/hf_hub.py \
+	  --env KISLAP_INIT_URL=$(INIT_URL) \
+	  --env KISLAP_STEPS=$(STEPS) \
+	  --env KISLAP_COT=4000 \
+	  --env KISLAP_EPOCHS=12 \
+	  --env KISLAP_LR_MATRIX=$(LR) \
+	  --env KISLAP_LR_OTHER=$(LR) \
+	  --env KISLAP_EVAL_COUNT=40
 
 # Train the pilot on Kaggle. `make pilot CORPUS=Caasiyatnilab/kislap-corpus
 # CKPT=Caasiyatnilab/kislap-pilot MINUTES=660` fetches the sliced corpus from

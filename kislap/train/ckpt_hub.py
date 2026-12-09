@@ -90,6 +90,32 @@ def restore(hub, repo: str, out_dir: str, *, filename: str = CKPT_NAME,
     return dict(state, path=str(dest), skipped=False)
 
 
+def _missing_repo(error: object) -> bool:
+    """Does this Hub error mean "the repo is not there" (as opposed to auth)?"""
+    text = str(error).lower()
+    return "404" in text or "not found" in text or "repository not found" in text
+
+
+def ensure_repo(hub, repo: str, *, repo_type: str = "model",
+                private: bool = True, log=print) -> None:
+    """Create the checkpoint repo if it does not exist yet.
+
+    Called **before** training by the pilot kernel, because the publish step
+    used to be the first code to touch the repo: the first real session
+    trained for minutes and then died with
+    ``checkpoint upload error: HTTP 404 {"error":"Repository not found"}``,
+    which is a two-line fix that cost a GPU hour to discover. Creating the
+    repo first turns a bad token or a renamed repo into a failure at minute
+    two, before the accelerator is doing anything.
+
+    ``create_repo`` already treats 409 (exists) as success, so this is safe
+    to call on every session; a 401/403 propagates, because a token that
+    cannot create the repo cannot push to it either.
+    """
+    hub.create_repo(repo, repo_type=repo_type, private=private)
+    log(f"  repo {repo} ready")
+
+
 def upload(hub, repo: str, out_dir: str, *, step: int, tokens: int,
            filename: str = CKPT_NAME, state_name: str = STATE_NAME,
            repo_type: str = "model", revision: str = "main",
@@ -113,12 +139,21 @@ def upload(hub, repo: str, out_dir: str, *, step: int, tokens: int,
     tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
     os.replace(tmp, state_path)
     log(f"  put  {filename} (step {step}, {size / 1e6:.0f} MB)")
-    out = hub.upload_paths(
-        repo,
-        [(str(ckpt), filename), (str(state_path), state_name)],
-        repo_type=repo_type,
-        revision=revision,
-        commit_summary=f"ckpt step {step} ({tokens:,} tokens)",
-    )
+    items = [(str(ckpt), filename), (str(state_path), state_name)]
+    try:
+        out = hub.upload_paths(
+            repo, items, repo_type=repo_type, revision=revision,
+            commit_summary=f"ckpt step {step} ({tokens:,} tokens)")
+    except HfHubError as e:
+        # A repo that was never created must not cost the session: create it
+        # and retry the same single commit once. Any other error (401, 429,
+        # a digest mismatch) is real and propagates.
+        if not _missing_repo(e):
+            raise
+        log(f"  create {repo} (upload said: {e})")
+        ensure_repo(hub, repo, repo_type=repo_type, log=log)
+        out = hub.upload_paths(
+            repo, items, repo_type=repo_type, revision=revision,
+            commit_summary=f"ckpt step {step} ({tokens:,} tokens)")
     log(f"  ok   step {step} published ({digest[:12]})")
     return dict(state, result=out)

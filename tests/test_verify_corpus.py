@@ -18,7 +18,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from kislap.train.corpus_check import check_manifests  # noqa: E402
+from kislap.train.corpus_check import (  # noqa: E402
+    check_manifests,
+    merge_meta,
+    meta_url,
+    needs_meta,
+)
 
 SHA = "5e8267ac007fd2d4"
 
@@ -166,6 +171,59 @@ class TestArithmetic(unittest.TestCase):
         _, problems = check_manifests(slices, target=3500)
         self.assertTrue(any("j0: 1,500 train tokens is 50.00% off its 1,000"
                             in p for p in problems))
+
+
+class TestProvenanceBackfill(unittest.TestCase):
+    """R1: the 4 B corpus's manifests carry no build targets — its meta.json does.
+
+    ``build_manifest`` only started copying ``target_tokens`` /
+    ``global_target_tokens`` into the manifest after the corpus was published,
+    so on the real corpus the per-slice quota check and the total check were
+    both skipped while the verifier still printed "OK: every slice agrees".
+    The evidence lives in the ``meta.json`` uploaded in the same commit.
+    """
+
+    def test_a_manifest_with_no_targets_needs_meta(self):
+        self.assertTrue(needs_meta(manifest(0)))
+        self.assertFalse(needs_meta(
+            manifest(0, target_tokens=1000, global_target_tokens=3000)))
+
+    def test_merge_fills_only_the_absent_fields(self):
+        m = manifest(0)
+        merge_meta(m, {"target_tokens": 1000, "global_target_tokens": 3000})
+        self.assertEqual(m["target_tokens"], 1000)
+        self.assertEqual(m["global_target_tokens"], 3000)
+        # A stated value is never overwritten: a manifest that disagrees with
+        # its meta.json must surface, not be papered over.
+        stated = manifest(0, target_tokens=999)
+        merge_meta(stated, {"target_tokens": 1000})
+        self.assertEqual(stated["target_tokens"], 999)
+
+    def test_merge_ignores_a_non_integer_meta_value(self):
+        m = manifest(0)
+        merge_meta(m, {"target_tokens": "1000"})
+        self.assertIsNone(m.get("target_tokens"))
+
+    def test_an_uncompared_corpus_says_so_instead_of_passing_silently(self):
+        summary, problems = check_manifests(corpus())
+        self.assertEqual(problems, [])
+        self.assertFalse(summary["target_checked"])
+        self.assertFalse(summary["quotas_checked"])
+
+    def test_backfilled_targets_are_actually_compared(self):
+        slices = corpus()
+        for m in slices.values():
+            merge_meta(m, {"target_tokens": 1000, "global_target_tokens": 3000})
+        summary, problems = check_manifests(slices)
+        self.assertEqual(problems, [])
+        self.assertTrue(summary["target_checked"])
+        self.assertTrue(summary["quotas_checked"])
+        self.assertEqual(summary["target"], 3000)
+
+    def test_the_meta_url_is_the_sibling_of_the_manifest(self):
+        self.assertEqual(
+            meta_url("https://h.example", "o/r", "main", "j3"),
+            "https://h.example/datasets/o/r/resolve/main/slices/j3/meta.json")
 
 
 class TestOneImplementation(unittest.TestCase):

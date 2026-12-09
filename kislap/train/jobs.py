@@ -9,6 +9,7 @@ Auth model (Kaggle CLI v2, confirmed from source):
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -17,7 +18,7 @@ import subprocess
 import sys
 import warnings
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .secrets import secret_source_reason
 
@@ -187,12 +188,33 @@ import sys as _sys, types as _types
 
 def _kislap_install(_mods):
     _names = [_name for _name, _src in _mods]
-    for _name in {pkgs!r}:
+
+    def _attach(_name, _mod):
+        # A real import binds each child on its parent (``kislap.train`` is
+        # reachable after ``import kislap.train.hf_corpus``). Without it,
+        # main code that touches the parent attribute raises AttributeError.
+        _parent_name, _, _leaf = _name.rpartition(".")
+        _parent = _sys.modules.get(_parent_name) if _parent_name else None
+        if _parent is not None:
+            setattr(_parent, _leaf, _mod)
+
+    # Every dotted parent must exist as a package before any module runs,
+    # or ``from .sibling import x`` cannot resolve (audit P13/P14). The
+    # explicit list covers packages that supply no module of their own.
+    _pkgs = list({pkgs!r})
+    for _name in _names:
+        _parts = _name.split(".")
+        for _i in range(1, len(_parts)):
+            _parent = ".".join(_parts[:_i])
+            if _parent not in _pkgs and _parent not in _names:
+                _pkgs.append(_parent)
+    for _name in _pkgs:
         if _name not in _sys.modules:
             _m = _types.ModuleType(_name)
             _m.__path__ = []
             _m.__package__ = _name
             _sys.modules[_name] = _m
+            _attach(_name, _m)
     for _name, _src in _mods:
         if _name in _sys.modules:
             continue
@@ -206,6 +228,7 @@ def _kislap_install(_mods):
             _m.__path__ = []
         _m.__file__ = "<bundle:%s>" % _name
         _sys.modules[_name] = _m
+        _attach(_name, _m)
         exec(compile(_src, "<bundle:%s>" % _name, "exec"), _m.__dict__)
 
 
@@ -265,6 +288,81 @@ def module_name_from_path(rel_path: str) -> str:
     return ".".join(parts)
 
 
+def _local_imports(source: str, module_name: str,
+                   repo_root: Path) -> List[str]:
+    """Dotted names of repository modules a source imports.
+
+    Both spellings matter: the kernels use relative imports
+    (``from .hf_hub import …``) and absolute ones
+    (``from kislap.train.corpus_check import …``, sometimes inside a
+    function body). A hand-maintained file list drifted from both and shipped
+    a kernel that died on its first corpus fetch (audit P14), so the bundler
+    reads the imports instead of trusting the caller's list.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as e:
+        raise ValueError(f"cannot parse {module_name}: {e}") from e
+    package = module_name.rpartition(".")[0]
+    found: List[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            if node.level:
+                base = package
+                for _ in range(node.level - 1):
+                    base = base.rpartition(".")[0]
+                if node.module:
+                    found.append(f"{base}.{node.module}" if base else node.module)
+                else:
+                    found.extend(f"{base}.{a.name}" if base else a.name
+                                 for a in node.names)
+            elif node.module and (node.module == "kislap"
+                                  or node.module.startswith("kislap.")):
+                found.append(node.module)
+                if not (repo_root / (node.module.replace(".", "/") + ".py")).is_file():
+                    # ``from kislap.train import hf_hub`` names a submodule;
+                    # ``from kislap.train.hf_hub import X`` does not.
+                    found.extend(f"{node.module}.{a.name}" for a in node.names)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "kislap" or alias.name.startswith("kislap."):
+                    found.append(alias.name)
+    return found
+
+
+def _expand_bundle(roots: Sequence[Any], repo_root: Path) -> List[Any]:
+    """``(name, path)`` in dependency-first order.
+
+    ``roots`` are the modules the caller asked for; every local module they
+    import is added unless it is already present. A name with no ``.py`` file
+    (a package, a stdlib module, a third-party one) is silently skipped: the
+    bundle header creates package objects and the kernel imports the rest.
+    """
+    order: List[Any] = []
+    seen = set()
+
+    def visit(name: str, path: Optional[Path]) -> None:
+        if name in seen:
+            return
+        seen.add(name)
+        if path is None:
+            candidate = repo_root / (name.replace(".", "/") + ".py")
+            if not candidate.is_file():
+                return
+            path = candidate
+        try:
+            source = path.read_text(encoding="utf-8")
+        except OSError as e:
+            raise ValueError(f"cannot read {name}: {e}") from e
+        for dep in _local_imports(source, name, repo_root):
+            visit(dep, None)
+        order.append((name, path))
+
+    for name, path in roots:
+        visit(name, path)
+    return order
+
+
 def bundle_sources(main_code: str, module_paths: Sequence[str], root: str = ".") -> str:
     """Build a single self-contained kernel file: our modules + main code.
 
@@ -281,7 +379,7 @@ def bundle_sources(main_code: str, module_paths: Sequence[str], root: str = ".")
       a credential inside it is a published credential.
     """
     repo_root = Path(root).resolve()
-    chunks = [_BUNDLE_HEADER.format(pkgs=_PKG_MODULES)]
+    roots: List[Any] = []
     for rel in module_paths:
         path = Path(rel)
         if path.is_absolute():
@@ -297,13 +395,17 @@ def bundle_sources(main_code: str, module_paths: Sequence[str], root: str = ".")
                 f"repository ({repo_root})") from None
         if not resolved.is_file():
             raise ValueError(f"refusing to bundle {rel!r}: not a file")
+        roots.append((module_name_from_path(rel), resolved))
+
+    modules = _expand_bundle(roots, repo_root)
+    chunks = [_BUNDLE_HEADER.format(pkgs=_PKG_MODULES)]
+    for name, resolved in modules:
         source = resolved.read_text(encoding="utf-8")
         reason = secret_source_reason(source)
         if reason:
             raise ValueError(
-                f"refusing to bundle {rel!r}: it contains a credential "
+                f"refusing to bundle {name}: it contains a credential "
                 f"({reason}); the value was not printed")
-        name = module_name_from_path(rel)
         chunks.append(repr((name, source)) + ",\n")
     reason = secret_source_reason(main_code)
     if reason:
@@ -316,7 +418,7 @@ def bundle_sources(main_code: str, module_paths: Sequence[str], root: str = ".")
     # The digest is over the payload only: the manifest that carries it is
     # prepended afterwards, so the hash is never self-referential.
     sha = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-    return manifest_block(sha, len(module_paths)) + payload
+    return manifest_block(sha, len(modules)) + payload
 
 
 def push_kernel(folder: str, *, runner: Runner = _default_runner, timeout: float = 300.0) -> str:

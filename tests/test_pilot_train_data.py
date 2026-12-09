@@ -207,5 +207,48 @@ class TestModelVocab(unittest.TestCase):
         self.assertIsNone(kernel.model_vocab_for("pilot", "{not json"))
 
 
+class TestValSamplePlan(unittest.TestCase):
+    """R3: bytes/token must be measured over the whole val mixture.
+
+    A sliced build flattens one val shard per slice into ``val/``. The
+    original code decoded ``shards[0]`` only, so the corpus's bytes-per-token
+    was one slice's (4.1503) instead of the mixture's (3.9840).
+    """
+
+    def test_a_single_shard_is_read_from_its_middle(self):
+        plan = kernel.val_sample_plan([1_000_000], 65536)
+        self.assertEqual(plan, [(0, (1_000_000 - 65536) // 2, 65536)])
+
+    def test_every_shard_contributes_proportionally(self):
+        sizes = [1_000_000] * 7
+        plan = kernel.val_sample_plan(sizes, 65536)
+        self.assertEqual(sorted(i for i, _, _ in plan), list(range(7)))
+        self.assertEqual(sum(c for _, _, c in plan), 65536)
+        for _, _, count in plan:
+            self.assertLessEqual(abs(count - 65536 // 7), 2)
+            self.assertLess(count, 65536)  # the old first-shard-only sample
+
+    def test_a_tiny_shard_contributes_its_proportional_share(self):
+        # Reading it whole would over-weight a slice that has nothing to say;
+        # the point of the fix is weighting, not coverage for its own sake.
+        sizes = [4_000_000] + [1_000] * 6
+        plan = kernel.val_sample_plan(sizes, 65536)
+        by_index = {i: (o, c) for i, o, c in plan}
+        self.assertEqual(by_index[1], (491, 17))
+        self.assertEqual(sum(c for _, _, c in plan), 65536)
+
+    def test_a_corpus_smaller_than_the_budget_is_read_whole(self):
+        plan = kernel.val_sample_plan([100, 250], 65536)
+        self.assertEqual(plan, [(0, 0, 100), (1, 0, 250)])
+
+    def test_no_tokens_means_no_plan(self):
+        self.assertEqual(kernel.val_sample_plan([0, 0], 65536), [])
+
+    def test_a_count_never_exceeds_its_shard(self):
+        sizes = [10, 100_000, 3, 250_000]
+        for index, _, count in kernel.val_sample_plan(sizes, 65536):
+            self.assertLessEqual(count, sizes[index])
+
+
 if __name__ == "__main__":
     unittest.main()

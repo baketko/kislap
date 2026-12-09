@@ -194,7 +194,9 @@ class TestBundle(unittest.TestCase):
     def test_a_relative_import_between_bundled_modules_works(self):
         # A bundled module must keep its package context: with ``__package__``
         # unset the import system treats the module itself as the package and
-        # ``from .b import VALUE`` asks for ``pkg.a.b`` (audit P13).
+        # ``from .b import VALUE`` asks for ``pkg.a.b`` (audit P13). Only
+        # ``a.py`` is listed — ``b.py`` must be pulled in from its import, not
+        # from a hand-maintained list (audit P14).
         tmp = make_tmp()
         try:
             os.makedirs(os.path.join(tmp, "pkg"))
@@ -204,15 +206,51 @@ class TestBundle(unittest.TestCase):
                 f.write("from .b import VALUE\n\ndef get():\n    return VALUE\n")
             bundled = jobs.bundle_sources(
                 "from pkg.a import get\nprint('REL_OK', get())\n",
-                ["pkg/b.py", "pkg/a.py"],
+                ["pkg/a.py"],
                 root=tmp,
             )
+            self.assertIn("VALUE = 42", bundled)
             path = os.path.join(tmp, "rel.py")
             with open(path, "w", encoding="utf-8") as f:
                 f.write(bundled)
             r = run([sys.executable, path], timeout=60)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("REL_OK 42", r.stdout)
+        finally:
+            clean_tmp(tmp)
+
+    def test_local_imports_reads_both_spellings(self):
+        source = (
+            "from .hf_hub import open_stream\n"
+            "from kislap.train.corpus_check import check_manifests\n"
+            "def f():\n"
+            "    from .ckpt_hub import restore\n"
+            "    return restore\n"
+        )
+        self.assertEqual(
+            jobs._local_imports(source, "kislap.train.hf_corpus", ROOT),
+            ["kislap.train.hf_hub", "kislap.train.corpus_check",
+             "kislap.train.ckpt_hub"],
+        )
+
+    def test_the_real_corpus_modules_bundle_and_import(self):
+        # The pilot died on this exact import: hf_corpus -> corpus_check was
+        # in a function body and missing from the Makefile's list (P14).
+        bundled = jobs.bundle_sources(
+            "import kislap.train.hf_corpus\n"
+            "import kislap.train.corpus_check\n"
+            "print('CORPUS_OK', kislap.train.corpus_check.BYTES_PER_TOKEN)\n",
+            ["kislap/train/hf_corpus.py"],
+            root=str(ROOT),
+        )
+        tmp = make_tmp()
+        try:
+            path = os.path.join(tmp, "corpus_bundle.py")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(bundled)
+            r = run([sys.executable, path], timeout=90)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("CORPUS_OK 2", r.stdout)
         finally:
             clean_tmp(tmp)
 

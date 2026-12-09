@@ -7,8 +7,13 @@ tested without torch. The behavioural proof lives in the selftest kernel and
 in the probe's own scorer self-check.
 """
 import importlib.util
+import json
+import os
+import sys
 import unittest
 from pathlib import Path
+
+from kislap.testkit import clean_tmp, make_tmp
 
 ROOT = Path(__file__).resolve().parent.parent
 KERNELS = ROOT / "kislap" / "train" / "kernels"
@@ -21,6 +26,173 @@ def _load_probe():
     assert spec.loader is not None
     spec.loader.exec_module(module)
     return module
+
+
+def _load_sft():
+    path = KERNELS / "sft" / "run.py"
+    spec = importlib.util.spec_from_file_location("sft_run", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestSftSeedKernel(unittest.TestCase):
+    """The authored-seed path must build data and measure it, not just train."""
+
+    def setUp(self):
+        self.module = _load_sft()
+        self.tmp = make_tmp()
+        self.module.WORK = self.tmp
+
+    def tearDown(self):
+        clean_tmp(self.tmp)
+
+    def test_module_compiles(self):
+        compile((KERNELS / "sft" / "run.py").read_text(encoding="utf-8"),
+                "sft.py", "exec")
+
+    def test_the_corpus_is_written_with_a_real_digest(self):
+        records, held = self.module.build_cot_corpus(30, 20261209, 6)
+        path = os.path.join(self.tmp, "cot_seed.jsonl")
+        self.assertTrue(os.path.exists(path))
+        self.assertEqual(len(records), 30)
+        self.assertEqual(len(held), 6)
+        # One JSON object per line, each carrying the rendered text.
+        lines = [json.loads(line) for line in open(path, encoding="utf-8")]
+        self.assertEqual(len(lines), 30)
+        self.assertTrue(all(line.get("text") for line in lines))
+        self.assertEqual(len(self.module._sha256(path)), 64)
+
+    def test_the_holdout_is_disjoint_from_the_corpus(self):
+        records, held = self.module.build_cot_corpus(30, 20261209, 6)
+        tasks = {r["task"] for r in records}
+        self.assertFalse(tasks & {h["task"] for h in held})
+
+    def test_the_measurement_runs_after_training(self):
+        src = (KERNELS / "sft" / "run.py").read_text(encoding="utf-8")
+        self.assertLess(src.index("code = pretrain.main(argv)"),
+                        src.index("eval_reason(held, latest"))
+        self.assertIn("KISLAP_EPOCHS", src)
+
+    def test_a_tiny_init_download_is_refused(self):
+        # A 404 that serves an HTML page "succeeds" as a download; loading it
+        # later fails with a torch error that names the wrong problem.
+        source = os.path.join(self.tmp, "tiny.pt")
+        with open(source, "wb") as fh:
+            fh.write(b"<html>404</html>")
+        with self.assertRaises(SystemExit):
+            self.module.download_init("file://" + source,
+                                      os.path.join(self.tmp, "init.pt"))
+
+    def test_a_corrupt_checkpoint_is_refused_before_torch(self):
+        # The v2 run's artifact held 531,840,488 bytes where the Hub publishes
+        # 489,149,579, and the zip was unreadable: that must fail at download.
+        blob = b"PK\x03\x04" + b"\x00" * (2 * 1024 * 1024)
+        bad = os.path.join(self.tmp, "bad.pt")
+        with open(bad, "wb") as fh:
+            fh.write(blob)
+        with self.assertRaises(SystemExit) as ctx:
+            self.module.check_checkpoint(bad)
+        self.assertIn("not a readable torch file", str(ctx.exception))
+
+    def test_a_readable_archive_passes(self):
+        import zipfile
+
+        good = os.path.join(self.tmp, "good.pt")
+        with zipfile.ZipFile(good, "w") as z:
+            z.writestr("latest.pt/data.pkl", b"pickle")
+        self.module.check_checkpoint(good)
+
+    def test_the_published_init_digest_is_pinned(self):
+        url = ("https://huggingface.co/Caasiyatnilab/kislap-pilot/resolve/main/"
+               "pilot-base-200m/latest.pt")
+        self.assertIn(url, self.module.PINNED_INIT)
+        size, digest = self.module.PINNED_INIT[url]
+        self.assertEqual(size, 489149579)
+        self.assertEqual(len(digest), 64)
+        # The Makefile's default must be the pinned URL, or the pin is inert.
+        with open(ROOT / "Makefile", encoding="utf-8") as fh:
+            makefile = fh.read()
+        self.assertIn(url, makefile.replace("\n", ""))
+
+    def test_an_empty_env_int_falls_back_to_the_default(self):
+        os.environ["KISLAP_TEST_EMPTY"] = ""
+        try:
+            self.assertEqual(self.module._int_env("KISLAP_TEST_EMPTY", 7), 7)
+        finally:
+            del os.environ["KISLAP_TEST_EMPTY"]
+
+
+class TestSftEvalStep(unittest.TestCase):
+    """``eval_reason`` end to end with a stub model.
+
+    The kernel's measurement is the only place a *model* meets the grader, so
+    it is tested here with torch and kv_cache stubbed out: what matters is that
+    the JSON artifact carries the rows and the summary, and that a cut-off
+    answer lands in ``no_answer`` rather than being scored as a wrong answer.
+    """
+
+    def setUp(self):
+        self.module = _load_sft()
+        self.tmp = make_tmp()
+        self.module.WORK = self.tmp
+        self.ckpt = os.path.join(self.tmp, "latest.pt")
+        with open(self.ckpt, "wb") as fh:
+            fh.write(b"x" * 2048)
+        self.saved = {k: sys.modules.get(k) for k in
+                      ("torch", "kislap.train.kv_cache")}
+
+    def tearDown(self):
+        for key, value in self.saved.items():
+            if value is None:
+                sys.modules.pop(key, None)
+            else:
+                sys.modules[key] = value
+        clean_tmp(self.tmp)
+
+    def _stub(self, reply):
+        import types
+
+        torch = types.ModuleType("torch")
+        torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+        sys.modules["torch"] = torch
+
+        def chat_model_from_checkpoint(ckpt, tokenizer, device, **kwargs):
+            assert ckpt == self.ckpt and device == "cpu"
+            return lambda messages: reply
+
+        kv = types.ModuleType("kislap.train.kv_cache")
+        kv.chat_model_from_checkpoint = chat_model_from_checkpoint
+        sys.modules["kislap.train.kv_cache"] = kv
+
+    def test_the_artifact_carries_the_rows_and_the_summary(self):
+        from kislap.train import cot_seed
+
+        cases = cot_seed.holdout(2, seed=7)
+        self._stub("<|think|>working<|/think|> " + str(cases[0]["answer"]))
+        summary = self.module.eval_reason(cases, self.ckpt, "tok.json", 256)
+        self.assertIn("accuracy", summary)
+        with open(os.path.join(self.tmp, "reason_eval.json"), encoding="utf-8") as fh:
+            art = json.load(fh)
+        self.assertEqual(len(art["rows"]), 2)
+        self.assertEqual(art["checkpoint_bytes"], 2048)
+        self.assertEqual(len(art["system_sha256"]), 64)
+        self.assertEqual(art["summary"], summary)
+
+    def test_a_cut_off_thinking_block_is_not_a_wrong_answer(self):
+        from kislap.train import cot_seed
+
+        cases = [c for c in cot_seed.holdout(3, seed=7)
+                 if c["kind"] == "arith"][:1]
+        self._stub("<|think|>step 1: 3 * 4 =")
+        summary = self.module.eval_reason(cases, self.ckpt, "tok.json", 256)
+        self.assertEqual(summary["statuses"].get("no_answer"), 1)
+        self.assertEqual(summary["statuses"].get("wrong", 0), 0)
+
+    def test_a_missing_checkpoint_is_a_skip_not_a_crash(self):
+        self.assertIsNone(self.module.eval_reason([], os.path.join(self.tmp, "nope.pt"),
+                                                  "tok.json", 256))
 
 
 class TestLongCtxProbeStatic(unittest.TestCase):

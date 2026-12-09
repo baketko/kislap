@@ -15,6 +15,7 @@ PRETRAIN = os.path.join(ROOT, "kislap", "train", "pretrain.py")
 KERNEL = os.path.join(ROOT, "kislap", "train", "kernels", "pilot_train",
                       "train_pilot.py")
 MAKEFILE = os.path.join(ROOT, "Makefile")
+SFT_KERNEL = os.path.join(ROOT, "kislap", "train", "kernels", "sft", "run.py")
 
 
 def _source(path):
@@ -49,6 +50,28 @@ class TestPretrainBudget(unittest.TestCase):
         self.assertIn("args.max_minutes", window)
 
 
+class TestProgressSidecar(unittest.TestCase):
+    """The step a checkpoint holds must be readable without loading torch."""
+
+    def test_the_trainer_writes_it_on_every_save(self):
+        source = _source(PRETRAIN)
+        save = source[source.index("def save("):source.index("model.train()")]
+        self.assertIn('tmp_json = out_dir / "progress.json.tmp"', save)
+        self.assertIn('os.replace(tmp_json, out_dir / "progress.json")', save)
+        # After the checkpoint lands, so it can never describe older weights.
+        self.assertLess(save.index("os.replace(tmp, ckpt_path)"),
+                        save.index('os.replace(tmp_json, out_dir / "progress.json")'))
+        self.assertIn('"step": step', save)
+        self.assertIn('"tokens": tokens_seen', save)
+
+    def test_the_sft_kernel_publishes_the_measured_step(self):
+        source = _source(SFT_KERNEL)
+        self.assertIn("progress_of(", source)
+        self.assertIn('os.path.join(out_dir, "progress.json")', source)
+        self.assertLess(source.index("real = progress_of("),
+                        source.index("upload(HfHub(token=token)"))
+
+
 class TestPilotKernelWiring(unittest.TestCase):
     def setUp(self):
         self.source = _source(KERNEL)
@@ -58,6 +81,13 @@ class TestPilotKernelWiring(unittest.TestCase):
         self.assertIn("restore(hub, ckpt_repo, out_dir)", self.source)
         self.assertIn("upload(hub, ckpt_repo, out_dir", self.source)
         self.assertIn("NoCheckpoint", self.source)
+
+    def test_the_repo_exists_before_the_first_step(self):
+        # The 404 on publish cost a session: the repo must be created (and a
+        # bad token refused) before pretrain starts burning the accelerator.
+        self.assertIn("ensure_repo(hub, ckpt_repo", self.source)
+        self.assertLess(self.source.index("ensure_repo(hub, ckpt_repo"),
+                        self.source.index("pretrain.main"))
 
     def test_the_session_budget_reaches_pretrain(self):
         self.assertIn("KISLAP_MAX_MINUTES", self.source)
