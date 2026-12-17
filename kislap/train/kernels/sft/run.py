@@ -268,6 +268,53 @@ def progress_of(out_dir: str):
         return None
 
 
+def _flag(flag: str, value) -> list:
+    """A flag with its value, or neither of them.
+
+    Dropping empty *values* from a finished list leaves the flag before them
+    pointing at the next flag: the fourth attempt reached argparse with
+    ``--config-json --seq-len 1024`` and died on "expected one argument"
+    before training a single step. An omitted option and an empty one are
+    different things to a parser, so they have to be decided here.
+    """
+    if value is None or str(value) == "":
+        return []
+    return [flag, str(value)]
+
+
+def train_argv(shard_dir: str, out_dir: str, steps: int, ckpt: str = "") -> list:
+    """The command line handed to ``pretrain.main``.
+
+    Every option is a flag/value pair, built through :func:`_flag`, so no
+    empty environment value can silently consume the next flag.
+    """
+    argv: list = []
+    pairs = [
+        ("--data-dir", shard_dir),
+        ("--out-dir", out_dir),
+        ("--preset", os.environ.get("KISLAP_PRESET", "pilot")),
+        ("--config-json", os.environ.get("KISLAP_CONFIG_JSON") or ""),
+        ("--seq-len", _int_env("KISLAP_SEQ_LEN", DEFAULT_SEQ_LEN)),
+        ("--batch-size", _int_env("KISLAP_BATCH", DEFAULT_BATCH)),
+        ("--grad-accum", _int_env("KISLAP_GRAD_ACCUM", DEFAULT_GRAD_ACCUM)),
+        ("--steps", steps),
+        ("--warmup", os.environ.get("KISLAP_WARMUP", "20")),
+        ("--decay-ratio", os.environ.get("KISLAP_DECAY_RATIO", "0.3")),
+        ("--lr-matrix", os.environ.get("KISLAP_LR_MATRIX", str(DEFAULT_LR))),
+        ("--lr-other", os.environ.get("KISLAP_LR_OTHER", str(DEFAULT_LR))),
+        ("--seed", os.environ.get("KISLAP_SEED", "1337")),
+        ("--val-batches", os.environ.get("KISLAP_VAL_BATCHES", "8")),
+        ("--log-every", os.environ.get("KISLAP_LOG_EVERY", "10")),
+        ("--save-every", os.environ.get("KISLAP_SAVE_EVERY", "100")),
+        ("--eval-every", os.environ.get("KISLAP_EVAL_EVERY", "50")),
+        ("--bytes-per-token", os.environ.get("KISLAP_BYTES_PER_TOKEN", "3.5833")),
+        ("--init-from", ckpt),
+    ]
+    for flag, value in pairs:
+        argv += _flag(flag, value)
+    return argv
+
+
 def download_init(url: str, dest: str) -> str:
     """Fetch starting weights (a public Hub file) into ``dest``.
 
@@ -448,29 +495,7 @@ def main() -> int:
         epochs=round(steps / per_epoch, 3) if per_epoch > 0 else 0.0,
         epochs_cap=epochs)
 
-    argv = [
-        "--data-dir", shard_dir,
-        "--out-dir", os.path.join(WORK, "run"),
-        "--preset", os.environ.get("KISLAP_PRESET", "pilot"),
-        "--config-json", os.environ.get("KISLAP_CONFIG_JSON") or "",
-        "--seq-len", str(_int_env("KISLAP_SEQ_LEN", DEFAULT_SEQ_LEN)),
-        "--batch-size", str(_int_env("KISLAP_BATCH", DEFAULT_BATCH)),
-        "--grad-accum", str(_int_env("KISLAP_GRAD_ACCUM", DEFAULT_GRAD_ACCUM)),
-        "--steps", str(steps),
-        "--warmup", os.environ.get("KISLAP_WARMUP", "20"),
-        "--decay-ratio", os.environ.get("KISLAP_DECAY_RATIO", "0.3"),
-        "--lr-matrix", os.environ.get("KISLAP_LR_MATRIX", str(DEFAULT_LR)),
-        "--lr-other", os.environ.get("KISLAP_LR_OTHER", str(DEFAULT_LR)),
-        "--seed", os.environ.get("KISLAP_SEED", "1337"),
-        "--val-batches", os.environ.get("KISLAP_VAL_BATCHES", "8"),
-        "--log-every", os.environ.get("KISLAP_LOG_EVERY", "10"),
-        "--save-every", os.environ.get("KISLAP_SAVE_EVERY", "100"),
-        "--eval-every", os.environ.get("KISLAP_EVAL_EVERY", "50"),
-        "--bytes-per-token", os.environ.get("KISLAP_BYTES_PER_TOKEN", "3.5833"),
-    ]
-    if ckpt:
-        argv += ["--init-from", ckpt]
-    argv = [a for a in argv if a]
+    argv = train_argv(shard_dir, os.path.join(WORK, "run"), steps, ckpt)
     log(event="argv", argv=argv)
     code = pretrain.main(argv)
     latest = os.path.join(WORK, "run", "latest.pt")

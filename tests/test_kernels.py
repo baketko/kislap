@@ -12,6 +12,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from kislap.testkit import clean_tmp, make_tmp
 
@@ -68,6 +69,36 @@ class TestSftSeedKernel(unittest.TestCase):
         records, held = self.module.build_cot_corpus(30, 20261209, 6)
         tasks = {r["task"] for r in records}
         self.assertFalse(tasks & {h["task"] for h in held})
+
+    def test_the_command_line_pairs_every_flag_with_its_value(self):
+        # The fourth attempt died in argparse, before training a step:
+        # ["--config-json", "--seq-len", "1024", ...] because a filter dropped
+        # the empty value but kept the flag. The artifact's own argv row is
+        # the evidence, so the guard is on the builder, not on that run.
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KISLAP_CONFIG_JSON", None)
+            argv = self.module.train_argv("/shards", "/run", 400)
+        self.assertNotIn("--config-json", argv)
+        self.assertEqual(len(argv) % 2, 0)
+        flags = argv[0::2]
+        values = argv[1::2]
+        self.assertTrue(all(f.startswith("--") for f in flags))
+        self.assertFalse([v for v in values if v.startswith("--")])
+
+    def test_a_config_json_is_kept_when_one_is_given(self):
+        with mock.patch.dict(os.environ, {"KISLAP_CONFIG_JSON": '{"top_k": 1}'}):
+            argv = self.module.train_argv("/shards", "/run", 10)
+        at = argv.index("--config-json")
+        self.assertEqual(argv[at + 1], '{"top_k": 1}')
+        self.assertEqual(len(argv) % 2, 0)
+
+    def test_an_empty_ckpt_adds_no_init_flag(self):
+        argv = self.module.train_argv("/shards", "/run", 10, "")
+        self.assertNotIn("--init-from", argv)
+        argv = self.module.train_argv("/shards", "/run", 10, "/w/init.pt")
+        at = argv.index("--init-from")
+        self.assertEqual(argv[at + 1], "/w/init.pt")
+        self.assertEqual(len(argv) % 2, 0)
 
     def test_the_measurement_runs_after_training(self):
         src = (KERNELS / "sft" / "run.py").read_text(encoding="utf-8")
