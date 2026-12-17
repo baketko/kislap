@@ -106,6 +106,16 @@ versioning: [SemVer](https://semver.org/). Dates are ISO-8601.
   now exits 8 after the log is fetched.
 
 ### Added
+- **The first measured reasoning number** (Kaggle T4, kernel
+  `caasiyatnilab/kislap-sft` v6, commit `be050a0`): 400 steps over 4000 authored
+  CoT trajectories (750,389 tokens packed into 12 shards of 65536) reach
+  **accuracy 0.15 (6/40)** on 40 held-out problems — arith 0/14, rate 1/13,
+  logic 5/13, mean 2.62 reasoning steps. All 40 answers were parseable
+  (`no_answer`, `no_number`, `incomplete` are 0), so the 34 misses are wrong
+  answers and not truncation. Evidence: the `reason_eval` event plus
+  `reason_eval.json` (`summary.statuses`, `per_kind`) in the kernel output. The
+  run also logs `val_same_as_train`, so its `val_bpb 0.0467` is a fit number,
+  not generalisation; only the seed holdout is held out.
 - **Track 11 — deep audit** (`docs/audit/11-deep-audit-2026-12-05.md`):
   an independently re-derived 13-requirement ledger (5 implemented ·
   8 partial · 0 absent), a full OWASP Top 10 sweep, an honest capability

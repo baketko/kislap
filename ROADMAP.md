@@ -91,7 +91,7 @@ This file is the checklist view of the same plan.
 - [x] SFT trajectory factory: real workspaces, real sandbox, real verifier, **five** task classes (fix_test, terminal, rag, memory, math)
 - [x] Anti-slop quality bar: no unmeasured outcome, wire round-trip through the runtime's own parser, license gate in code, **and a set gate that refuses the scripted stand-in**
 - [x] A working license-gated teacher (NVIDIA Nemotron, ADR 0008) producing valid trajectories with real passed checks
-- [x] The SFT kernel (`train/kernels/sft/run.py`): consumes the trajectories, dedups, reports the class/teacher mix, one shard per document
+- [x] The SFT kernel (`train/kernels/sft/run.py`): consumes the trajectories, dedups, reports the class/teacher mix, packs the stream into 65536-token shards (audit R18)
 - [x] `--init-from` in the pretrain loop: weights-only initialisation with a fresh optimizer, step and token count
 - [x] **Reasoning data without a teacher** (`train/cot_seed.py`): arithmetic, rate
       and elimination problems whose answers are *computed*, `teacher="authored"`,
@@ -99,10 +99,19 @@ This file is the checklist view of the same plan.
       `split_thinking` at build time; a text-disjoint holdout is graded by
       `train/reason_eval.py` into `correct / wrong / no_answer / no_number /
       incomplete`, so a truncated answer is never reported as a wrong answer
-- [ ] **The first measured reasoning number** — the seed run (`make reason`)
+- [x] **The first measured reasoning number** — the seed run (`make reason`)
       trains in-kernel from a pinned seed (no dataset, no credential) and writes
       `reason_eval.json`; the accuracy and the status counts on 40 held-out
-      problems are that number
+      problems are that number. **Measured (kernel v6, commit `be050a0`):
+      accuracy 0.15 (6/40), answered 40/40, `no_answer`/`no_number`/`incomplete`
+      all 0, so every miss is a real wrong answer — arith 0/14, rate 1/13,
+      logic 5/13, mean 2.62 reasoning steps.** Evidence: `reason_eval` event and
+      `reason_eval.json` in the kernel output (40 problems, `summary.statuses`,
+      `per_kind`); the run trained 400 steps / 6,553,600 tokens / 8.889 epochs
+      over 750,389 tokens in 12 shards. In-sample caveat: the kernel logs
+      `val_same_as_train`, so `val_bpb 0.0467` is a fit number, not
+      generalisation; the reasoning number *is* held-out (text-disjoint seed
+      holdout, graded by `train/reason_eval.py`)
 - [ ] **A few hundred trajectories** — the pool is 14 and growing (best-of-N, API-only, no GPU quota)
 - [ ] **The SFT run itself** — gated on the 200M pretraining checkpoint
 - [ ] A bench score before/after, so the SFT is judged rather than narrated
