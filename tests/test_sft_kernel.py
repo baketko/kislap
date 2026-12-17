@@ -31,6 +31,10 @@ class FakeNumpy:
         def __init__(self, ids, dtype=None):
             self._ids = list(ids)
 
+        @property
+        def size(self):
+            return len(self._ids)
+
         def tofile(self, path):
             Path(path).write_bytes(bytes(self._ids))
 
@@ -110,7 +114,15 @@ class TestTokenizeFile(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 
-    def test_one_shard_per_document_and_windows_never_straddle(self):
+    def test_short_documents_are_packed_into_a_trainable_shard(self):
+        # R18. This test used to assert one shard per document, and that rule
+        # is what killed version 5: ShardLoader keeps only shards with
+        # ``size > seq_len + 1``, every authored trace is ~190 tokens and
+        # seq_len is 1024, so all 4000 shards were dropped and the loader
+        # raised "all shards too small". A window cannot straddle a document
+        # boundary when the document is smaller than the window — the rule
+        # made the corpus untrainable instead of protecting it. The contract is
+        # now packing: documents joined in order until a shard is large enough.
         kernel = self.kernel
         # tokenize_file imports numpy locally; substitute a fake so the test
         # runs where numpy does not exist (the phone, and CI without it).
@@ -122,7 +134,7 @@ class TestTokenizeFile(unittest.TestCase):
             return real_import(name, *args, **kwargs)
 
         text_path = os.path.join(self.tmp.name, "corpus.txt")
-        Path(text_path).write_text("alpha beta\n\ngamma delta\n", encoding="utf-8")
+        Path(text_path).write_text("alpha beta\n\ngamma delta", encoding="utf-8")
         out_dir = os.path.join(self.tmp.name, "shards")
 
         class _Tok:
@@ -142,13 +154,14 @@ class TestTokenizeFile(unittest.TestCase):
                 __builtins__.__import__ = real_import
 
         shards = sorted(os.listdir(out_dir))
-        self.assertEqual(len(shards), 2, "one shard per document")
-        self.assertEqual(len(sizes), 2)
-        # A shard is exactly its document: a training window cannot cross a
-        # document boundary, which would teach one conversation's answer
-        # from another conversation's question.
-        for shard in shards:
-            self.assertGreater(os.path.getsize(os.path.join(out_dir, shard)), 0)
+        self.assertEqual(len(shards), 1, "documents join into one shard")
+        self.assertEqual(sizes, [len("alpha beta") + len("gamma delta")])
+        self.assertEqual(os.path.getsize(os.path.join(out_dir, shards[0])), sizes[0])
+
+        # The rule that rejected v5, stated directly: one document per shard
+        # cannot fill a window, the packed stream can.
+        self.assertFalse(kernel.windows_fit([10, 11], 16))
+        self.assertTrue(kernel.windows_fit([21], 16))
 
 
 if __name__ == "__main__":

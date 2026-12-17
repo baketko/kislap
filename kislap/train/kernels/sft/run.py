@@ -163,30 +163,69 @@ def write_token_file(trajectories, path: str) -> int:
     return written
 
 
-def tokenize_file(text_path: str, tok, out_dir: str) -> list:
-    """Tokenize each trajectory and write uint16 shards.
+# Tokens per written shard (R18). The loader drops every shard that cannot
+# hold one full window (``arr.size > seq_len + 1``), so a corpus written one
+# document per shard is untrainable whenever the documents are shorter than
+# the context: every authored trace here is ~190 tokens and seq_len is 1024,
+# and the first run that got past the argv bug died in the loader with
+# "all shards too small". Packing keeps document order and the template's own
+# <|eos|> between documents; a window may then straddle two boundaries, which
+# is the standard trade for a corpus whose documents are shorter than the
+# window. The alternative — one shard per document — cannot be trained at all.
+SHARD_TOKENS = 65536
 
-    One shard per trajectory keeps a window from spanning two documents: the
-    training loop draws random windows, and a window that straddles a
-    boundary would teach the model to predict one conversation's answer
-    from another's question.
+
+def tokenize_file(text_path: str, tok, out_dir: str,
+                  shard_tokens: int = SHARD_TOKENS) -> list:
+    """Tokenize the corpus and write packed uint16 shards.
+
+    Documents are concatenated in order until a shard reaches ``shard_tokens``
+    (or the corpus ends), so every shard is large enough for the loader to
+    open a window on it. The token stream is unchanged by packing: the shards
+    concatenated back together are exactly the documents in order.
     """
     import numpy as np
 
     os.makedirs(out_dir, exist_ok=True)
+    if shard_tokens < 2:
+        raise ValueError("shard_tokens must be at least 2")
     documents = [d for d in open(text_path, encoding="utf-8").read().split("\n\n") if d.strip()]
     sizes = []
+    buffer: list = []
+    kept = 0
+
+    def flush(tokens, index):
+        array = np.array(tokens, dtype=np.uint16)
+        shard = os.path.join(out_dir, f"sft_{index:05d}.bin")
+        array.tofile(shard)
+        sizes.append(int(array.size))
+
     for index, document in enumerate(documents):
         ids = tok.encode(document, add_special_tokens=False)
         if len(ids) < 8:
             log(event="skip_short", index=index, tokens=len(ids))
             continue
-        array = np.array(ids, dtype=np.uint16)
-        shard = os.path.join(out_dir, f"sft_{index:05d}.bin")
-        array.tofile(shard)
-        sizes.append(len(ids))
-    log(event="shards_written", count=len(sizes), tokens=int(sum(sizes)))
+        kept += 1
+        buffer.extend(ids)
+        while len(buffer) >= shard_tokens:
+            flush(buffer[:shard_tokens], len(sizes))
+            del buffer[:shard_tokens]
+    if buffer:
+        flush(buffer, len(sizes))
+    log(event="shards_written", count=len(sizes), tokens=int(sum(sizes)),
+        documents=kept, shard_tokens=shard_tokens)
     return sizes
+
+
+def windows_fit(sizes, seq_len) -> bool:
+    """Would the trainer keep at least one shard?
+
+    ``ShardLoader`` discards any shard with ``size <= seq_len + 1``, so a
+    corpus can hold plenty of tokens and still be untrainable. Checking here
+    turns that into a named event instead of a ValueError thirty seconds into
+    a GPU session.
+    """
+    return any(int(s) > int(seq_len) + 1 for s in sizes)
 
 
 def _count(values) -> dict:
@@ -472,9 +511,17 @@ def main() -> int:
 
     tok = Tokenizer.from_file(tokenizer)
     shard_dir = os.path.join(WORK, "shards")
+    seq_len = _int_env("KISLAP_SEQ_LEN", DEFAULT_SEQ_LEN)
     sizes = tokenize_file(text_path, tok, shard_dir)
     if not sizes:
         log(event="no_shards")
+        return 3
+    if not windows_fit(sizes, seq_len):
+        # Named, actionable failure: the loader would discard every shard and
+        # raise "all shards too small" after the model was already built.
+        log(event="shards_too_small", shards=len(sizes), tokens=int(sum(sizes)),
+            longest=int(max(sizes)), seq_len=seq_len,
+            note="no shard can hold one window; lower KISLAP_SEQ_LEN or add corpus")
         return 3
 
     total_tokens = int(sum(sizes))

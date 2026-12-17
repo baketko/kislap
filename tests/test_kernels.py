@@ -9,6 +9,7 @@ in the probe's own scorer self-check.
 import importlib.util
 import json
 import os
+import struct
 import sys
 import unittest
 from pathlib import Path
@@ -36,6 +37,44 @@ def _load_sft():
     assert spec.loader is not None
     spec.loader.exec_module(module)
     return module
+
+
+class _AsciiTokenizer:
+    """One id per character, so the written token stream stays checkable."""
+
+    def encode(self, text, add_special_tokens=False):
+        return [ord(ch) for ch in text]
+
+
+class _FakeShardArray:
+    def __init__(self, values):
+        self.values = list(values)
+
+    @property
+    def size(self):
+        return len(self.values)
+
+    def tofile(self, path):
+        with open(path, "wb") as handle:
+            for value in self.values:
+                handle.write(struct.pack("<H", value))
+
+
+class _FakeNumpy:
+    """The device has no numpy; the shard writer only needs array()."""
+
+    uint16 = "uint16"
+
+    @staticmethod
+    def array(values, dtype=None):
+        return _FakeShardArray(values)
+
+
+def _write_corpus(tmp, documents):
+    path = os.path.join(tmp, "corpus.txt")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("\n\n".join(documents) + "\n\n")
+    return path
 
 
 class TestSftSeedKernel(unittest.TestCase):
@@ -69,6 +108,50 @@ class TestSftSeedKernel(unittest.TestCase):
         records, held = self.module.build_cot_corpus(30, 20261209, 6)
         tasks = {r["task"] for r in records}
         self.assertFalse(tasks & {h["task"] for h in held})
+
+    def test_short_documents_are_packed_into_a_trainable_shard(self):
+        # R18: one shard per document cannot be trained when every document is
+        # shorter than the window — the loader drops them all and the run dies
+        # with "all shards too small". That is what v5 did, after the argv fix
+        # let it reach the trainer at all.
+        docs = [f"doc{i:02d}:" + "x" * 20 for i in range(60)]
+        path = _write_corpus(self.tmp, docs)
+        with mock.patch.dict(sys.modules, {"numpy": _FakeNumpy()}):
+            sizes = self.module.tokenize_file(
+                path, _AsciiTokenizer(), os.path.join(self.tmp, "shards"))
+        self.assertEqual(len(sizes), 1)
+        self.assertEqual(sizes[0], sum(len(doc) for doc in docs))
+        self.assertFalse(self.module.windows_fit([len(d) for d in docs], 1024))
+        self.assertTrue(self.module.windows_fit(sizes, 1024))
+
+    def test_packing_keeps_the_token_stream_in_order(self):
+        docs = [f"d{i}:" + "y" * (10 + i) for i in range(9)]
+        path = _write_corpus(self.tmp, docs)
+        out = os.path.join(self.tmp, "shards")
+        with mock.patch.dict(sys.modules, {"numpy": _FakeNumpy()}):
+            sizes = self.module.tokenize_file(
+                path, _AsciiTokenizer(), out, shard_tokens=60)
+        self.assertEqual(sum(sizes), sum(len(doc) for doc in docs))
+        self.assertEqual(sizes[:-1], [60] * (len(sizes) - 1))
+        got = []
+        for name in sorted(os.listdir(out)):
+            raw = open(os.path.join(out, name), "rb").read()
+            got.extend(struct.unpack("<%dH" % (len(raw) // 2), raw))
+        self.assertEqual(got, [ord(ch) for doc in docs for ch in doc])
+
+    def test_a_document_too_short_to_encode_is_skipped(self):
+        docs = ["short", "long enough document here"]
+        path = _write_corpus(self.tmp, docs)
+        with mock.patch.dict(sys.modules, {"numpy": _FakeNumpy()}):
+            sizes = self.module.tokenize_file(
+                path, _AsciiTokenizer(), os.path.join(self.tmp, "shards"))
+        self.assertEqual(sizes, [len("long enough document here")])
+
+    def test_a_corpus_that_cannot_fill_one_window_is_named(self):
+        src = (KERNELS / "sft" / "run.py").read_text(encoding="utf-8")
+        self.assertLess(src.index("if not windows_fit(sizes, seq_len)"),
+                        src.index("code = pretrain.main(argv)"))
+        self.assertIn('event="shards_too_small"', src)
 
     def test_the_command_line_pairs_every_flag_with_its_value(self):
         # The fourth attempt died in argparse, before training a step:
